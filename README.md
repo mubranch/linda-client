@@ -1,4 +1,11 @@
-# Linda
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/icon-dark.svg">
+    <img src=".github/icon-light.svg" alt="Linda app icon" width="128" height="128">
+  </picture>
+</p>
+
+<h1 align="center">Linda</h1>
 
 A native Mac and iPhone client for [Open WebUI](https://github.com/open-webui/open-webui), written in SwiftUI.
 
