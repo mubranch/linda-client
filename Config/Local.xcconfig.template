@@ -1,0 +1,9 @@
+// Your own build settings. Copy this file to Config/Local.xcconfig and fill it in.
+// Local.xcconfig is gitignored, so these values never get committed.
+
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+LINDA_BUNDLE_ID = com.yourname.linda
+
+// "//" starts a comment in xcconfig files, so write the URL as https:/$()/host
+LINDA_DEFAULT_SERVER = https:/$()/openwebui.example.com
+LINDA_OP_VAULT =

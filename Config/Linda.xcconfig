@@ -1,0 +1,19 @@
+// Build settings shared by everyone who builds Linda.
+//
+// Don't put your own values here. Copy Local.xcconfig.template to Local.xcconfig (in this folder)
+// and fill it in: Local.xcconfig is gitignored and overrides the defaults below.
+
+// Your Apple Developer Team ID (Xcode › Settings › Accounts). Empty builds unsigned for the simulator only.
+DEVELOPMENT_TEAM =
+
+// The app's bundle identifier. Must be unique to your team. The test target appends ".Tests".
+LINDA_BUNDLE_ID = com.example.linda
+
+// Server filled in on the sign-in screen the first time. Empty leaves the field blank.
+// xcconfig treats "//" as a comment, so write URLs as https:/$()/your.server.example
+LINDA_DEFAULT_SERVER =
+
+// 1Password vault name suggested in Settings › Secrets (Mac only). Empty leaves it blank.
+LINDA_OP_VAULT =
+
+#include? "Local.xcconfig"
