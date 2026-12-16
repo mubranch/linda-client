@@ -101,7 +101,7 @@ struct ChatBar: View {
                 }
             }
             .padding(8)
-            .glassEffect(.regular, in: .rect(cornerRadius: 15))
+            .glassPanel(cornerRadius: 15)
             // A visible 1 pt edge, as in the reference app.
             .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
 
@@ -130,7 +130,7 @@ struct ChatBar: View {
                 }
             }
             .padding(8)
-            .glassEffect(.regular, in: .rect(cornerRadius: 15))
+            .glassPanel(cornerRadius: 15)
             // A visible 1 pt edge, as in the reference app.
             .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
 

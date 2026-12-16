@@ -9,7 +9,7 @@ Linda signs in to your own Open WebUI server and gives you chats, models, tools 
 ## Requirements
 
 - Xcode 27.2 or later (the project uses the JSON `.xcproj` format)
-- macOS 27.2 or iOS 27.2
+- macOS 15 or iOS 18 (Liquid Glass on macOS 26 and iOS 26 and later)
 - An Open WebUI server you can sign in to
 
 ## Build

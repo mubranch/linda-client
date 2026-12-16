@@ -439,7 +439,7 @@ private struct AskBar: View {
             }
             .padding(8)
             .frame(width: 760)
-            .glassEffect(.regular, in: .rect(cornerRadius: 15))
+            .glassPanel(cornerRadius: 15)
             .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
             .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
             if let note {

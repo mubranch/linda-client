@@ -39,7 +39,7 @@ struct SidebarView: View {
                 #endif
             }
             #if os(macOS)
-            .safeAreaBar(edge: .bottom) {
+            .edgeBar(.bottom) {
                 AccountButton(isPresented: $isAccountMenuPresented)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)

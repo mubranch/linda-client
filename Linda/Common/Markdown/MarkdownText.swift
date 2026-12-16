@@ -52,7 +52,7 @@ struct MarkdownText: View {
     @ViewBuilder private func view(for block: Block) -> some View {
         switch block {
         case .paragraph(let text):
-            Text(inline(text)).font(look.readingFont).lineHeight(.exact(points: look.lineHeight))
+            Text(inline(text)).font(look.readingFont).exactLineHeight(look.lineHeight, fontSize: look.bodySize)
         case .mathText(let text):
             WebSnippetView(kind: .mathParagraph(text))
         case .table(let table):
@@ -67,7 +67,7 @@ struct MarkdownText: View {
                 Text(Self.marker(ordered, checked)).font(look.readingFont).foregroundStyle(Palette.text)
                     .frame(width: ordered == nil ? 14 : 22, alignment: ordered == nil ? .center : .trailing)
                     .padding(.trailing, ordered == nil ? 12 : 6)
-                Text(inline(text)).font(look.readingFont).lineHeight(.exact(points: look.lineHeight))
+                Text(inline(text)).font(look.readingFont).exactLineHeight(look.lineHeight, fontSize: look.bodySize)
             }
             .padding(.leading, (ordered == nil ? 8 : 6) + CGFloat(level) * 22)
         case .quote(let text):
@@ -169,8 +169,8 @@ struct MarkdownText: View {
                 result[run.range].font = .system(size: (size * 0.9).rounded(), design: .monospaced)
                 result[run.range].backgroundColor = Palette.text.opacity(0.07)
             } else if intent.contains(.stronglyEmphasized) || run[Markdown.Highlight.self] == true {
-                result[run.range].font = Look.font(size, weight: Look.strongWeight, design: look.replyFont.design, family: look.family)
-                    .italic(intent.contains(.emphasized))
+                let bold = Look.font(size, weight: Look.strongWeight, design: look.replyFont.design, family: look.family)
+                result[run.range].font = intent.contains(.emphasized) ? bold.italic() : bold
             }
             if run[Markdown.Highlight.self] == true { result[run.range].foregroundColor = look.accent }
         }

@@ -414,7 +414,7 @@ private struct AppearancePreview: View {
             Text("Summary").font(look.heading(3))
             Text("The report finds usage doubled this quarter. Most of the growth came from **Search**, with Plugins close behind.")
                 .font(look.readingFont)
-                .lineHeight(.exact(points: look.lineHeight))
+                .exactLineHeight(look.lineHeight, fontSize: look.bodySize)
             HStack {
                 Button("Regenerate", systemImage: "arrow.clockwise") {}
                 Spacer()

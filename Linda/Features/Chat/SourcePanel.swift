@@ -37,7 +37,7 @@ struct SourcePanel: View {
             }
             Group {
                 if let url = citation.url {
-                    WebView(url: url)
+                    URLWebView(url: url)
                 } else {
                     switch content {
                     case .loading:
@@ -203,7 +203,7 @@ private struct PassageList: View {
                         Text(passage.text.trimmingCharacters(in: .whitespacesAndNewlines))
                             .font(look.readingFont)
                             .foregroundStyle(Palette.text)
-                            .lineHeight(.exact(points: look.lineHeight))
+                            .exactLineHeight(look.lineHeight, fontSize: look.bodySize)
                             .textSelection(.enabled)
                     }
                     .padding(12)
