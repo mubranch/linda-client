@@ -13,6 +13,52 @@ Linda signs in to your own Open WebUI server and gives you chats, models, tools 
 
 > Linda is an independent project. It is not affiliated with or endorsed by Open WebUI, Anthropic, OpenAI, Google or any model provider.
 
+![Linda on the Mac: a chat whose sub-agents researched e-bikes, with the document they produced open beside it](.github/screenshot.png)
+
+## Download
+
+Get the latest signed and notarized Mac app from [Releases](https://github.com/mubranch/linda-client/releases/latest). Open the `.dmg` and drag Linda to Applications.
+
+## Features
+
+**Chat**
+- Streaming replies with thinking, tool calls, citations and sources
+- Markdown with code highlighting, tables, math (KaTeX) and diagrams (Mermaid)
+- Ask several models at once and compare their replies side by side
+- Edit, regenerate, continue and queue messages, with follow-up suggestions
+- Slash commands for your Open WebUI prompts, plus model, effort and tool pickers in the chat bar
+- Split view, to keep two chats open together
+
+**Agents**
+- Sub-agents that research in parallel, each with its own thread you can open
+- Automations that run prompts on a schedule
+- Tool approvals, and to-do lists the model keeps while it works
+
+**Documents and slides**
+- The assistant writes documents and slide decks that open beside the chat
+- Every change is saved as a version on your server, so you can go back to any of them
+- Themes for decks and documents, plus charts, math and diagrams on the page
+- Edit right on the rendered page or slide
+- Comment on a passage and the assistant answers in the thread
+- Export to PowerPoint, Word and PDF
+
+**Library and organization**
+- A Library of every document and deck across your chats
+- Pinned chats, folders, archived chats and a search palette
+
+**Voice**
+- Dictation, Read Aloud, and a hands-free voice mode
+
+**On the Mac**
+- Quick Ask: a floating bar for asking from anywhere, with its own model and folder
+- Notifications when a reply or automation finishes
+- Optional 1Password vault for secrets
+
+**Workspace and settings**
+- Your server's tools, functions and skills
+- Per-model settings for admins, including Image Generation
+- Personalization and account settings
+
 ## Requirements
 
 - Xcode 27.2 or later (the project uses the JSON `.xcproj` format)
