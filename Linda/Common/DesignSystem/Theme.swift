@@ -205,6 +205,9 @@ final class Look {
     var captionFont: Font { Self.font(scaled(12), weight: Self.textWeight) }
     /// Icon glyphs in the composer and message action rows.
     var iconFont: Font { .system(size: scaled(15), weight: .light) }
+    /// Icon glyphs in the row under a message (copy, read aloud, rating, edit, retry, more): about the size of
+    /// the caption beside them. Their buttons keep IconButtonStyle's 28-point target.
+    var messageActionFont: Font { .system(size: scaled(10), weight: .light) }
 
     // Weights measured against the reference app, whose web text renders lighter than native text:
     // its body matches SF at weight 330 (ink per column 7.15 vs 7.12 at 330, 7.83 at regular 400).
@@ -339,6 +342,33 @@ extension LabelStyle where Self == MonochromeLabelStyle {
 }
 
 /// Quiet icon buttons used in the composer and under messages, with a soft hover highlight.
+/// A text button with no fill until hovered: Cancel beside a sheet's primary pill. `IconButtonStyle`'s states
+/// with room for a word.
+struct QuietButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { QuietBody(configuration: configuration) }
+
+    private struct QuietBody: View {
+        @Environment(Look.self) private var look
+        @Environment(\.isEnabled) private var isEnabled
+        let configuration: Configuration
+        @State private var hovering = false
+
+        var body: some View {
+            configuration.label
+                .font(look.uiFont)
+                .foregroundStyle(Palette.text)
+                .opacity(isEnabled ? 1 : 0.45)
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(configuration.isPressed ? Palette.pressed : hovering ? Palette.hover : .clear,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+                .onHover { hovering = isEnabled && $0 }
+                .animation(.easeOut(duration: 0.12), value: hovering)
+        }
+    }
+}
+
 struct IconButtonStyle: ButtonStyle {
     var isOn = false
     func makeBody(configuration: Configuration) -> some View {

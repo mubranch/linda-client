@@ -19,6 +19,10 @@ struct ChatMessage: Identifiable, Hashable {
     var statusHistory: [JSONValue] = []
     /// Thumbs up (1) or down (-1) given in Open WebUI.
     var rating: Int?
+    /// What the rating form saved with it (`annotation.reason`, `comment`, `details.rating` 1–10).
+    var ratingReason: String?
+    var ratingComment: String?
+    var ratingScore: Int?
     /// Open WebUI's message meta; `internal` marks messages the server added (sub-agent reports, timers).
     var meta: JSONValue?
     /// Token counts the model server reported for this reply (`usage`).
@@ -30,6 +34,17 @@ struct ChatMessage: Identifiable, Hashable {
     var embeds: [JSONValue] = []
     /// Suggested next questions (`chat:message:follow_ups`).
     var followUps: [String] = []
+    /// The model that answered for an Arena model (`selected_model_id`), as Open WebUI shows it.
+    var selectedModelId: String?
+    /// The summary that replaced the conversation before this message when Open WebUI compacted the
+    /// context (`context_compaction`); this message is the checkpoint.
+    var contextSummary: String?
+    /// Marked as a favorite in Open WebUI (`chat:message:favorite`).
+    var favorite = false
+    /// A question's models (`models`): more than one asks each of them, and their replies show side by side.
+    var models: [String] = []
+    /// A reply's column among its question's models (`modelIdx`), as Open WebUI groups them.
+    var modelIdx: Int?
 
     /// Tokens Open WebUI added to this reply's prompt beyond the conversation itself.
     var addedContextTokens: Int {
@@ -73,7 +88,27 @@ struct ChatMessage: Identifiable, Hashable {
 
     /// A message the server posted on the user's behalf, such as a finished sub-agent's report.
     var isInternal: Bool { meta?["internal"]?.bool == true }
-    var isSubAgentReport: Bool { isInternal && meta?["type"]?.string == "subagent" || content.hasPrefix("[ASYNC SUBAGENT COMPLETE") }
+    var isSubAgentReport: Bool { serverKind == .subAgent }
+
+    /// What the server wrote, for messages Open WebUI shows as a row of their own rather than the
+    /// person's bubble (its `isInternalMessage`): they are stored with role `user`. The text's own header
+    /// counts too, for copies whose meta was lost.
+    enum ServerKind { case subAgent, process, timer, chatNote }
+    var serverKind: ServerKind? {
+        guard role == "user" else { return nil }
+        if isInternal {
+            switch meta?["type"]?.string {
+            case "subagent": return .subAgent
+            case "process": return .process
+            case "timer": return .timer
+            case "message": return .chatNote
+            default: break
+            }
+        }
+        if content.hasPrefix("[ASYNC SUBAGENT COMPLETE") { return .subAgent }
+        if content.hasPrefix("[BACKGROUND PROCESS COMPLETE") { return .process }
+        return nil
+    }
 
     var isUser: Bool { role == "user" }
 
@@ -109,11 +144,37 @@ struct ChatMessage: Identifiable, Hashable {
         timestamp = json["timestamp"]?.int
         statusHistory = json["statusHistory"]?.array ?? []
         rating = json["annotation"]?["rating"]?.int
+        ratingReason = json["annotation"]?["reason"]?.string
+        ratingComment = json["annotation"]?["comment"]?.string
+        ratingScore = json["annotation"]?["details"]?["rating"]?.int
         meta = json["meta"]
         usage = json["usage"]
         contextBreakdown = json["contextBreakdown"]
         embeds = json["embeds"]?.array ?? []
         followUps = (json["followUps"]?.array ?? json["follow_ups"]?.array ?? []).compactMap(\.string)
+        selectedModelId = json["selectedModelId"]?.string
+        contextSummary = json["contextSummary"]?.string
+        favorite = json["favorite"]?.bool ?? false
+        models = json["models"]?.array?.compactMap(\.string) ?? []
+        modelIdx = json["modelIdx"]?.int
+    }
+
+    /// A `chat:completion` event's text, sources and picked model, as Open WebUI's chatCompletionEventHandler
+    /// takes them (output items are applied by the caller): `choices` for models that answer without
+    /// output items (a whole message, or a streamed delta), `content` when the server sends the text
+    /// itself (kept beside output items too, for the prompt-size estimate), and sources only when the reply has none yet.
+    mutating func applyCompletion(_ data: JSONValue) {
+        let hasOutput = data["output"]?.array != nil
+        if let sources = data["sources"]?.array, self.sources.isEmpty { self.sources = sources }
+        if !hasOutput, let choice = data["choices"]?[0] {
+            if let whole = choice["message"]?["content"]?.string, !whole.isEmpty {
+                content += whole
+            } else if let delta = choice["delta"]?["content"]?.string, !(content.isEmpty && delta == "\n") {
+                content += delta
+            }
+        }
+        if let text = data["content"]?.string { content = text }
+        if let picked = data["selected_model_id"]?.string, !picked.isEmpty { selectedModelId = picked }
     }
 
     /// Rich UI a tool returned (an HTMLResponse), with the call's name and arguments, in call order.
@@ -210,38 +271,71 @@ struct ChatMessage: Identifiable, Hashable {
     mutating func apply(responseEvent e: JSONValue) {
         let type = e["type"]?.string ?? ""
         if let usage = e["response"]?["usage"], !usage.isNull { self.usage = usage }
-        let index = e["output_index"]?.int ?? max(output.count - 1, 0)
+        // An event names its item by id when it can; the position is the fallback. Positions are kept
+        // near the end of the list so a bad index can't fill the reply with empty items.
+        let byId = e["item_id"]?.string.flatMap { id in output.firstIndex { $0["id"]?.string == id } }
+        let index = Self.clamped(byId ?? e["output_index"]?.int ?? max(output.count - 1, 0), limit: output.count + 16)
         if type.hasSuffix("output_item.added") || type.hasSuffix("output_item.done"), let item = e["item"] {
-            setItem(item, at: index)
+            setItem(item, at: index, insertIfTaken: type.hasSuffix("output_item.added"))
         } else if type.hasSuffix(".delta"), let delta = e["delta"]?.string {
-            if type.contains("code") {
+            if type.contains("function_call_arguments") {
+                appendArguments(delta, at: index)
+            } else if type.contains("code") {
                 appendCode(delta, at: index)
+            } else if type.contains("reasoning_summary") {
+                appendText(delta, at: index, partIndex: e["summary_index"]?.int ?? 0, key: "summary",
+                           partType: "summary_text", reasoning: true)
             } else {
-                appendText(delta, at: index, contentIndex: e["content_index"]?.int ?? 0,
-                           reasoning: type.contains("reasoning"))
+                let reasoning = type.contains("reasoning")
+                appendText(delta, at: index, partIndex: e["content_index"]?.int ?? 0, key: "content",
+                           partType: reasoning ? "reasoning_text" : "output_text", reasoning: reasoning)
             }
         }
     }
 
-    private mutating func setItem(_ item: JSONValue, at index: Int) {
+    private static func clamped(_ index: Int, limit: Int) -> Int { min(max(index, 0), limit) }
+
+    /// Puts an item in place: over the item with the same id, else at its position. A new item
+    /// (`added`) whose position holds a different item is inserted there instead of replacing it.
+    private mutating func setItem(_ item: JSONValue, at index: Int, insertIfTaken: Bool) {
+        // Only `id` names an item: a call's output shares the call's `call_id`.
+        let id = item["id"]?.string
+        if let id, let existing = output.firstIndex(where: { $0["id"]?.string == id }) {
+            output[existing] = item
+            return
+        }
+        if insertIfTaken, id != nil, output.indices.contains(index),
+           let taken = output[index]["id"]?.string, taken != id {
+            output.insert(item, at: index)
+            return
+        }
         while output.count <= index { output.append(["type": "message", "content": []]) }
         output[index] = item
     }
 
-    private mutating func appendText(_ delta: String, at index: Int, contentIndex: Int, reasoning: Bool) {
+    private mutating func appendText(_ delta: String, at index: Int, partIndex: Int, key: String,
+                                     partType: String, reasoning: Bool) {
         while output.count <= index {
             output.append(reasoning ? ["type": "reasoning", "content": []] : ["type": "message", "content": []])
         }
         guard var item = output[index].object else { return }
-        var parts = item["content"]?.array ?? []
-        while parts.count <= contentIndex {
-            parts.append(["type": reasoning ? "reasoning_text" : "output_text", "text": ""])
+        var parts = item[key]?.array ?? []
+        let partIndex = Self.clamped(partIndex, limit: parts.count + 16)
+        while parts.count <= partIndex {
+            parts.append(["type": .string(partType), "text": ""])
         }
-        if var part = parts[contentIndex].object {
+        if var part = parts[partIndex].object {
             part["text"] = .string((part["text"]?.string ?? "") + delta)
-            parts[contentIndex] = .object(part)
+            parts[partIndex] = .object(part)
         }
-        item["content"] = .array(parts)
+        item[key] = .array(parts)
+        output[index] = .object(item)
+    }
+
+    /// Streamed tool-call arguments go to the call, never into the reply's text.
+    private mutating func appendArguments(_ delta: String, at index: Int) {
+        guard output.indices.contains(index), var item = output[index].object else { return }
+        item["arguments"] = .string((item["arguments"]?.string ?? "") + delta)
         output[index] = .object(item)
     }
 

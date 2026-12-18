@@ -5,14 +5,20 @@ import SwiftUI
 struct MarkdownText: View {
     @Environment(Look.self) private var look
     @Environment(\.citationLabels) private var citationLabels
+    /// While a reply streams its sources may not have arrived, so every citation is linked (and shows once
+    /// its source does); a finished reply, or any other text, links only numbers it has sources for.
+    @Environment(\.replyLive) private var replyLive
     let blocks: [Block]
     private let groups: [Group]
+    /// Inside a block quote: gray text, as the quote's own paragraphs are.
+    private let quoted: Bool
 
     typealias Block = Markdown.Block
 
-    init(_ markdown: String) {
+    init(_ markdown: String, quoted: Bool = false) {
         blocks = Markdown.blocks(markdown)
         groups = Self.group(blocks)
+        self.quoted = quoted
     }
 
     /// Runs of plain text blocks share one selectable text view, so a selection can span paragraphs;
@@ -45,7 +51,7 @@ struct MarkdownText: View {
             }
         }
         .textSelection(.enabled)
-        .foregroundStyle(Palette.text)
+        .foregroundStyle(quoted ? Palette.secondaryText : Palette.text)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -71,8 +77,8 @@ struct MarkdownText: View {
             }
             .padding(.leading, (ordered == nil ? 8 : 6) + CGFloat(level) * 22)
         case .quote(let text):
-            Text(inline(text))
-                .font(look.readingFont).foregroundStyle(Palette.secondaryText)
+            // The quote's own Markdown, so a quote inside it (>>), a list or code shows as such, as in the web app.
+            MarkdownText(text, quoted: true)
                 .padding(.leading, 12)
                 .overlay(alignment: .leading) { Rectangle().fill(.separator).frame(width: 3) }
         case .code(let code, let language):
@@ -83,6 +89,8 @@ struct MarkdownText: View {
             }
         case .rule:
             Divider()
+        case .image(let url, let alt):
+            MarkdownImage(url: url, alt: alt)
         }
     }
 
@@ -92,15 +100,17 @@ struct MarkdownText: View {
     }
 
     static var citationScheme: String { Markdown.citationScheme }
-    static func linkCitations(_ text: String) -> String { Markdown.linkCitations(text) }
+    static func linkCitations(_ text: String, known: Set<Int>? = nil) -> String { Markdown.linkCitations(text, known: known) }
     static func parse(_ markdown: String) -> [Block] { Markdown.blocks(markdown) }
 
     /// Paragraphs, headings and list items as one attributed string, spaced like separate blocks.
     private func attributed(_ range: Range<Int>) -> NSAttributedString {
-        let builder = RichTextBuilder(look: look, citationScheme: Self.citationScheme, citationLabels: citationLabels)
+        let builder = RichTextBuilder(look: look, citationScheme: Self.citationScheme, citationLabels: citationLabels,
+                                      citationsPending: replyLive)
         let out = NSMutableAttributedString()
         let spacing = look.density.blockSpacing
         let bodyFont = builder.font(look.bodySize, weight: Look.textWeight, design: look.replyFont.design, family: look.family)
+        let textColor = RichTextBuilder.color(quoted ? "TextSecondary" : "TextPrimary")
         for index in range {
             let first = index == range.lowerBound
             let before: CGFloat = first ? 0 : (isListContinuation(index) ? 3 : spacing)
@@ -109,18 +119,18 @@ struct MarkdownText: View {
             switch blocks[index] {
             case .heading(let level, let text):
                 let size = look.headingSize(level)
-                piece = builder.inline(text, size: size, weight: Look.headingWeight)
+                piece = builder.inline(text, size: size, weight: Look.headingWeight, color: quoted ? textColor : nil)
                 style = builder.paragraphStyle(lineHeight: (size * 1.35).rounded(), spacingBefore: before)
             case .bullet(let text, let ordered, let level, let checked):
                 let nest = CGFloat(level) * 22
                 let indent: CGFloat = 34 + nest
                 piece = NSMutableAttributedString(string: Self.marker(ordered, checked) + "\t",
-                                                  attributes: [.font: bodyFont, .foregroundColor: RichTextBuilder.color("TextPrimary")])
-                piece.append(builder.inline(text))
+                                                  attributes: [.font: bodyFont, .foregroundColor: textColor])
+                piece.append(builder.inline(text, color: quoted ? textColor : nil))
                 style = builder.paragraphStyle(lineHeight: look.lineHeight, spacingBefore: before, indent: indent,
                                                firstIndent: (ordered == nil ? 12 : 6) + nest, tab: indent)
             case .paragraph(let text):
-                piece = builder.inline(text)
+                piece = builder.inline(text, color: quoted ? textColor : nil)
                 style = builder.paragraphStyle(lineHeight: look.lineHeight, spacingBefore: before)
             default:
                 continue
@@ -145,7 +155,7 @@ struct MarkdownText: View {
 
     /// Inline Markdown. Bold renders semibold and inline code slightly smaller, matching desktop chat typography.
     private func inline(_ text: String, size: CGFloat? = nil) -> AttributedString {
-        var result = Markdown.inline(text)
+        var result = Markdown.inline(text, known: replyLive ? nil : Set(citationLabels.keys))
         let size = size ?? look.bodySize
         // Last to first, so replacing a citation leaves the earlier runs' ranges valid.
         for run in result.runs.reversed() {
@@ -173,6 +183,10 @@ struct MarkdownText: View {
                 result[run.range].font = intent.contains(.emphasized) ? bold.italic() : bold
             }
             if run[Markdown.Highlight.self] == true { result[run.range].foregroundColor = look.accent }
+            if run[Markdown.Footnote.self] == true {
+                result[run.range].font = Look.font((size * 0.72).rounded(), weight: Look.textWeight, design: look.replyFont.design, family: look.family)
+                result[run.range].baselineOffset = (size * 0.38).rounded()
+            }
         }
         return result
     }
@@ -181,9 +195,11 @@ struct MarkdownText: View {
 struct CodeBlock: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
+    @Environment(\.replyLive) private var replyLive
     let code: String
     let language: String?
     @State private var copied = false
+    @State private var fullScreen = false
 
     private var hasLanguage: Bool { !(language ?? "").isEmpty }
 
@@ -222,6 +238,14 @@ struct CodeBlock: View {
         }
         .background(Palette.text.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.text.opacity(0.08)))
+        .fullScreenArtifactSheet(isPresented: $fullScreen, title: hasLanguage ? (language ?? "").lowercased() : "Code") {
+            ScrollView([.vertical, .horizontal]) {
+                Text(SyntaxHighlighter.highlight(code, language: language))
+                    .font(look.codeFont).lineSpacing(3).textSelection(.enabled)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 
     @ViewBuilder private var buttons: some View {
@@ -234,6 +258,15 @@ struct CodeBlock: View {
             .buttonStyle(HoverButtonStyle())
             .tip("Preview")
             .accessibilityLabel("Preview")
+            .uiTestID("code.preview")
+        }
+        // Once the block is written: while the reply streams, the code is still growing.
+        if !replyLive {
+            Button { fullScreen = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                .buttonStyle(HoverButtonStyle())
+                .tip("Open Full Screen")
+                .accessibilityLabel("Open Full Screen")
+                .uiTestID("code.fullScreen")
         }
         Button {
             #if os(macOS)
@@ -251,9 +284,10 @@ struct CodeBlock: View {
         .buttonStyle(HoverButtonStyle())
         .tip(copied ? "Copied" : "Copy")
         .accessibilityLabel("Copy")
+        .uiTestID("code.copy")
     }
 
-    private var highlighted: AttributedString { SyntaxHighlighter.highlight(code, language: language) }
+    private var highlighted: AttributedString { SyntaxHighlighter.highlight(code, language: language, live: replyLive) }
 
     /// The page's <title>, or a name from the language.
     static func title(of code: String, language: String?) -> String {
@@ -261,5 +295,68 @@ struct CodeBlock: View {
             return String(code[range]).trimmingCharacters(in: .whitespaces)
         }
         return (language ?? "").lowercased().contains("svg") || code.contains("<svg") ? "SVG preview" : "HTML preview"
+    }
+}
+
+/// A Markdown image: loaded from the server with the session (a relative or same-server link, as generated
+/// images are) or from the web without it, fitted to the column, opening full screen; its alt text when it can't load.
+struct MarkdownImage: View {
+    @Environment(AppModel.self) private var app
+    @Environment(Look.self) private var look
+    let url: String
+    let alt: String
+    @State private var data: Data?
+    @State private var failed = false
+
+    private static let cache: NSCache<NSString, NSData> = {
+        let cache = NSCache<NSString, NSData>()
+        cache.totalCostLimit = 64 << 20
+        return cache
+    }()
+
+    var body: some View {
+        Group {
+            if let data, let image = ImageFileView.still(data) {
+                let size = image.size
+                Self.picture(image)
+                    .resizable()
+                    .aspectRatio(contentMode: .fit)
+                    .frame(maxWidth: min(size.width, look.columnWidth), maxHeight: min(size.height, 520), alignment: .leading)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .fullScreenArtifact(alt.isEmpty ? "Image" : alt) { ImageFileView(data: data, isSVG: false) }
+                    .accessibilityLabel(alt.isEmpty ? "Image" : alt)
+            } else if failed {
+                Label(alt.isEmpty ? url : alt, systemImage: "photo")
+                    .font(look.readingFont).foregroundStyle(Palette.secondaryText)
+            } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Palette.text.opacity(0.06))
+                    .frame(width: 240, height: 160)
+                    .overlay { ProgressView().controlSize(.small) }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .uiTestID("markdown.image")
+        .task(id: url) { await load() }
+    }
+
+    private static func picture(_ image: PlatformImage) -> Image {
+        #if os(macOS)
+        Image(nsImage: image)
+        #else
+        Image(uiImage: image)
+        #endif
+    }
+
+    private func load() async {
+        if let hit = Self.cache.object(forKey: url as NSString) { data = hit as Data; return }
+        do {
+            guard let api = app.api else { failed = true; return }
+            let loaded = try await api.markdownImage(url)
+            Self.cache.setObject(loaded as NSData, forKey: url as NSString, cost: loaded.count)
+            data = loaded
+        } catch {
+            if !Task.isCancelled { failed = true }
+        }
     }
 }

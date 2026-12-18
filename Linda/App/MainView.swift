@@ -69,7 +69,7 @@ struct MainView: View {
             switch show {
             case "new": app.selection = .newChat
             case "search": app.selection = .search
-            case "plugins": app.selection = .plugins
+            case "plugins": app.openSettings(.tools)
             case "firstchat":
                 try? await Task.sleep(for: .seconds(2))
                 if let first = app.chats.first { app.selection = .chat(first.id) }
@@ -126,6 +126,12 @@ struct MainView: View {
             }
         }
         .animation(.easeOut(duration: 0.12), value: app.showingSearch)
+        .overlay {
+            if let editor = app.workspaceEditor {
+                WorkspaceEditorOverlay(editor: editor).transition(.opacity)
+            }
+        }
+        .animation(.easeOut(duration: 0.12), value: app.workspaceEditor?.id)
         .background {
             Button("Search") { app.showingSearch.toggle() }
                 .keyboardShortcut("k", modifiers: .command)
@@ -140,7 +146,7 @@ struct MainView: View {
         }
         #if os(iOS)
         .inspector(isPresented: Binding(get: { app.hasPanel },
-                                        set: { if !$0 { app.openSource = nil; app.openArtifact = nil; app.openSubAgents = nil } })) {
+                                        set: { if !$0 { app.openSource = nil; app.openArtifact = nil; app.openSubAgents = nil; app.openDocument = nil } })) {
             sidePanel.inspectorColumnWidth(min: 360, ideal: 450, max: 1400)
         }
         #endif
@@ -200,26 +206,36 @@ struct MainView: View {
     /// The artifact, source or sub-agent thread beside the page.
     @ViewBuilder private var sidePanel: some View {
         if let artifact = app.openArtifact {
-            ArtifactPanel(artifact: artifact).id(artifact.id)
+            ArtifactPanel(artifact: artifact).id(artifact.id).uiTestContainer("artifact.panel")
         } else if let selection = app.openSource {
             SourcePanel(selection: selection).id(selection.id)
         } else if let subAgents = app.openSubAgents {
             SubAgentPanel(state: subAgents)
+        } else if let document = app.openDocument {
+            DocumentPanel(state: document).id(document.panelId)
         }
+    }
+
+    private var chatController: ChatController {
+        // Made when the chat was opened; making it here would change state during the view update.
+        if case .chat(let id) = app.selection { return app.loadedController(for: id) ?? app.controller(for: id) }
+        return app.draft
     }
 
     @ViewBuilder private var pageDetail: some View {
         switch app.selection {
-        case .chat(let id):
-            ChatView(chat: app.controller(for: id))
-                .id(id)
         case .search:
             SearchView()
-        case .plugins:
-            PluginsView()
-        case .newChat, .none:
-            ChatView(chat: app.draft)
-                .id(app.draft.id)
+        case .library:
+            LibraryView()
+        case .automations:
+            AutomationsView()
+        default:
+            // One place for a chat, keyed by its controller: a new chat that gets its id stays the same
+            // page (same composer, focus and scroll position) instead of being rebuilt mid-reply.
+            let chat = chatController
+            ChatView(chat: chat)
+                .id(chat.id)
         }
     }
 }
@@ -298,6 +314,8 @@ struct PanelToolbar<Actions: ToolbarContent>: ViewModifier {
     let icon: String
     let title: String
     var subtitle: String? = nil
+    /// How many of the pane's own buttons sit in the toolbar over the title, so the title stops short of them.
+    var actionCount = 0
     var close: () -> Void
     @ToolbarContentBuilder var actions: () -> Actions
 
@@ -312,7 +330,8 @@ struct PanelToolbar<Actions: ToolbarContent>: ViewModifier {
                     if let subtitle { Text(subtitle).font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1) }
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 16)
+                .padding(.leading, 16)
+                .padding(.trailing, 16 + CGFloat(actionCount + 2) * 38)
                 .frame(height: 52)
                 .allowsHitTesting(false)
                 Divider()
@@ -326,6 +345,7 @@ struct PanelToolbar<Actions: ToolbarContent>: ViewModifier {
                             .help("Hide panel")
                         Button(action: close) { Label("Close", systemImage: "xmark") }
                             .help("Close")
+                            .uiTestID("panel.close")
                     }
                 }
             }

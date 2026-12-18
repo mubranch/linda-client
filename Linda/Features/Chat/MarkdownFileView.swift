@@ -32,7 +32,9 @@ struct MarkdownFileView: View {
 
     /// The text without YAML front matter, which is metadata rather than part of the page.
     static func body(of text: String) -> String {
-        guard text.hasPrefix("---\n") || text.hasPrefix("---\r\n") else { return text }
+        // "\r\n" is one Character, which the "\n" searches below wouldn't find.
+        let text = text.replacingOccurrences(of: "\r\n", with: "\n")
+        guard text.hasPrefix("---\n") else { return text }
         let rest = text.drop { $0 != "\n" }.dropFirst()
         guard let close = rest.range(of: "\n---") else { return text }
         let after = rest[close.upperBound...].drop { $0 != "\n" }

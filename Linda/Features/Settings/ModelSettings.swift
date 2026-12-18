@@ -5,6 +5,11 @@ struct ModelSettings: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
     @State private var filter = ""
+    @State private var renaming: AIModel?
+    @State private var newName = ""
+    @State private var renameError: String?
+
+    private var isAdmin: Bool { app.user?.role == "admin" }
 
     private var shown: [AIModel] {
         let q = filter.trimmingCharacters(in: .whitespaces).lowercased()
@@ -13,18 +18,47 @@ struct ModelSettings: View {
 
     var body: some View {
         SettingsPage {
-            SettingsGroup("Context window") {
-                Text("How many tokens each model can hold. The ring under the chat bar fills against this. Leave a field empty to use what the server reports, or the token-usage plugin's figure.")
+            ParameterSettings()
+            SettingsGroup("Models") {
+                Text("The field is how many tokens each model can hold: the ring under the chat bar fills against it. Leave it empty to use what the server reports, or the token-usage plugin's figure." + (isAdmin ? " Rename changes the name everyone on the server sees." : ""))
                     .font(look.captionFont).foregroundStyle(Palette.secondaryText)
                     .padding(.vertical, 10)
                 TextField("Filter models", text: $filter).textFieldStyle(SoftTextFieldStyle())
                     .padding(.bottom, 6)
                 ForEach(shown) { model in
                     SettingRow(model.name, detail: detail(model)) {
-                        ContextField(modelId: model.id, placeholder: model.contextWindow.map(Self.short) ?? "Auto")
+                        HStack(spacing: 8) {
+                            if isAdmin {
+                                Button("Rename") { newName = model.name; renaming = model }
+                                    .buttonStyle(SettingButtonStyle())
+                            }
+                            ContextField(modelId: model.id, placeholder: model.contextWindow.map(Self.short) ?? "Auto")
+                        }
                     }
                 }
             }
+        }
+        .alert("Rename Model", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $newName)
+            Button("Rename") { if let model = renaming { Task { await rename(model) } } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Everyone on the server sees the new name. The model's id doesn't change.")
+        }
+        .alert("Couldn't rename the model", isPresented: Binding(get: { renameError != nil }, set: { if !$0 { renameError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(renameError ?? "")
+        }
+    }
+
+    private func rename(_ model: AIModel) async {
+        guard let api = app.api else { return }
+        do {
+            try await Authoring.rename(model, to: newName, api: api)
+            await app.refresh()
+        } catch {
+            renameError = error.localizedDescription
         }
     }
 
@@ -47,7 +81,7 @@ struct ModelSettings: View {
         let units: [(String, Double)] = [("ki", 1_024), ("mi", 1_048_576), ("k", 1_000), ("m", 1_000_000)]
         for (suffix, factor) in units where t.hasSuffix(suffix) {
             guard let d = Double(t.dropLast(suffix.count)) else { return nil }
-            return Int(d * factor)
+            return Int(exactly: (d * factor).rounded())
         }
         return Int(t)
     }
@@ -80,5 +114,99 @@ private struct ContextField: View {
             app.contextWindows[modelId] = nil
             text = ""
         }
+    }
+}
+
+/// Open WebUI's Advanced Parameters for every model: empty fields leave the model's own defaults.
+struct ParameterSettings: View {
+    @Environment(AppModel.self) private var app
+    @Environment(Look.self) private var look
+
+    private struct Param {
+        let key: String
+        let title: String
+        let detail: String
+        var integer = false
+    }
+
+    private static let params: [Param] = [
+        Param(key: "temperature", title: "Temperature", detail: "Higher is more varied, lower is more focused. Often 0 to 1."),
+        Param(key: "max_tokens", title: "Max tokens", detail: "The longest a reply can be, in tokens.", integer: true),
+        Param(key: "top_p", title: "Top P", detail: "Samples from the most likely words that add up to this share. 0 to 1."),
+        Param(key: "top_k", title: "Top K", detail: "Samples from this many of the most likely words.", integer: true),
+        Param(key: "min_p", title: "Min P", detail: "Skips words less likely than this share of the likeliest one."),
+        Param(key: "frequency_penalty", title: "Frequency penalty", detail: "Discourages repeating the same words."),
+        Param(key: "presence_penalty", title: "Presence penalty", detail: "Encourages new topics."),
+        Param(key: "seed", title: "Seed", detail: "The same seed gives the same reply to the same prompt.", integer: true),
+    ]
+
+    var body: some View {
+        let prefs = app.userSettings
+        SettingsGroup("Parameters") {
+            Text("Used with every model, and shared with Open WebUI on the web. Leave a field empty for the model's default.")
+                .font(look.captionFont).foregroundStyle(Palette.secondaryText)
+                .padding(.vertical, 10)
+            ForEach(Self.params, id: \.key) { param in
+                SettingRow(param.title, tag: "Server", detail: param.detail) {
+                    ParamField(text: Self.text(prefs.params[param.key])) { text in
+                        // Text that isn't a number keeps the saved value (and stays in the field).
+                        guard let value = Self.value(text, integer: param.integer) else { return }
+                        prefs.setParam(param.key, value.isNull ? nil : value)
+                    }
+                }
+            }
+            SettingRow("Stop sequences", tag: "Server", detail: "Text that ends a reply when the model writes it. Separate several with commas.") {
+                ParamField(text: (prefs.params["stop"]?.array ?? []).compactMap(\.string).joined(separator: ","), width: 180) { text in
+                    let parts = text.split(separator: ",").map { String($0) }.filter { !$0.isEmpty }
+                    prefs.setParam("stop", parts.isEmpty ? nil : .array(parts.map { .string($0) }))
+                }
+            }
+            SettingRow("Function calling", tag: "Server", detail: "Native uses the model's own tool calling. Legacy prompts for tools and works with more models.") {
+                Picker("Function calling", selection: Binding(
+                    get: { prefs.params["function_calling"]?.string ?? "" },
+                    set: { prefs.setParam("function_calling", $0.isEmpty ? nil : .string($0)) }
+                )) {
+                    Text("Default").tag("")
+                    Text("Native").tag("native")
+                    Text("Legacy").tag("legacy")
+                }
+                .labelsHidden().fixedSize()
+            }
+        }
+    }
+
+    static func text(_ value: JSONValue?) -> String {
+        guard let value, !value.isNull else { return "" }
+        return value.string ?? ""
+    }
+
+    /// `.null` for an empty field (use the model's default), nil for text that isn't a
+    /// finite number, otherwise the number. A decimal comma ("0,7") is accepted.
+    static func value(_ text: String, integer: Bool) -> JSONValue? {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty else { return .null }
+        guard let d = Double(t.replacingOccurrences(of: ",", with: ".")), d.isFinite else { return nil }
+        return .number(integer ? d.rounded() : d)
+    }
+}
+
+/// A short field that saves when it loses focus or on Return.
+private struct ParamField: View {
+    let text: String
+    var width: CGFloat = 110
+    let commit: (String) -> Void
+    @State private var value = ""
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        TextField("Default", text: $value)
+            .textFieldStyle(SoftTextFieldStyle())
+            .multilineTextAlignment(.trailing)
+            .frame(width: width)
+            .focused($focused)
+            .onAppear { value = text }
+            .onChange(of: text) { _, new in if !focused { value = new } }
+            .onSubmit { commit(value) }
+            .onChange(of: focused) { _, isFocused in if !isFocused, value != text { commit(value) } }
     }
 }

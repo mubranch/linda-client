@@ -83,15 +83,40 @@ private struct NoticeToast: View {
 /// Runs the JavaScript a plugin sends with `__event_call__({"type": "execute"})`, as Open WebUI's web
 /// app does (the code is the body of an async function; what it returns goes back to the plugin).
 @MainActor
-final class ScriptRunner: NSObject {
+final class ScriptRunner: NSObject, WKNavigationDelegate {
     static let shared = ScriptRunner()
+    private static let blankPage = "<!DOCTYPE html><html><body></body></html>"
     private lazy var webView: WKWebView = {
-        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
-        view.loadHTMLString("<!DOCTYPE html><html><body></body></html>", baseURL: nil)
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        let view = WKWebView(frame: CGRect(x: 0, y: 0, width: 400, height: 300), configuration: config)
+        view.navigationDelegate = self
+        view.loadHTMLString(Self.blankPage, baseURL: nil)
         return view
     }()
 
-    func run(_ code: String) async -> JSONValue {
+    /// Always answers, at the latest after `timeout`: plugin code written for the web app may wait on page
+    /// content that doesn't exist here, and the server waits for the reply with no time limit.
+    func run(_ code: String, timeout: Duration = .seconds(60)) async -> JSONValue {
+        let once = Once()
+        return await withCheckedContinuation { continuation in
+            once.continuation = continuation
+            let timer = Task { @MainActor in
+                try? await Task.sleep(for: timeout)
+                guard !Task.isCancelled, once.continuation != nil else { return }
+                once.finish(["error": .string("Timed out: the script didn't finish in time.")])
+                // Drop whatever the script left pending.
+                self.webView.loadHTMLString(Self.blankPage, baseURL: nil)
+            }
+            Task { @MainActor in
+                let value = await self.evaluate(code)
+                timer.cancel()
+                once.finish(value)
+            }
+        }
+    }
+
+    private func evaluate(_ code: String) async -> JSONValue {
         do {
             // Passed back as JSON text, so values arrive as the plugin would get them from a browser.
             let wrapped = "const __value = await (async () => {\n\(code)\n})(); return JSON.stringify(__value === undefined ? null : __value);"
@@ -101,6 +126,20 @@ final class ScriptRunner: NSObject {
             return value
         } catch {
             return ["error": .string(error.localizedDescription)]
+        }
+    }
+
+    /// The runner stays on its blank page: scripts can't navigate it somewhere else for later calls.
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        guard let url = action.request.url else { return .allow }
+        return url.scheme == "about" ? .allow : .cancel
+    }
+
+    @MainActor private final class Once {
+        var continuation: CheckedContinuation<JSONValue, Never>?
+        func finish(_ value: JSONValue) {
+            continuation?.resume(returning: value)
+            continuation = nil
         }
     }
 }
@@ -134,7 +173,38 @@ struct EmbedView: View {
                 .frame(maxWidth: .infinity)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
+                .fullScreenArtifact(Self.title(source)) { FullScreenEmbed(source: source, args: args, onMessage: onMessage) }
         }
+    }
+
+    static func title(_ source: EmbedWebView.Source) -> String {
+        if case .url(let url) = source, let host = url.host() { return host }
+        return "Rich UI"
+    }
+}
+
+/// An embed in the full-screen sheet: its own web view, filling the sheet and scrolling. Sending from
+/// it closes the sheet first, so the chat can ask the person to confirm.
+private struct FullScreenEmbed: View {
+    @Environment(\.dismiss) private var dismiss
+    let source: EmbedWebView.Source
+    let args: String?
+    let onMessage: (EmbedView.EmbedMessage) -> Void
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        EmbedWebView(source: source, args: args, height: $height, onMessage: { message in
+            switch message {
+            case .prompt:
+                onMessage(message)
+            case .submitPrompt, .submit:
+                dismiss()
+                Task {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    onMessage(message)
+                }
+            }
+        }, fill: true)
     }
 }
 
@@ -144,6 +214,8 @@ struct EmbedWebView: PlatformViewRepresentable {
     let args: String?
     @Binding var height: CGFloat
     let onMessage: (EmbedView.EmbedMessage) -> Void
+    /// Full screen: the page fills the view, scrolls and zooms instead of passing scrolls to the chat.
+    var fill = false
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
         var parent: EmbedWebView
@@ -151,6 +223,7 @@ struct EmbedWebView: PlatformViewRepresentable {
         init(_ parent: EmbedWebView) { self.parent = parent }
 
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            guard message.frameInfo.isMainFrame else { return }   // not from frames the embed loads
             let data = JSONValue.from(message.body)
             switch data["type"]?.string {
             case "linda:size", "iframe:height":
@@ -203,13 +276,16 @@ struct EmbedWebView: PlatformViewRepresentable {
       const send = (m) => { try { webkit.messageHandlers.embed.postMessage(m); } catch (e) {} };
       window.addEventListener('message', (e) => { if (e.data && typeof e.data === 'object' && e.data.type) send(e.data); });
       const report = () => {
-        const d = document.documentElement, b = document.body;
-        const h = Math.max(d ? d.scrollHeight : 0, b ? b.scrollHeight : 0, b ? b.offsetHeight : 0);
+        // The body's own box, not scrollHeight (never less than the viewport), so the embed can shrink.
+        const b = document.body;
+        if (!b) return;
+        const s = getComputedStyle(b);
+        const h = Math.ceil(b.getBoundingClientRect().height + (parseFloat(s.marginTop) || 0) + (parseFloat(s.marginBottom) || 0));
         send({ type: 'linda:size', height: h });
       };
       const start = () => {
         report();
-        try { new ResizeObserver(report).observe(document.documentElement); } catch (e) {}
+        try { const o = new ResizeObserver(report); o.observe(document.documentElement); if (document.body) o.observe(document.body); } catch (e) {}
         window.addEventListener('load', report);
         setTimeout(report, 300); setTimeout(report, 1200);
       };
@@ -219,21 +295,23 @@ struct EmbedWebView: PlatformViewRepresentable {
 
     private func make(_ context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()   // no storage shared between embeds, chats or launches
         let content = config.userContentController
         content.add(context.coordinator, name: "embed")
         if let args, let literal = try? String(data: JSONEncoder().encode(args), encoding: .utf8) {
             content.addUserScript(WKUserScript(source: "window.args = \(literal);", injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
         content.addUserScript(WKUserScript(source: Self.bridge, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        let view = SnippetWebView(frame: .zero, configuration: config)
+        let view = fill ? WKWebView(frame: .zero, configuration: config) : SnippetWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         view.uiDelegate = context.coordinator
         #if os(macOS)
         view.setValue(false, forKey: "drawsBackground")
+        view.allowsMagnification = fill
         #else
         view.isOpaque = false
         view.backgroundColor = .clear
-        view.scrollView.isScrollEnabled = false
+        view.scrollView.isScrollEnabled = fill
         view.scrollView.backgroundColor = .clear
         #endif
         return view
@@ -330,16 +408,23 @@ struct AuthorizedImage: View {
     @Environment(AppModel.self) private var app
     let url: URL
     @State private var image: PlatformImage?
+    /// The file as loaded, for the full-screen view (which zooms and plays animation).
+    @State private var data: Data?
     @State private var failed = false
 
     var body: some View {
         Group {
             if let image {
-                #if os(macOS)
-                Image(nsImage: image).resizable().scaledToFit()
-                #else
-                Image(uiImage: image).resizable().scaledToFit()
-                #endif
+                Group {
+                    #if os(macOS)
+                    Image(nsImage: image).resizable().scaledToFit()
+                    #else
+                    Image(uiImage: image).resizable().scaledToFit()
+                    #endif
+                }
+                .fullScreenArtifact("Image", isAvailable: data != nil) {
+                    if let data { ImageFileView(data: data, isSVG: false) }
+                }
             } else if failed {
                 Label("Couldn't load the image", systemImage: "photo").foregroundStyle(Palette.secondaryText)
             } else {
@@ -353,14 +438,26 @@ struct AuthorizedImage: View {
 
     private func load() async {
         var request = URLRequest(url: url)
-        if let api = app.api, let token = api.token, url.host == api.baseURL.host {
+        if let api = app.api, let token = api.token, Self.sameOrigin(url, api.baseURL) {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         guard let (data, _) = try? await URLSession.shared.data(for: request), let picture = ImageFileView.still(data) else {
             failed = true
             return
         }
+        self.data = data
         image = picture
+    }
+
+    /// The session token only goes to the server itself: same scheme, host and port (default ports filled in).
+    static func sameOrigin(_ a: URL, _ b: URL) -> Bool {
+        func origin(_ url: URL) -> (String, String, Int)? {
+            guard let scheme = url.scheme?.lowercased(), let host = url.host?.lowercased() else { return nil }
+            let port = url.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : -1)
+            return (scheme, host, port)
+        }
+        guard let x = origin(a), let y = origin(b) else { return false }
+        return x == y
     }
 }
 
@@ -470,33 +567,27 @@ struct ValvesSheet: View {
     @State private var loaded = false
     @State private var saving = false
     @State private var error: String?
+    /// The current values couldn't be read; saving would overwrite them, so Save stays off.
+    @State private var loadFailed = false
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if !loaded {
-                    ProgressView()
-                } else if fields.isEmpty {
-                    Text(target.user ? "\(target.name) has no settings for you to change." : "\(target.name) has no settings.")
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(fields) { field in
-                    ValveRow(field: field, value: Binding(get: { values[field.key] ?? .null }, set: { values[field.key] = $0 }))
-                }
-                if let error { Text(error).foregroundStyle(.red) }
-            }
-            .formStyle(.grouped)
-            .navigationTitle(target.user ? "Your settings for \(target.name)" : "\(target.name) settings")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(saving ? "Saving…" : "Save") { Task { await save() } }.disabled(fields.isEmpty || saving)
+        SheetContainer(target.user ? "Your Settings" : "Settings", subtitle: target.name, width: .form, height: fields.isEmpty ? nil : 520,
+                       primary: SheetAction(title: "Save", isEnabled: !fields.isEmpty && !loadFailed, isBusy: saving) {
+                           Task { await save() }
+                       },
+                       error: error, id: "valves") {
+            if !loaded {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+            } else if fields.isEmpty && !loadFailed {
+                SheetNote(text: target.user ? "\(target.name) has no settings for you to change." : "\(target.name) has no settings.")
+            } else {
+                SheetSection {
+                    ForEach(fields) { field in
+                        ValveRow(field: field, value: Binding(get: { values[field.key] ?? .null }, set: { values[field.key] = $0 }))
+                    }
                 }
             }
         }
-        #if os(macOS)
-        .frame(minWidth: 520, minHeight: 420)
-        #endif
         .task { await load() }
     }
 
@@ -509,6 +600,7 @@ struct ValvesSheet: View {
             for field in fields { values[field.key] = current?[field.key] ?? .null }
             self.values = values
         } catch {
+            loadFailed = true
             self.error = error.localizedDescription
         }
         loaded = true
@@ -516,6 +608,10 @@ struct ValvesSheet: View {
 
     private func save() async {
         guard let api = app.api else { return }
+        if let bad = fields.first(where: { !$0.accepts(values[$0.key] ?? .null) }) {
+            error = "\(bad.title) must be a number."
+            return
+        }
         saving = true
         defer { saving = false }
         var body: [String: JSONValue] = [:]
@@ -570,8 +666,12 @@ struct ValveField: Identifiable, Hashable {
             } else if input?["type"]?.string == "multiselect", input?["options"] != nil {
                 control = .multiChoice(options(input?["options"]))
             } else if input?["type"]?.string == "range" {
-                control = .range(min: property["minimum"]?.double ?? 0, max: property["maximum"]?.double ?? 100,
-                                 step: input?["step"]?.double ?? (type == "integer" ? 1 : 0.1))
+                // A schema with only a lower bound above 100, or a step of 0, must not make an empty range or NaN.
+                let fallbackStep = type == "integer" ? 1.0 : 0.1
+                let step = input?["step"]?.double.flatMap { $0 > 0 && $0.isFinite ? $0 : nil } ?? fallbackStep
+                let low = property["minimum"]?.double.flatMap { $0.isFinite ? $0 : nil } ?? 0
+                let high = property["maximum"]?.double.flatMap { $0.isFinite ? $0 : nil } ?? 100
+                control = .range(min: low, max: Swift.max(high, low + step), step: step)
             } else if type == "integer" || type == "number" {
                 control = .number(integer: type == "integer")
             } else if type == "array" {
@@ -591,6 +691,13 @@ struct ValveField: Identifiable, Hashable {
         }
     }
 
+    /// False for a number field whose text isn't a number (sending it would silently reset it to the default).
+    func accepts(_ value: JSONValue) -> Bool {
+        guard case .number = control, case .string(let text) = value else { return true }
+        let trimmed = text.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty || Double(trimmed) != nil
+    }
+
     /// The value as the server takes it: lists typed as text are split on commas; an empty field that
     /// can be null is null.
     func outgoing(_ value: JSONValue) -> JSONValue {
@@ -598,7 +705,7 @@ struct ValveField: Identifiable, Hashable {
         case (.list, .string(let text)):
             return .array(text.split(separator: ",").map { .string($0.trimmingCharacters(in: .whitespaces)) }.filter { $0.string?.isEmpty == false })
         case (.number(let integer), .string(let text)):
-            guard let number = Double(text) else { return .null }
+            guard let number = Double(text.trimmingCharacters(in: .whitespaces)) else { return .null }
             return .number(integer ? number.rounded() : number)
         case (_, .string("")) where nullable:
             return .null
@@ -625,20 +732,14 @@ private struct ValveRow: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(field.title + (field.required ? " *" : ""))
-                Spacer()
-                Picker("", selection: isCustom) {
-                    Text(field.required ? "None" : "Default").tag(false)
-                    Text("Custom").tag(true)
-                }
-                .labelsHidden().pickerStyle(.segmented).fixedSize()
+        SheetField(field.title + (field.required ? " *" : ""), detail: field.detail.isEmpty ? nil : field.detail) {
+            Picker(field.title, selection: isCustom) {
+                Text(field.required ? "None" : "Default").tag(false)
+                Text("Custom").tag(true)
             }
-            if !value.isNull { control }
-            if !field.detail.isEmpty {
-                Text(LocalizedStringKey(field.detail)).font(.caption).foregroundStyle(.secondary)
-            }
+            .pickerStyle(.segmented).fixedSize()
+        } below: {
+            if !value.isNull { control.textFieldStyle(.plain) }
         }
     }
 
@@ -655,7 +756,7 @@ private struct ValveRow: View {
         switch field.control {
         case .toggle:
             Toggle(field.title, isOn: Binding(get: { value.bool ?? false }, set: { value = .bool($0) }))
-                .labelsHidden().toggleStyle(.accentSwitch)
+                .labelsHidden().toggleStyle(.switch)
         case .choice(let options):
             Picker(field.title, selection: Binding(get: { value.string ?? value.double?.formatted() ?? "" }, set: { picked in
                 // Numbers in an enum stay numbers.
@@ -688,13 +789,13 @@ private struct ValveRow: View {
                                                         set: { value = .string($0.hexString) }), supportsOpacity: false)
                 .labelsHidden()
         case .number:
-            TextField(field.title, text: text).labelsHidden()
+            TextField(field.title, text: text, prompt: Text("A number")).labelsHidden()
         case .list:
-            TextField("Comma-separated", text: text).labelsHidden()
+            TextField("Comma-separated", text: text, prompt: Text("Comma-separated")).labelsHidden()
         case .multiline:
-            TextField(field.title, text: text, axis: .vertical).lineLimit(3...8).labelsHidden()
+            TextField(field.title, text: text, prompt: Text("Value"), axis: .vertical).lineLimit(3...8).labelsHidden()
         case .text:
-            TextField(field.title, text: text).labelsHidden()
+            TextField(field.title, text: text, prompt: Text("Value")).labelsHidden()
         }
     }
 }

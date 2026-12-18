@@ -30,12 +30,14 @@ struct ContextRing: View {
 
     var body: some View {
         let f = fraction ?? 0
+        // A filled slice inside a thin outline, like a pie chart, not a short arc on a gray track:
+        // that is what an activity spinner looks like, and a nearly empty context read as one that
+        // spun forever.
         ZStack {
-            Circle().stroke(Palette.secondaryText.opacity(0.25), lineWidth: 2)
-            Circle()
-                .trim(from: 0, to: max(f, used == nil ? 0 : 0.02))
-                .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                .rotationEffect(.degrees(-90))
+            Circle().strokeBorder(Palette.secondaryText.opacity(0.45), lineWidth: 1.25)
+            ContextSlice(fraction: used == nil ? 0 : max(f, 0.03))
+                .fill(tint)
+                .padding(2.5)
                 .animation(.snappy, value: f)
         }
         .frame(width: 14, height: 14)
@@ -107,5 +109,28 @@ struct ContextRing: View {
     private var summary: String {
         if let fraction { return "\(Int((fraction * 100).rounded())) percent, \(detail)" }
         return detail
+    }
+}
+
+/// The used part of the context as a pie slice from twelve o'clock, clockwise.
+private struct ContextSlice: Shape {
+    var fraction: Double
+
+    var animatableData: Double {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard fraction > 0 else { return path }
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = min(rect.width, rect.height) / 2
+        if fraction >= 1 { return Path(ellipseIn: rect) }
+        path.move(to: center)
+        path.addArc(center: center, radius: radius, startAngle: .degrees(-90),
+                    endAngle: .degrees(-90 + 360 * fraction), clockwise: false)
+        path.closeSubpath()
+        return path
     }
 }

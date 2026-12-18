@@ -7,6 +7,8 @@ struct SubAgentThreadList: View {
     @Environment(\.inTitleBar) private var inTitleBar
     let threads: [SubAgentThread]
     let open: (SubAgentThread) -> Void
+    /// Stops a working sub-agent, as the web app's Stop; nil hides it.
+    var stop: ((SubAgentThread) -> Void)? = nil
 
     var body: some View {
         VStack(spacing: 0) {
@@ -21,16 +23,25 @@ struct SubAgentThreadList: View {
                 Divider()
             }
             if threads.isEmpty {
-                ContentUnavailableView("No sub-agents yet", systemImage: "person.2",
+                ContentUnavailableView("No sub-agents yet", systemImage: "text.append",
                                        description: Text("When a reply hands work to a sub-agent, its thread shows up here."))
                     .frame(maxHeight: .infinity)
             } else {
                 ScrollView {
                     VStack(spacing: 2) {
                         ForEach(threads) { thread in
-                            Button { open(thread) } label: { row(thread) }
-                                .buttonStyle(RowHoverButtonStyle())
-                                .tip("Open thread")
+                            HStack(spacing: 4) {
+                                Button { open(thread) } label: { row(thread) }
+                                    .buttonStyle(RowHoverButtonStyle())
+                                    .tip("Open thread")
+                                    .uiTestID("subagents.thread.\(thread.id)")
+                                if thread.isActive, let stop {
+                                    Button("Stop") { stop(thread) }
+                                        .buttonStyle(SoftFieldButtonStyle())
+                                        .tip("Stop this sub-agent")
+                                        .uiTestID("subagents.stop.\(thread.id)")
+                                }
+                            }
                         }
                     }
                     .padding(10)
@@ -60,6 +71,7 @@ struct SubAgentThreadList: View {
         if let model = thread.modelId { parts.append(app.modelName(model)) }
         let status = switch thread.status {
         case .running: "Working"
+        case .waiting: "Waiting for you"
         case .done: "Done"
         case .failed: "Failed"
         case .stopped: "Stopped"
@@ -75,7 +87,7 @@ struct SubAgentStatusIcon: View {
     let status: SubAgentThread.Status
 
     var body: some View {
-        Image(systemName: "person.crop.circle")
+        Image(systemName: "text.append")
             .font(.system(size: 15, weight: .light))
             .foregroundStyle(Palette.secondaryText)
             .frame(width: 20, height: 20)
@@ -92,6 +104,7 @@ struct SubAgentStatusIcon: View {
     private var color: Color? {
         switch status {
         case .running: .green
+        case .waiting: .yellow
         case .failed: .red
         case .done, .stopped: nil
         }

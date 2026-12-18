@@ -6,15 +6,27 @@ struct SessionUser: Codable, Hashable, Sendable {
     var email: String
     var role: String
     var token: String?
+    /// Profile fields (Settings › Account), for prompts' `{{USER_BIO}}` and the like; older servers leave them out.
+    var bio: String?
+    var gender: String?
+    /// yyyy-MM-dd.
+    var dateOfBirth: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, email, role, token, bio, gender
+        case dateOfBirth = "date_of_birth"
+    }
 }
 
 struct ServerConfig: Decodable, Sendable {
     var name: String?
     var version: String?
     var features: [String: JSONValue]?
+    /// Speech settings the server exposes, such as `tts.voice` (its default voice).
+    var audio: JSONValue?
 
     enum CodingKeys: String, CodingKey {
-        case name, version, features
+        case name, version, features, audio
     }
 
     func feature(_ key: String) -> Bool { features?[key]?.bool ?? false }
@@ -26,12 +38,111 @@ struct ToolItem: Decodable, Identifiable, Hashable, Sendable {
     var name: String
     var meta: JSONValue?
     var description: String { meta?["description"]?.string ?? "" }
+
+    /// The icon Open WebUI 0.14.1's tools menu shows for it: `meta.profile_image_url` (a server path or a web
+    /// or data: URL), else the tool's own `manifest.icon_url`; nil leaves the wrench.
+    func iconURL(_ api: APIClient) -> URL? {
+        api.iconURL(meta?["profile_image_url"]) ?? api.iconURL(meta?["manifest"]?["icon_url"])
+    }
+}
+
+/// A prompt saved in Workspace › Prompts, offered as a slash command in the composer (GET /api/v1/prompts/).
+struct PromptCommand: Identifiable, Hashable, Sendable {
+    var id: String
+    /// The command without its slash: `summarize` for /summarize.
+    var command: String
+    var name: String
+    var content: String
+
+    /// Read leniently, as versions differ: the command with or without its slash, `name` (newer) or
+    /// `title` (older). Nil for an entry without a command or content, or one switched off (`is_active` false).
+    nonisolated init?(json: JSONValue) {
+        guard var command = json["command"]?.string?.trimmingCharacters(in: .whitespaces),
+              let content = json["content"]?.string, json["is_active"]?.bool != false else { return nil }
+        if command.hasPrefix("/") { command.removeFirst() }
+        guard !command.isEmpty else { return nil }
+        self.command = command
+        self.content = content
+        name = json["name"]?.string ?? json["title"]?.string ?? command
+        id = json["id"]?.string ?? command
+    }
+
+    nonisolated init(id: String? = nil, command: String, name: String, content: String) {
+        self.id = id ?? command
+        self.command = command
+        self.name = name
+        self.content = content
+    }
+
+    /// Prompts from the list response: a bare array, or a page with `items`. Entries that don't read are skipped.
+    nonisolated static func list(from json: JSONValue) -> [PromptCommand] {
+        (json.array ?? json["items"]?.array ?? []).compactMap(PromptCommand.init(json:))
+    }
+}
+
+/// A skill from Workspace › Skills (GET /api/v1/skills/): mentioned in a message with `$` (or picked
+/// from the `/` list) or switched on for a chat from the composer's + menu. The list carries no content;
+/// the server loads it for the messages that ask.
+struct SkillItem: Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var description: String
+
+    /// Read leniently, like prompts: nil for an entry without an id, or one switched off (`is_active` false).
+    /// The description may sit at the top level or in `meta`.
+    nonisolated init?(json: JSONValue) {
+        guard let id = json["id"]?.string?.trimmingCharacters(in: .whitespaces), !id.isEmpty,
+              json["is_active"]?.bool != false else { return nil }
+        self.id = id
+        let name = json["name"]?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.name = name.isEmpty ? id : name
+        description = (json["description"]?.string ?? json["meta"]?["description"]?.string ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated init(id: String, name: String, description: String = "") {
+        self.id = id
+        self.name = name
+        self.description = description
+    }
+
+    /// Skills from the list response: a bare array, or a page with `items`. Entries that don't read are skipped.
+    nonisolated static func list(from json: JSONValue) -> [SkillItem] {
+        (json.array ?? json["items"]?.array ?? []).compactMap(SkillItem.init(json:))
+    }
 }
 
 /// An Open Terminal machine the user can reach (GET /api/v1/machines/).
 struct Machine: Decodable, Identifiable, Hashable, Sendable {
     var id: String
     var name: String
+    /// Set for a machine made from a template: an instance is started for the chat when it's first used.
+    var templateId: String?
+    /// `chat` or `model` for per-chat or per-model instances; nil for one shared machine.
+    var scope: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, scope
+        case templateId = "template_id"
+    }
+
+    nonisolated init(id: String, name: String, templateId: String? = nil, scope: String? = nil) {
+        self.id = id
+        self.name = name
+        self.templateId = templateId
+        self.scope = scope
+    }
+
+    /// One of the person's own paired devices (Open WebUI's Tether), listed apart from servers.
+    var isDevice: Bool { id.hasPrefix("tether:") }
+    /// Started on demand, so there's nothing to check until a chat uses it.
+    var startsOnDemand: Bool { templateId != nil }
+    var displayName: String { name.isEmpty ? id : name }
+}
+
+/// Whether a machine answers, as the machine picker shows it.
+enum MachineStatus: Equatable, Sendable {
+    case checking, online, offline, onDemand
 }
 
 struct AIModel: Identifiable, Hashable, Sendable {
@@ -115,14 +226,97 @@ struct ChatSummary: Decodable, Identifiable, Hashable, Sendable {
     var updatedAt: Int
     var createdAt: Int
     var archived: Bool?
+    /// When the person last read the chat (seconds); nil or 0 when never, or marked unread.
+    var lastReadAt: Int?
+    /// The server is running a reply in it now.
+    var active: Bool?
+    /// A tool call in it waits for the person's approval.
+    var pendingApproval: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case id, title, archived
+        case id, title, archived, active
         case updatedAt = "updated_at"
         case createdAt = "created_at"
+        case lastReadAt = "last_read_at"
+        case pendingApproval = "pending_approval"
     }
 
-    var updatedDate: Date { Date(timeIntervalSince1970: TimeInterval(updatedAt > 10_000_000_000 ? updatedAt / 1_000_000_000 : updatedAt)) }
+    init(id: String, title: String, updatedAt: Int, createdAt: Int, archived: Bool? = nil,
+         lastReadAt: Int? = nil, active: Bool? = nil, pendingApproval: Bool? = nil) {
+        self.id = id; self.title = title; self.updatedAt = updatedAt; self.createdAt = createdAt
+        self.archived = archived; self.lastReadAt = lastReadAt; self.active = active; self.pendingApproval = pendingApproval
+    }
+
+    /// Open WebUI keeps seconds; some older rows hold nanoseconds.
+    nonisolated static func seconds(_ stamp: Int) -> Int { stamp > 10_000_000_000 ? stamp / 1_000_000_000 : stamp }
+
+    var updatedSeconds: Int { Self.seconds(updatedAt) }
+    var createdSeconds: Int { Self.seconds(createdAt) }
+    var updatedDate: Date { Date(timeIntervalSince1970: TimeInterval(updatedSeconds)) }
+    var createdDate: Date { Date(timeIntervalSince1970: TimeInterval(createdSeconds)) }
+}
+
+/// A folder from Open WebUI's sidebar (`GET /api/v1/folders/`). Folders nest by `parentId`.
+struct ChatFolder: Decodable, Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+    var parentId: String?
+    /// Open in the sidebar; kept on the server, so the web app and Linda share it.
+    var isExpanded: Bool
+    /// Unread chats in it and in its subfolders.
+    var unreadCount: Int
+    var createdAt: Int
+    var updatedAt: Int
+    /// Who shared it, for a folder someone else shared with this person (`owner_name`); nil for their own.
+    var ownerName: String?
+    /// Whether this person may change it (`write_access`): their own folders, and shared ones they may write.
+    /// Servers before shared folders don't send it, and every folder there is the person's own.
+    var writeAccess: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case parentId = "parent_id"
+        case isExpanded = "is_expanded"
+        case unreadCount = "unread_count"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case ownerName = "owner_name"
+        case writeAccess = "write_access"
+    }
+
+    init(id: String, name: String, parentId: String? = nil, isExpanded: Bool = false, unreadCount: Int = 0,
+         createdAt: Int = 0, updatedAt: Int = 0, ownerName: String? = nil, writeAccess: Bool = true) {
+        self.id = id; self.name = name; self.parentId = parentId; self.isExpanded = isExpanded
+        self.unreadCount = unreadCount; self.createdAt = createdAt; self.updatedAt = updatedAt
+        self.ownerName = ownerName; self.writeAccess = writeAccess
+    }
+
+    /// Shared with this person by someone else.
+    var isShared: Bool { ownerName != nil }
+    /// Its icon wherever a folder is shown: a person beside the folder for one shared with this person.
+    var symbol: String { isShared ? "folder.and.person" : "folder" }
+
+    /// What the folder's menu offers, as Open WebUI's FolderMenu: a shared folder this person may only read
+    /// keeps Mark All as Read and loses New Subfolder, Rename and Delete.
+    enum Action: Hashable, CaseIterable { case newSubfolder, rename, markRead, delete }
+    var actions: [Action] {
+        isShared && !writeAccess ? [.markRead] : Action.allCases
+    }
+    /// Whether chats can be moved into it (as the web app: moving inside needs write access).
+    var takesChats: Bool { !isShared || writeAccess }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        parentId = try c.decodeIfPresent(String.self, forKey: .parentId)
+        isExpanded = try c.decodeIfPresent(Bool.self, forKey: .isExpanded) ?? false
+        unreadCount = try c.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0
+        createdAt = try c.decodeIfPresent(Int.self, forKey: .createdAt) ?? 0
+        updatedAt = try c.decodeIfPresent(Int.self, forKey: .updatedAt) ?? 0
+        ownerName = try c.decodeIfPresent(String.self, forKey: .ownerName)
+        writeAccess = try c.decodeIfPresent(Bool.self, forKey: .writeAccess) ?? true
+    }
 }
 
 struct ChatRecord: Decodable, Sendable {
@@ -132,10 +326,13 @@ struct ChatRecord: Decodable, Sendable {
     var pinned: Bool?
     var archived: Bool
     var runIds: [String]?
+    /// For replies still streaming when the chat was read: the number of the last event its copy includes.
+    var streamSequences: [String: Int]? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, title, chat, pinned, archived
         case runIds = "run_ids"
+        case streamSequences = "stream_sequences"
     }
 }
 

@@ -9,11 +9,20 @@ import SwiftUI
 
 /// What a reply's selectable text can do with a selection: mark it, or quote it in the composer.
 /// Set on a reply only; the text views elsewhere keep the plain system text menu.
-struct SelectionActions {
+/// Equal by what the closures act on (the message, the composer) and the highlights, never the closures,
+/// so a row's body building a new value doesn't invalidate every text view under it.
+struct SelectionActions: Equatable {
+    var messageId: String
+    /// The object the closures write to (the composer); a different one is a different value.
+    var target: ObjectIdentifier?
     var highlights: [Highlight]
     var reply: (String) -> Void
     var highlight: (Highlight) -> Void
     var removeHighlights: ([Highlight]) -> Void
+
+    static func == (lhs: SelectionActions, rhs: SelectionActions) -> Bool {
+        lhs.messageId == rhs.messageId && lhs.target == rhs.target && lhs.highlights == rhs.highlights
+    }
 
     static let highlightColor = PlatformColorType.systemYellow.withAlphaComponent(0.32)
 

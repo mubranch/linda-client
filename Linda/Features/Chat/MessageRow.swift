@@ -12,24 +12,68 @@ struct MessageRow: View {
     @State private var bubbleHovering = false
     #endif
     @State private var actionsHovering = false
+    /// The action rows stay a moment after the pointer leaves the message, so it can reach them (the question's
+    /// row hangs below the bubble, past the message's edge).
+    @State private var lingering = false
+    @State private var hoverExits = 0
     @State private var confirmingDelete = false
     @State private var isEditing = false
     @State private var editText = ""
+    /// The skills the message mentions, as chips above the in-place editor; they go back in when it's sent.
+    @State private var editMentions: [SkillMention] = []
+    /// The reply being rewritten in place (Save, or Save As Copy as a new version).
+    @State private var isEditingReply = false
+    @State private var replyEditText = ""
     /// This reply, alone, in the reader sheet.
     @State private var reading = false
     /// A prompt a Rich UI embed asked to send, waiting for the person's yes.
     @State private var embedPrompt: String?
+    /// The rating form under the reply, open after a thumb is given, as in Open WebUI.
+    @State private var ratingForm = false
+    /// In a column of replies side by side: the header names the model, and the details go under the buttons.
+    @Environment(\.inReplyColumn) private var inReplyColumn
     let message: ChatMessage
     let chat: ChatController
     let composer: ComposerState
     let speech: SpeechPlayer
+    /// Whether this is the newest message on the visible branch, and its version among its siblings.
+    /// Passed in so the row doesn't read the chat's tree, which changes on every streamed delta;
+    /// left out, the row reads them from the chat.
+    var latest: Bool? = nil
+    var branch: (index: Int, count: Int)? = nil
+
+    init(message: ChatMessage, chat: ChatController, composer: ComposerState, speech: SpeechPlayer,
+         isLatest: Bool? = nil, branch: (index: Int, count: Int)? = nil) {
+        self.message = message
+        self.chat = chat
+        self.composer = composer
+        self.speech = speech
+        self.latest = isLatest
+        self.branch = branch
+    }
 
     var body: some View {
         Group {
-            if message.isSubAgentReport { SubAgentReportView(content: message.content) }
-            else if message.isUser { userBubble } else { reply }
+            switch message.serverKind {
+            case .subAgent: SubAgentReportView(content: message.content)
+            case .process: ProcessReportView(content: message.content)
+            case .timer: TimerMessageView(content: message.content)
+            case .chatNote: ChatNoteView(content: message.content)
+            case nil: if message.isUser { userBubble } else { reply }
+            }
         }
-        .onHover { hovering = $0 }
+        .onHover { inside in
+            hovering = inside
+            hoverExits += 1
+            guard !inside else { lingering = false; return }
+            lingering = true
+            let exit = hoverExits
+            Task {
+                try? await Task.sleep(for: .milliseconds(800))
+                if exit == hoverExits { lingering = false }
+            }
+        }
+        .uiTestContainer("message.\(message.role).\(message.id)")
         .sheet(isPresented: $reading) {
             ReaderView(reply: message, in: chat, scheme: colorScheme, modelName: { app.modelName($0) })
         }
@@ -60,16 +104,23 @@ struct MessageRow: View {
     private var citations: [Citation] { Citation.from(message.sources) }
 
     /// The reply marks its claims with Open WebUI citations like [1], which show as inline pills.
-    private var citesInline: Bool {
-        message.text.range(of: #"\[\d+(#[^\]\s,]+)?[\],]"#, options: .regularExpression) != nil
+    private static func citesInline(_ text: String) -> Bool {
+        text.range(of: #"\[\d+(#[^\]\s,]+)?[\],]"#, options: .regularExpression) != nil
     }
 
-    private var isLatest: Bool { chat.path.last?.id == message.id }
+    /// Links in a reply open only on the web or in Mail: a model's link can't launch an app,
+    /// mount a share or call another app's URL handler.
+    static func opensExternally(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return ["http", "https", "mailto"].contains(scheme)
+    }
+
+    private var isLatest: Bool { latest ?? (chat.path.last?.id == message.id) }
 
     /// The row under a reply: always under the latest reply, on hover under earlier ones (desktop).
     private var showsActions: Bool {
         #if os(macOS)
-        isLatest || hovering
+        isLatest || hovering || lingering || actionsHovering
         #else
         true
         #endif
@@ -79,7 +130,7 @@ struct MessageRow: View {
 
     private var showsUserActions: Bool {
         #if os(macOS)
-        message.done && (hovering || actionsHovering)
+        message.done && (hovering || actionsHovering || lingering)
         #else
         true
         #endif
@@ -87,6 +138,9 @@ struct MessageRow: View {
 
     private var userBubble: some View {
         VStack(alignment: .trailing, spacing: 6) {
+            if let summary = message.contextSummary {
+                ContextCompactionLabel(summary: summary).frame(maxWidth: .infinity, alignment: .leading)
+            }
             ForEach(Array(message.files.enumerated()), id: \.offset) { _, file in
                 Label(file["name"]?.string ?? "File",
                       systemImage: file["type"]?.string == "collection" ? "book" : "doc")
@@ -117,8 +171,8 @@ struct MessageRow: View {
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 60)
         .contextMenu {
-            Button("Copy", systemImage: "square.on.square") { copy(message.content) }
-            Button("Edit", systemImage: "pencil") { startEdit() }
+            Button("Copy", systemImage: "square.on.square") { copy(SkillMentions.readable(message.content, skills: app.skills)) }
+            Button("Edit", systemImage: "square.and.pencil") { startEdit() }
         }
     }
 
@@ -127,24 +181,27 @@ struct MessageRow: View {
     private var userActions: some View {
         HStack(spacing: 0) {
             branchSwitcher.padding(.trailing, 4)
-            Button { copy(message.content) } label: { Image(systemName: "square.on.square") }
-                .tip("Copy").accessibilityLabel("Copy")
-            Button { startEdit() } label: { Image(systemName: "pencil") }
-                .tip("Edit").accessibilityLabel("Edit")
+            Button { copy(SkillMentions.readable(message.content, skills: app.skills)) } label: { Image(systemName: "square.on.square") }
+                .tip("Copy").accessibilityLabel("Copy").uiTestID("message.copy")
+            Button { startEdit() } label: { Image(systemName: "square.and.pencil") }
+                .tip("Edit").accessibilityLabel("Edit").uiTestID("message.edit")
                 .disabled(chat.isStreaming)
             PanelMenu {
                 Button("Fork from Here", systemImage: "arrow.triangle.branch") {
                     if let id = chat.chatId { Task { await app.fork(id, at: message.id) } }
                 }
                 .disabled(chat.isStreaming || chat.chatId == nil)
+                .uiTestID("menu.fork")
                 Button("Delete Message", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                     .disabled(chat.isStreaming || chat.chatId == nil)
+                    .uiTestID("menu.deleteMessage")
             } label: { Image(systemName: "ellipsis") }
             .menuStyle(.button).menuIndicator(.hidden)
-            .tip("More").accessibilityLabel("More")
+            .tip("More").accessibilityLabel("More").uiTestID("message.more")
         }
         .buttonStyle(IconButtonStyle())
-        .font(look.iconFont)
+        .font(look.messageActionFont)
+        .imageScale(.small)
         // The last glyph lines up with the bubble's edge.
         .padding(.trailing, look.userBubbles ? 0 : -8)
         // The row hangs below the message's frame, so it keeps itself shown while the pointer is on it.
@@ -159,6 +216,15 @@ struct MessageRow: View {
         let builder = RichTextBuilder(look: look, citationScheme: MarkdownText.citationScheme)
         let text = builder.inline(message.content, plain: true)
         let font = builder.font(look.bodySize, weight: Look.textWeight, design: .default)
+        // Skill mentions (`<$id|Name>`) read as `$Name` in the accent colour, never as the raw token.
+        let content = text.string
+        for mention in SkillMentions.matches(in: content, skills: app.skills).reversed() {
+            let range = NSRange(mention.range, in: content)
+            text.replaceCharacters(in: range, with: NSAttributedString(string: "$" + mention.label, attributes: [
+                .font: builder.font(look.bodySize, weight: Look.strongWeight, design: .default),
+                .foregroundColor: PlatformColorType(look.accent),
+            ]))
+        }
         let style = builder.paragraphStyle(lineHeight: look.lineHeight, spacingBefore: 0)
         let range = NSRange(location: 0, length: text.length)
         text.addAttribute(.paragraphStyle, value: style, range: range)
@@ -179,17 +245,35 @@ struct MessageRow: View {
         }
     }
 
+    /// An `ask_user` call the server saved as waiting for the person's answers, as Open WebUI's
+    /// getPendingAskUserFromMessage finds it.
+    private var pendingAskUser: (callId: String, prompt: AskUserPrompt)? {
+        for item in message.output where item["type"]?.string == "function_call" && item["name"]?.string == "ask_user"
+            && item["status"]?.string == "pending" {
+            guard let id = item["call_id"]?.string ?? item["id"]?.string else { continue }
+            return (id, AskUserPrompt(AskUserPrompt.arguments(of: item), timeout: false))
+        }
+        return nil
+    }
+
+    /// The reply is paused on the person: a question (ask_user, a tool's input or confirmation) or a tool call
+    /// waiting for approval. Its chain reads "Waiting for your answer" without a spinner, as the web waits.
+    private var waitingForAnswer: Bool {
+        if pendingAskUser != nil || !pendingCalls.isEmpty { return true }
+        guard let question = chat.pendingQuestion else { return false }
+        return question.messageId == message.id || (question.messageId == nil && chat.streamingMessageId == message.id)
+    }
+
     /// While the reply has no answer text yet: what it's doing now, shown inline in the reasoning chain.
     private var liveStatus: String? {
-        guard !message.done, message.text.isEmpty, pendingCalls.isEmpty else { return nil }
+        guard !message.done, message.text.isEmpty, pendingCalls.isEmpty, !waitingForAnswer else { return nil }
         return message.liveStatusLine ?? ""
     }
 
-    /// The reply's items, with thinking written inline in the text lifted out.
-    private var output: [JSONValue] { message.displayOutput }
-
     private var reply: some View {
-        replyBody
+        // Worked out once per body: each is a walk over the reply.
+        let citations = self.citations
+        return replyBody(citations: citations)
             .environment(\.replyLive, !message.done)
             .environment(\.citationLabels, Dictionary(citations.map { ($0.number, $0.label) }) { first, _ in first })
             .environment(\.selectionActions, selectionActions)
@@ -200,17 +284,25 @@ struct MessageRow: View {
         let store = HighlightStore.shared
         let id = message.id
         return SelectionActions(
+            messageId: id,
+            target: ObjectIdentifier(composer),
             highlights: store.highlights(for: id),
             reply: { [composer] text in composer.quote = text },
             highlight: { store.add($0, to: id) },
             removeHighlights: { store.remove($0, from: id) })
     }
 
-    private var replyBody: some View {
+    private func replyBody(citations: [Citation]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            let items = output
-            let segments = OutputSegment.split(items)
-            if message.output.isEmpty && !ReplyContent.hasInlineSteps(message.content) {
+            if let summary = message.contextSummary { ContextCompactionLabel(summary: summary) }
+            // The reply's items, with thinking written inline in the text lifted out.
+            let items = message.displayOutput
+            let segments = OutputSegment.split(items, fold: look.collapseSteps)
+            let lastStepsId = segments.last(where: \.isSteps)?.id
+            let replyFiles = message.replyFiles
+            if isEditingReply {
+                replyEditor
+            } else if message.output.isEmpty && !ReplyContent.hasInlineSteps(message.content) && !DocumentTags.has(message.content) {
                 if !message.content.isEmpty {
                     SmoothMarkdown(message.content)
                 }
@@ -218,10 +310,13 @@ struct MessageRow: View {
                 ForEach(segments) { segment in
                     switch segment.kind {
                     case .steps(let items):
-                        // The reply's one chain; the live status rides on it while the reply has no text.
-                        ReasoningChainView(items: items, live: liveStatus)
+                        // The live status rides on the latest chain while the reply has no text.
+                        ReasoningChainView(items: items, live: segment.id == lastStepsId ? liveStatus : nil,
+                                           waiting: segment.id == lastStepsId && waitingForAnswer)
                             // Leave a wider gap between the thoughts line and the answer under it.
                             .padding(.bottom, segment.id == segments.last?.id ? 0 : 6)
+                    case .item(_, let item) where DocumentTool.isCall(item):
+                        DocumentCallCard(item: item, chat: chat, result: ArtifactStore.output(of: item, in: items))
                     case .item(_, let item) where SubAgent.isCall(item):
                         SubAgentCallView(item: item, result: SubAgent.output(for: item, in: items), replyModel: message.model)
                     case .item(_, let item):
@@ -230,14 +325,23 @@ struct MessageRow: View {
                 }
             }
             // Rich UI from tools (HTMLResponse results), then from actions and `embeds` events, as Open WebUI places them.
-            ForEach(Array(message.toolEmbeds.enumerated()), id: \.offset) { _, embed in
+            // The Linda Artifacts tool's pages are for plain Open WebUI: here the card and the panel show the document.
+            ForEach(Array(message.toolEmbeds.filter { !DocumentTool.isToolName($0.name) }.enumerated()), id: \.offset) { _, embed in
                 EmbedView(embed: embed.embed, args: embed.arguments, onMessage: embedMessage)
             }
             ForEach(Array(message.embeds.enumerated()), id: \.offset) { _, embed in
                 EmbedView(embed: embed, onMessage: embedMessage)
             }
-            if !message.replyFiles.isEmpty {
-                ReplyFilesView(files: message.replyFiles)
+            if !replyFiles.isEmpty {
+                ReplyFilesView(files: replyFiles)
+            }
+            if let ask = pendingAskUser {
+                AskUserCard(prompt: ask.prompt, submit: { answers in
+                    Task { await chat.answerSavedAskUser(messageId: message.id, callId: ask.callId, answers: ask.prompt.answersObject(answers)) }
+                }, cancel: {
+                    Task { await chat.answerSavedAskUser(messageId: message.id, callId: ask.callId, answers: nil) }
+                })
+                .id(ask.callId)
             }
             ForEach(pendingCalls, id: \.callId) { call in
                 ApprovalCard(title: "Allow \(PendingQuestion.toolTitle(call.name))?", message: "",
@@ -298,7 +402,7 @@ struct MessageRow: View {
                     .font(look.labelFont).foregroundStyle(.red)
             }
             // Sources the reply doesn't cite inline still get a row of chips.
-            if !citations.isEmpty, !citesInline {
+            if !citations.isEmpty, !Self.citesInline(message.text) {
                 FlowLayout(spacing: 6) {
                     ForEach(citations) { citation in
                         Button {
@@ -322,6 +426,14 @@ struct MessageRow: View {
                 .padding(.top, 2)
             }
             if message.done { actions.padding(.top, 2) }
+            // A new version paused on a question still lets the person look back at the versions before it.
+            else if waitingForAnswer { branchSwitcher.buttonStyle(IconButtonStyle()).font(look.messageActionFont).imageScale(.small).padding(.top, 2) }
+            if message.done, ratingForm, let rating = message.rating {
+                RatingForm(message: message, rating: rating, chat: chat) { ratingForm = false }
+                    .id(rating)
+                    .padding(.top, 6)
+                    .transition(.opacity)
+            }
             if message.done, isLatest, !message.followUps.isEmpty, !chat.isStreaming {
                 FollowUpsView(followUps: message.followUps) { sendPrompt($0) }
                     .padding(.top, 4)
@@ -329,7 +441,7 @@ struct MessageRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .environment(\.openURL, OpenURLAction { url in
-            guard url.scheme == MarkdownText.citationScheme else { return .systemAction }
+            guard url.scheme == MarkdownText.citationScheme else { return Self.opensExternally(url) ? .systemAction : .discarded }
             let ids = String(url.absoluteString.dropFirst(MarkdownText.citationScheme.count + 1)).removingPercentEncoding ?? ""
             if let selection = SourceSelection.resolve(ids, in: citations) { app.openSource = selection }
             return .handled
@@ -341,6 +453,7 @@ struct MessageRow: View {
             Button("Read Aloud", systemImage: "speaker.wave.2") { readAloud() }
             Button("Open in Reader", systemImage: "doc.plaintext") { reading = true }
             Button("Regenerate", systemImage: "arrow.clockwise") { regenerate() }
+            Button("Edit", systemImage: "square.and.pencil") { startReplyEdit() }.disabled(chat.isStreaming || chat.chatId == nil)
         }
         #endif
     }
@@ -348,19 +461,60 @@ struct MessageRow: View {
     /// The row under a reply: copy, read aloud, Reader, retry and more, then the reply's details
     /// (when, which model, tokens, the server's status) inline in gray.
     private var actions: some View {
-        HStack(spacing: 0) {
+        Group {
+            if inReplyColumn {
+                // A narrow column: the details get a line of their own under the buttons.
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 0) { actionButtons }
+                    replyDetails.padding(.leading, 8)
+                }
+            } else {
+                HStack(spacing: 0) {
+                    actionButtons
+                    replyDetails.padding(.leading, 8)
+                }
+            }
+        }
+        .buttonStyle(IconButtonStyle())
+        .font(look.messageActionFont)
+        .imageScale(.small)
+        // The first glyph lines up with the reply's text (it sits centred in its 28-point button).
+        .padding(.leading, -11)
+        // Kept shown while the pointer is on the row itself, as the question's row is.
+        .onHover { actionsHovering = $0 }
+        .opacity(showsActions ? 1 : 0)
+        .allowsHitTesting(showsActions)
+        .animation(.easeOut(duration: 0.12), value: showsActions)
+    }
+
+    @ViewBuilder private var actionButtons: some View {
             Button { copy(message.text) } label: { Image(systemName: "square.on.square") }
-                .tip("Copy").accessibilityLabel("Copy")
+                .tip("Copy").accessibilityLabel("Copy").uiTestID("reply.copy")
             Button { readAloud() } label: {
                 Image(systemName: speech.speakingId == message.id ? "stop.circle" : "speaker.wave.2")
             }
             .tip(speech.speakingId == message.id ? "Stop reading" : "Read aloud")
             .accessibilityLabel(speech.speakingId == message.id ? "Stop reading" : "Read aloud")
+            .uiTestID("reply.readAloud")
             Button { reading = true } label: { Image(systemName: "doc.plaintext") }
-                .tip("Reader").accessibilityLabel("Open in Reader")
-            Button { regenerate() } label: { Image(systemName: "arrow.clockwise") }
-                .tip("Retry").accessibilityLabel("Retry")
+                .tip("Reader").accessibilityLabel("Open in Reader").uiTestID("reply.reader")
+            rateButton(1)
+            rateButton(-1)
+            #if os(macOS)
+            // On a phone it's in More, so the row fits the width.
+            Button { startReplyEdit() } label: { Image(systemName: "square.and.pencil") }
+                .tip("Edit").accessibilityLabel("Edit").uiTestID("reply.edit")
+                .disabled(chat.isStreaming || chat.chatId == nil)
+            #endif
+            RegenerateMenu { guidance in regenerate(guidance: guidance) }
                 .disabled(chat.isStreaming)
+                .uiTestID("reply.retry")
+            if chat.offersContinue(message, isLatest: isLatest) {
+                Button { Task { await chat.continueReply(message, codeInterpreter: composer.codeInterpreter) } } label: {
+                    Image(systemName: "arrow.right.to.line")
+                }
+                .tip("Continue Response").accessibilityLabel("Continue Response").uiTestID("reply.continue")
+            }
             // The model's Action functions, as buttons beside Retry.
             ForEach(modelActions) { action in
                 ActionButton(action: action, running: chat.runningActions.contains(action.id + "|" + message.id)) {
@@ -369,25 +523,22 @@ struct MessageRow: View {
                 .disabled(chat.isStreaming || chat.chatId == nil)
             }
             PanelMenu {
+                #if os(iOS)
+                Button("Edit", systemImage: "square.and.pencil") { startReplyEdit() }
+                    .disabled(chat.isStreaming || chat.chatId == nil)
+                #endif
                 Button("Fork from Here", systemImage: "arrow.triangle.branch") {
                     if let id = chat.chatId { Task { await app.fork(id, at: message.id) } }
                 }
                 .disabled(chat.isStreaming || chat.chatId == nil)
+                .uiTestID("menu.fork")
                 Button("Delete Message", systemImage: "trash", role: .destructive) { confirmingDelete = true }
                     .disabled(chat.isStreaming || chat.chatId == nil)
+                    .uiTestID("menu.deleteMessage")
             } label: { Image(systemName: "ellipsis") }
             .menuStyle(.button).menuIndicator(.hidden)
-            .tip("More").accessibilityLabel("More")
+            .tip("More").accessibilityLabel("More").uiTestID("reply.more")
             branchSwitcher.padding(.leading, 4)
-            replyDetails.padding(.leading, 8)
-        }
-        .buttonStyle(IconButtonStyle())
-        .font(look.iconFont)
-        // The first glyph lines up with the reply's text.
-        .padding(.leading, -8)
-        .opacity(showsActions ? 1 : 0)
-        .allowsHitTesting(showsActions)
-        .animation(.easeOut(duration: 0.12), value: showsActions)
     }
 
     /// Tokens the model wrote for this reply, and what it read, when the server reported them.
@@ -420,7 +571,14 @@ struct MessageRow: View {
 
     private var detailParts: [(text: String, help: String)] {
         var parts: [(String, String)] = []
-        if let model = message.model { parts.append((app.modelName(model), model)) }
+        // A column's header names the model already.
+        if inReplyColumn {
+        } else if let picked = message.selectedModelId, let model = message.model, picked != model {
+            // An Arena model: the one it picked answered.
+            parts.append((app.modelName(picked), "\(app.modelName(model)) picked \(picked)"))
+        } else if let model = message.model {
+            parts.append((app.modelName(model), model))
+        }
         if let tokens = tokenCounts {
             let output = tokens.output.formatted()
             parts.append(("\(output) tokens", tokens.input.map { "\($0.formatted()) in, \(output) out" } ?? "\(output) tokens out"))
@@ -436,14 +594,16 @@ struct MessageRow: View {
     }
 
     @ViewBuilder private var branchSwitcher: some View {
-        let position = chat.branchPosition(of: message)
+        let position = branch ?? chat.branchPosition(of: message)
         if position.count > 1 {
             HStack(spacing: 2) {
                 Button { chat.switchBranch(of: message, by: -1) } label: { Image(systemName: "chevron.left") }
-                    .accessibilityLabel("Previous version").tip("Previous version")
-                Text("\(position.index) / \(position.count)").font(look.captionFont).monospacedDigit()
+                    .accessibilityLabel("Previous version").tip("Previous version").uiTestID("version.previous")
+                    .disabled(position.index <= 1)
+                Text("\(position.index) / \(position.count)").font(look.captionFont).monospacedDigit().uiTestID("version.position")
                 Button { chat.switchBranch(of: message, by: 1) } label: { Image(systemName: "chevron.right") }
-                    .accessibilityLabel("Next version").tip("Next version")
+                    .accessibilityLabel("Next version").tip("Next version").uiTestID("version.next")
+                    .disabled(position.index >= position.count)
             }
             .disabled(chat.isStreaming)
         }
@@ -451,37 +611,56 @@ struct MessageRow: View {
 
     // MARK: Actions
 
+    /// Edits the question in place on every device, as Open WebUI does, so the composer keeps what is
+    /// being typed there and its attachments.
     private func startEdit() {
-        #if os(macOS)
-        editText = message.content
+        let parts = SkillMentions.extract(message.content, skills: app.skills)
+        editText = parts.text
+        editMentions = parts.mentions
         isEditing = true
-        #else
-        composer.editing = message
-        composer.text = message.content
-        #endif
+    }
+
+    private func saveInPlace() {
+        let text = SkillMentions.outgoing(editText, mentions: editMentions)
+        isEditing = false
+        Task { await chat.saveQuestion(message, newText: text) }
     }
 
     private func saveEdit() {
-        let text = editText
+        let text = SkillMentions.outgoing(editText, mentions: editMentions)
         isEditing = false
-        Task { await chat.edit(message, newText: text, model: composer.model, codeInterpreter: composer.codeInterpreter) }
+        Task { await chat.edit(message, newText: text, model: composer.model, also: composer.also,
+                               codeInterpreter: composer.codeInterpreter) }
     }
 
     /// The question turned into an editable field in place, as in Open WebUI.
     private var editor: some View {
         VStack(alignment: .trailing, spacing: 10) {
+            if !editMentions.isEmpty {
+                SkillMentionChips(mentions: $editMentions)
+            }
             TextField("Message", text: $editText, axis: .vertical)
+                .uiTestID("edit.field")
                 .textFieldStyle(.plain)
                 .font(look.plainFont)
                 .lineLimit(1...20)
-                .onSubmit(saveEdit)
+                // As the Send button, not while a reply streams: the edit would be closed and not sent.
+                .onSubmit { if !chat.isStreaming { saveEdit() } }
                 .onKeyPress(.escape) { isEditing = false; return .handled }
             HStack(spacing: 8) {
                 Button("Cancel") { isEditing = false }
                     .buttonStyle(.bordered)
+                    .uiTestID("edit.cancel")
+                // Changes the question in place, with no new reply, as Open WebUI's Save does.
+                Button("Save") { saveInPlace() }
+                    .buttonStyle(.bordered)
+                    .uiTestID("edit.save")
+                    .disabled(editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && editMentions.isEmpty)
                 Button("Send") { saveEdit() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.isStreaming)
+                    .uiTestID("edit.send")
+                    .disabled((editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && editMentions.isEmpty)
+                              || chat.isStreaming)
             }
             .controlSize(.regular)
         }
@@ -497,7 +676,9 @@ struct MessageRow: View {
     /// What an embed asks of the chat: fill the composer, or send (after the person says yes).
     private func embedMessage(_ request: EmbedView.EmbedMessage) {
         switch request {
-        case .prompt(let text): composer.text = text
+        case .prompt(let text):
+            // Only fill an empty composer, so an embed can't replace what the person is typing.
+            if composer.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { composer.text = text }
         case .submitPrompt(let text): embedPrompt = text
         case .submit:
             let text = composer.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -509,18 +690,80 @@ struct MessageRow: View {
         if composer.text.trimmingCharacters(in: .whitespacesAndNewlines) == text.trimmingCharacters(in: .whitespacesAndNewlines) {
             composer.text = ""
         }
-        Task { await chat.send(text, attachments: [], model: composer.model, codeInterpreter: composer.codeInterpreter) }
+        Task { await chat.send(text, attachments: [], model: composer.model, also: composer.also,
+                               codeInterpreter: composer.codeInterpreter) }
     }
 
-    private func regenerate() {
-        Task { await chat.regenerate(message, model: composer.model, codeInterpreter: composer.codeInterpreter) }
+    private func regenerate(guidance: String? = nil) {
+        Task { await chat.regenerate(message, model: composer.model, also: composer.also, codeInterpreter: composer.codeInterpreter,
+                                     guidance: guidance) }
+    }
+
+    /// Thumbs up (1) or down (-1), filled when that's the reply's rating, as under Open WebUI's replies.
+    private func rateButton(_ rating: Int) -> some View {
+        let up = rating > 0
+        let on = message.rating == rating
+        return Button {
+            withAnimation(.easeOut(duration: 0.15)) { ratingForm = true }
+            Task { await chat.rate(message, rating) }
+        } label: {
+            Image(systemName: (up ? "hand.thumbsup" : "hand.thumbsdown") + (on ? ".fill" : ""))
+        }
+        .tip(up ? "Good Response" : "Bad Response")
+        .accessibilityLabel(up ? "Good Response" : "Bad Response")
+        .accessibilityAddTraits(on ? .isSelected : [])
+        .disabled(chat.isStreaming || chat.chatId == nil)
+        .uiTestID(up ? "reply.thumbsUp" : "reply.thumbsDown")
+    }
+
+    private func startReplyEdit() {
+        replyEditText = message.text
+        isEditingReply = true
+    }
+
+    /// The reply as an editable field in place: Save rewrites it, Save As Copy keeps it and adds the
+    /// edited text as a new version beside it, as in Open WebUI.
+    private var replyEditor: some View {
+        VStack(alignment: .trailing, spacing: 10) {
+            TextField("Reply", text: $replyEditText, axis: .vertical)
+                .uiTestID("replyEdit.field")
+                .textFieldStyle(.plain)
+                .font(look.plainFont)
+                .lineLimit(1...30)
+                .onKeyPress(.escape) { isEditingReply = false; return .handled }
+            HStack(spacing: 8) {
+                Button("Save As Copy") {
+                    isEditingReply = false
+                    let text = replyEditText
+                    Task { await chat.saveReplyCopy(message, newText: text) }
+                }
+                .buttonStyle(.bordered)
+                .uiTestID("replyEdit.saveAsCopy")
+                Spacer()
+                Button("Cancel") { isEditingReply = false }
+                    .buttonStyle(.bordered)
+                    .uiTestID("replyEdit.cancel")
+                Button("Save") {
+                    isEditingReply = false
+                    let text = replyEditText
+                    Task { await chat.saveReply(message, newText: text) }
+                }
+                .buttonStyle(.borderedProminent)
+                .uiTestID("replyEdit.save")
+            }
+            .controlSize(.regular)
+            .disabled(replyEditText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.isStreaming)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity)
+        .background(look.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private func readAloud() {
         if speech.speakingId == message.id { speech.stop(); return }
         guard let api = app.api else { return }
         Task {
-            do { try await speech.speak(message.text, id: message.id, api: api, voice: app.voice) }
+            do { try await speech.speak(message.text, id: message.id, api: api, voice: app.voice, rate: app.userSettings.playbackRate) }
             catch { app.lastError = error.localizedDescription }
         }
     }
@@ -574,9 +817,11 @@ extension View {
     }
 }
 
-/// Reply output split into answer items and the reply's one group of intermediate steps (thinking,
-/// tools, code). However the model interleaves them, every step goes into that single group, placed
-/// where the first step came, so a reply never shows more than one "Thought process" line.
+/// Reply output split into answer items and groups of intermediate steps (thinking, tools, code), in
+/// the order they came, as Open WebUI shows them: each run of steps is one group where it happened, so
+/// thinking after some of the text shows after that text. With `fold` (Open WebUI's "collapse
+/// intermediate steps"), a reply that used tools shows all its work before the final answer, the text
+/// between steps included, as one group at the top, and only the text after the last step stays open.
 struct OutputSegment: Identifiable {
     enum Kind { case steps([JSONValue]), item(Int, JSONValue) }
     let id: Int
@@ -589,29 +834,87 @@ struct OutputSegment: Identifiable {
 
     static let stepTypes: Set<String> = ["reasoning", "function_call", "function_call_output", "tool", "open_webui:code_interpreter"]
 
-    static func split(_ output: [JSONValue]) -> [OutputSegment] {
+    /// `next` as the card for a run of edits ending in it, when `previous` (the run so far) edits the same
+    /// document (passages, sections or slides, such as the sections of a document being filled in); it carries the
+    /// run's length in `_edits`.
+    static func mergedDocumentEdit(_ previous: JSONValue, _ next: JSONValue) -> JSONValue? {
+        guard DocumentTool.isCall(previous), DocumentTool.isCall(next),
+              let first = DocumentTool.operation(of: previous["name"]?.string ?? ""), !first.makesWhole,
+              let second = DocumentTool.operation(of: next["name"]?.string ?? ""), !second.makesWhole,
+              let id = DocumentTool.fields(of: next)["id"], id.complete,
+              DocumentTool.fields(of: previous)["id"]?.value == id.value,
+              var object = next.object else { return nil }
+        object["_edits"] = .number(Double((previous["_edits"]?.int ?? 1) + 1))
+        return .object(object)
+    }
+
+    static func split(_ output: [JSONValue], fold: Bool = false) -> [OutputSegment] {
         var segments: [OutputSegment] = []
-        var steps: [JSONValue] = []
-        var stepsAt: Int?
-        let subAgentCalls = Set(output.filter(SubAgent.isCall).compactMap { $0["call_id"]?.string })
+        var groups: [Int: [JSONValue]] = [:]
+        var openGroup: Int?
+        var groupOfCall: [String: Int] = [:]
+        // Sub-agent and document calls get rows of their own; their outputs are shown in them.
+        let subAgentCalls = Set(output.filter { SubAgent.isCall($0) || DocumentTool.isCall($0) }.compactMap { $0["call_id"]?.string })
         for (index, item) in output.enumerated() {
-            // Their outputs are shown inside the sub-agent row.
-            if item["type"]?.string == "function_call_output", let id = item["call_id"]?.string, subAgentCalls.contains(id) { continue }
+            let type = item["type"]?.string ?? ""
+            if type == "function_call_output", let id = item["call_id"]?.string {
+                // Their outputs are shown inside the sub-agent row.
+                if subAgentCalls.contains(id) { continue }
+                // An output belongs with its call, wherever the call's group is.
+                if let group = groupOfCall[id] { groups[group]?.append(item); continue }
+            }
             // Sub-agent calls get their own row, so they stay visible when steps are collapsed.
-            if stepTypes.contains(item["type"]?.string ?? "") && !SubAgent.isCall(item) {
-                if stepsAt == nil {
-                    stepsAt = segments.count
+            if stepTypes.contains(type) && !SubAgent.isCall(item) && !DocumentTool.isCall(item) {
+                if openGroup == nil {
+                    openGroup = segments.count
                     segments.append(OutputSegment(id: index, kind: .steps([])))
                 }
-                steps.append(item)
+                groups[openGroup!, default: []].append(item)
+                if type != "function_call_output", let id = item["call_id"]?.string ?? item["id"]?.string {
+                    groupOfCall[id] = openGroup
+                }
+            } else if type == "message" && isBlank(item) {
+                // An empty message item (one just started) doesn't break a run of steps.
+                continue
+            } else if let last = segments.last, case .item(_, let previous) = last.kind,
+                      let merged = Self.mergedDocumentEdit(previous, item) {
+                // Edits to one document in a row show as one card, of the last version (the Claude app's way).
+                segments[segments.count - 1] = OutputSegment(id: last.id, kind: .item(index, merged))
             } else {
+                openGroup = nil
                 segments.append(OutputSegment(id: index, kind: .item(index, item)))
             }
         }
-        if let stepsAt {
-            segments[stepsAt] = OutputSegment(id: segments[stepsAt].id, kind: .steps(steps))
+        for (at, items) in groups {
+            segments[at] = OutputSegment(id: segments[at].id, kind: .steps(items))
         }
-        return segments
+        return fold ? folded(segments) : segments
+    }
+
+    /// Open WebUI's `foldOutputSteps`: everything before the trailing answer text in one group, when the
+    /// reply used a tool and nothing there waits on the person or has a row of its own.
+    private static func folded(_ segments: [OutputSegment]) -> [OutputSegment] {
+        var answerStart = segments.count
+        while answerStart > 0, case .item(_, let item) = segments[answerStart - 1].kind, item["type"]?.string == "message" {
+            answerStart -= 1
+        }
+        var work: [JSONValue] = []
+        for segment in segments[..<answerStart] {
+            switch segment.kind {
+            case .steps(let items): work += items
+            case .item(_, let item):
+                guard item["type"]?.string == "message" else { return segments }
+                work.append(item)
+            }
+        }
+        let usedTool = work.contains { ["function_call", "tool", "open_webui:code_interpreter"].contains($0["type"]?.string ?? "") }
+        let waiting = work.contains { ReplyContent.approvalStatuses.contains($0["status"]?.string ?? "") }
+        guard usedTool, !waiting, let first = segments.first else { return segments }
+        return [OutputSegment(id: first.id, kind: .steps(work))] + segments[answerStart...]
+    }
+
+    private static func isBlank(_ item: JSONValue) -> Bool {
+        (item["content"]?.array ?? []).allSatisfy { ($0["text"]?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 }
 
@@ -647,13 +950,13 @@ struct ApprovalCard: View {
             }
             HStack {
                 Spacer()
+                // No keyboard shortcuts: the card stays in the transcript, so Escape or Return
+                // pressed for something else would answer it, and several cards would share them.
                 Button("Deny") { sent = true; decide(false) }
-                    .keyboardShortcut(.cancelAction)
                 if let allowForChat {
                     Button("Allow for this chat") { sent = true; allowForChat() }
                 }
                 Button(allowForChat == nil ? "Allow" : "Allow once") { sent = true; decide(true) }
-                    .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)
             }
             .controlSize(.regular)
@@ -680,6 +983,13 @@ struct QuestionCard: View {
         case .confirm:
             ApprovalCard(title: question.title, message: question.message, arguments: question.arguments,
                          allowForChat: question.toolName.map { name in { allowForChat(name) } }) { answer(.bool($0)) }
+        case .askUser(let prompt):
+            AskUserCard(prompt: prompt, submit: { answers in
+                answer(prompt.answeredReply(answers) ?? AskUserPrompt.cancelledReply)
+            }, cancel: { answer(AskUserPrompt.cancelledReply) })
+            .id(question.id)
+        case .elicitation(let request):
+            ElicitationCard(request: request, reply: answer).id(question.id)
         case .input(let input):
             VStack(alignment: .leading, spacing: 10) {
                 Text(question.title).font(look.uiFont.weight(.semibold))
@@ -706,7 +1016,8 @@ struct QuestionCard: View {
                 .onSubmit { answer(.string(text)) }
                 HStack {
                     Spacer()
-                    Button("Cancel") { answer(.bool(false)) }.keyboardShortcut(.cancelAction)
+                    // No Escape shortcut: the card stays in the transcript, so Escape pressed for something else would answer it.
+                    Button("Cancel") { answer(.bool(false)) }
                     Button("Submit") { answer(.string(text)) }.buttonStyle(.borderedProminent)
                 }
             }
@@ -715,5 +1026,164 @@ struct QuestionCard: View {
             .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
         }
+    }
+}
+
+/// Retry's menu, as Open WebUI's RegenerateMenu: a change to suggest, Try Again, Add Details and More Concise.
+struct RegenerateMenu: View {
+    @Environment(Look.self) private var look
+    let regenerate: (String?) -> Void
+
+    var body: some View {
+        PanelMenu(width: 260) {
+            GuidanceField(submit: regenerate)
+            MenuDivider()
+            Button("Try Again", systemImage: "arrow.clockwise") { regenerate(nil) }.uiTestID("retry.tryAgain")
+            Button("Add Details", systemImage: "text.badge.plus") { regenerate("Add Details") }.uiTestID("retry.addDetails")
+            Button("More Concise", systemImage: "text.badge.minus") { regenerate("More Concise") }.uiTestID("retry.moreConcise")
+        } label: { Image(systemName: "arrow.clockwise") }
+        .menuStyle(.button).menuIndicator(.hidden)
+        .tip("Regenerate").accessibilityLabel("Regenerate")
+    }
+
+    /// "Suggest a change": what's typed goes with the new reply as a hint.
+    private struct GuidanceField: View {
+        @Environment(Look.self) private var look
+        @Environment(\.closePanel) private var closePanel
+        let submit: (String?) -> Void
+        @State private var text = ""
+
+        var body: some View {
+            HStack(spacing: 6) {
+                TextField("Suggest a change", text: $text)
+                    .uiTestID("retry.suggestion")
+                    .textFieldStyle(.plain)
+                    .font(look.uiFont)
+                    .onSubmit(send)
+                Button(action: send) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 16)) }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(text.trimmingCharacters(in: .whitespaces).isEmpty ? AnyShapeStyle(Palette.secondaryText) : AnyShapeStyle(.tint))
+                    .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .accessibilityLabel("Submit suggestion")
+                    .uiTestID("retry.submitSuggestion")
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+        }
+
+        private func send() {
+            let hint = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !hint.isEmpty else { return }
+            text = ""
+            closePanel()
+            submit(hint)
+        }
+    }
+}
+
+/// Open WebUI's "How would you rate this response?" form, inline under a rated reply in the command palette's
+/// look: a 1–10 score (6–10 after thumbs up, 1–5 after thumbs down), a reason from the web app's list, and a
+/// comment; Save keeps them in the reply's annotation and its feedback for Admin › Evaluations.
+struct RatingForm: View {
+    @Environment(Look.self) private var look
+    let message: ChatMessage
+    let rating: Int
+    let chat: ChatController
+    let close: () -> Void
+    @State private var score: Int?
+    @State private var reason: String?
+    @State private var comment = ""
+    @State private var saving = false
+
+    static let likeReasons: [(String, String)] = [
+        ("accurate_information", "Accurate information"), ("followed_instructions_perfectly", "Followed instructions perfectly"),
+        ("showcased_creativity", "Showcased creativity"), ("positive_attitude", "Positive attitude"),
+        ("attention_to_detail", "Attention to detail"), ("thorough_explanation", "Thorough explanation"), ("other", "Other"),
+    ]
+    static let dislikeReasons: [(String, String)] = [
+        ("dont_like_the_style", "Don't like the style"), ("too_verbose", "Too verbose"), ("not_helpful", "Not helpful"),
+        ("not_factually_correct", "Not factually correct"), ("didnt_fully_follow_instructions", "Didn't fully follow instructions"),
+        ("refused_when_it_shouldnt_have", "Refused when it shouldn't have"), ("being_lazy", "Being lazy"), ("other", "Other"),
+    ]
+
+    /// The scores a thumb allows, as the web app's scale does: up 6–10, down 1–5.
+    static func allows(_ score: Int, rating: Int) -> Bool { rating < 0 ? score <= 5 : score >= 6 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("How would you rate this response?").font(look.uiFont).foregroundStyle(Palette.text)
+                Spacer(minLength: 8)
+                CommandPaletteCloseButton(action: close).uiTestID("rating.close")
+            }
+            HStack(spacing: 4) {
+                ForEach(1...10, id: \.self) { n in
+                    let on = score == n
+                    Button { score = n } label: {
+                        Text("\(n)").font(look.captionFont).monospacedDigit()
+                            .frame(width: 26, height: 26)
+                            .background(on ? Palette.text.opacity(0.12) : .clear, in: Circle())
+                            .overlay(Circle().strokeBorder(Palette.text.opacity(on ? 0.2 : 0.1)))
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Self.allows(n, rating: rating) ? Palette.text : Palette.secondaryText.opacity(0.5))
+                    .disabled(!Self.allows(n, rating: rating))
+                    .accessibilityLabel("Rate \(n) out of 10")
+                    .accessibilityAddTraits(on ? .isSelected : [])
+                    .uiTestID("rating.score.\(n)")
+                }
+                Spacer(minLength: 8)
+                Text("1 Awful · 10 Amazing").font(look.captionFont).foregroundStyle(Palette.secondaryText)
+            }
+            Text("Why?").font(look.captionFont).foregroundStyle(Palette.secondaryText)
+            FlowLayout(spacing: 5, leading: true) {
+                ForEach(rating < 0 ? Self.dislikeReasons : Self.likeReasons, id: \.0) { key, title in
+                    let on = reason == key
+                    Button { reason = on ? nil : key } label: {
+                        Text(title).font(look.captionFont)
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(on ? Palette.text.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.text.opacity(on ? 0.18 : 0.1)))
+                    }
+                    .buttonStyle(HoverButtonStyle())
+                    .foregroundStyle(on ? Palette.text : Palette.secondaryText)
+                    .accessibilityAddTraits(on ? .isSelected : [])
+                    .uiTestID("rating.reason.\(key)")
+                }
+            }
+            TextField("Feel free to add specific details", text: $comment, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(look.uiFont)
+                .lineLimit(1...5)
+                .padding(.horizontal, 10).padding(.vertical, 7)
+                .background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .uiTestID("rating.comment")
+            HStack {
+                Spacer()
+                Button {
+                    saving = true
+                    Task {
+                        if await chat.saveRatingDetails(message, reason: reason, comment: comment, score: score) { close() }
+                        saving = false
+                    }
+                } label: {
+                    Text("Save").font(look.uiFont).padding(.horizontal, 12).padding(.vertical, 5)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(saving)
+                .uiTestID("rating.save")
+            }
+        }
+        .padding(14)
+        .background(Palette.text.opacity(0.03), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
+        .frame(maxWidth: 560, alignment: .leading)
+        .onAppear {
+            reason = message.ratingReason.flatMap { $0.isEmpty ? nil : $0 }
+            comment = message.ratingComment ?? ""
+            score = message.ratingScore.flatMap { Self.allows($0, rating: rating) ? $0 : nil }
+        }
+        .uiTestContainer("rating.form")
     }
 }

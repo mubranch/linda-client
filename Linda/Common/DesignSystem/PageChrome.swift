@@ -23,18 +23,26 @@ extension Date {
     }
 }
 
-/// The black rounded "New" button.
+/// The black rounded "New" button: dimmed when it's off, red for a destructive action.
 struct PrimaryPillStyle: ButtonStyle {
-    @Environment(Look.self) private var look
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(Look.font(Look.baseUISize, weight: 450))
-            .foregroundStyle(Palette.canvas)
-            .padding(.horizontal, 13)
-            .frame(height: 30)
-            .background(Palette.text.opacity(configuration.isPressed ? 0.8 : 1),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(Rectangle())
+    func makeBody(configuration: Configuration) -> some View { PillBody(configuration: configuration) }
+
+    private struct PillBody: View {
+        @Environment(\.isEnabled) private var isEnabled
+        let configuration: Configuration
+
+        var body: some View {
+            let fill = configuration.role == .destructive ? Color.red : Palette.text
+            configuration.label
+                .font(Look.font(Look.baseUISize, weight: 450))
+                .foregroundStyle(configuration.role == .destructive ? Color.white : Palette.canvas)
+                .padding(.horizontal, 13)
+                .frame(height: 30)
+                .background(fill.opacity(configuration.isPressed ? 0.8 : 1),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .opacity(isEnabled ? 1 : 0.45)
+                .contentShape(Rectangle())
+        }
     }
 }
 

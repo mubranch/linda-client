@@ -7,15 +7,18 @@ extension ChatMessage {
     var displayOutput: [JSONValue] {
         var items: [JSONValue]
         if output.isEmpty {
-            items = content.isEmpty ? [] : ReplyContent.items(fromText: content, finished: done)
+            items = content.isEmpty ? [] : ReplyContent.items(fromText: content, finished: done, allowThink: true)
         } else {
             items = output.flatMap { item -> [JSONValue] in
                 guard item["type"]?.string == "message", let parts = item["content"]?.array else { return [item] }
                 let text = parts.compactMap { $0["text"]?.string }.joined()
-                guard ReplyContent.hasInlineSteps(text) else { return [item] }
-                return ReplyContent.items(fromText: text, finished: done || item["status"]?.string == "completed")
+                // Output items carry thinking as items of their own: only lift typed blocks the server wrote.
+                guard ReplyContent.hasTypedDetails(text) else { return [item] }
+                return ReplyContent.items(fromText: text, finished: done || item["status"]?.string == "completed", allowThink: false)
             }
         }
+        // Documents written into the text become items of their own (a card, and the side panel).
+        items = DocumentTags.expand(items, messageId: id, done: done)
         return done ? ReplyContent.settled(items) : items
     }
 
@@ -31,8 +34,19 @@ enum ReplyContent {
     /// Statuses of a tool call that waits for the person's approval.
     static let approvalStatuses: Set<String> = ["pending", "requires_approval"]
 
+    /// Server-written blocks lifted out of the text; any other `<details>` stays as the model wrote it.
+    static let liftedDetailsTypes: Set<String> = ["reasoning", "tool_calls", "code_interpreter", "status"]
+
+    /// Whether text from a reply without output items has thinking or tool calls written inline:
+    /// a typed `<details>` block, or a raw `<think>` that opens the reply.
     static func hasInlineSteps(_ text: String) -> Bool {
-        text.contains("<details") || text.contains("<think")
+        if hasTypedDetails(text) { return true }
+        let start = text.drop { $0.isWhitespace }
+        return start.hasPrefix("<think>") || start.hasPrefix("<thinking>")
+    }
+
+    static func hasTypedDetails(_ text: String) -> Bool {
+        text.contains("<details type=\"")
     }
 
     /// Items with nothing left running: a running step ends as `incomplete`.
@@ -46,13 +60,18 @@ enum ReplyContent {
         }
     }
 
-    /// Splits text into message, reasoning and tool-call items.
-    static func items(fromText text: String, finished: Bool) -> [JSONValue] {
+    /// Splits text into message, reasoning and tool-call items. Tags inside code (fenced or inline)
+    /// are left alone; a raw `<think>` counts only when `allowThink` and nothing but whitespace or
+    /// lifted blocks comes before it.
+    static func items(fromText text: String, finished: Bool, allowThink: Bool = false) -> [JSONValue] {
         var items: [JSONValue] = []
         var pending = ""
+        var sawText = false
+        let code = codeRanges(in: text)
         func flushText() {
             let trimmed = pending.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {
+                sawText = true
                 items.append(["type": "message", "content": [["type": "output_text", "text": .string(trimmed)]]])
             }
             pending = ""
@@ -66,7 +85,8 @@ enum ReplyContent {
 
         var rest = Substring(text)
         while !rest.isEmpty {
-            guard let open = nextTag(in: rest) else { pending += rest; break }
+            let thinkAllowed = allowThink && !sawText && pending.allSatisfy(\.isWhitespace)
+            guard let open = nextTag(in: rest, code: code, allowThink: thinkAllowed) else { pending += rest; break }
             pending += rest[..<open.range.lowerBound]
             let afterOpen = rest[open.range.upperBound...]
             let close = afterOpen.range(of: open.closing)
@@ -86,7 +106,8 @@ enum ReplyContent {
                     reasoning(quoteStripped(summaryStripped(String(body))), running: running)
                 case "tool_calls":
                     flushText()
-                    let id = attributes["id"] ?? UUID().uuidString
+                    // Stable across renders: the call's place in the reply.
+                    let id = attributes["id"] ?? "inline-\(items.count)"
                     let running = attributes["done"] != "true" && !finished
                     items.append(["type": "function_call", "call_id": .string(id),
                                   "name": .string(attributes["name"] ?? "tool"),
@@ -106,12 +127,10 @@ enum ReplyContent {
                         if !files.isEmpty { output["files"] = .array(files) }
                         items.append(.object(output))
                     }
-                case "code_interpreter", "status":
-                    // Shown by the server elsewhere; the raw block has nothing for the reader.
-                    break
                 default:
-                    // Any other disclosure keeps its text, without the markup.
-                    pending += quoteStripped(summaryStripped(String(body)))
+                    // code_interpreter and status: shown by the server elsewhere; the raw block has
+                    // nothing for the reader. (Untyped blocks are never lifted; see `nextTag`.)
+                    break
                 }
             }
         }
@@ -122,19 +141,82 @@ enum ReplyContent {
     private enum TagKind { case think, details([String: String]) }
     private struct Tag { var range: Range<Substring.Index>; var kind: TagKind; var closing: String }
 
-    private static func nextTag(in text: Substring) -> Tag? {
+    private static func nextTag(in text: Substring, code: [Range<String.Index>], allowThink: Bool) -> Tag? {
+        func outsideCode(_ index: String.Index) -> Bool { !code.contains { $0.contains(index) } }
+        func find(_ needle: String, from start: Substring.Index) -> Range<Substring.Index>? {
+            var from = start
+            while let range = text[from...].range(of: needle) {
+                if outsideCode(range.lowerBound) { return range }
+                from = range.upperBound
+            }
+            return nil
+        }
         var best: Tag?
-        for name in ["think", "thinking"] {
-            if let range = text.range(of: "<\(name)>"), best.map({ range.lowerBound < $0.range.lowerBound }) ?? true {
-                best = Tag(range: range, kind: .think, closing: "</\(name)>")
+        if allowThink {
+            for name in ["think", "thinking"] {
+                if let range = find("<\(name)>", from: text.startIndex),
+                   text[..<range.lowerBound].allSatisfy(\.isWhitespace),
+                   best.map({ range.lowerBound < $0.range.lowerBound }) ?? true {
+                    best = Tag(range: range, kind: .think, closing: "</\(name)>")
+                }
             }
         }
-        if let start = text.range(of: "<details"), best.map({ start.lowerBound < $0.range.lowerBound }) ?? true,
-           let end = text[start.upperBound...].firstIndex(of: ">") {
+        var from = text.startIndex
+        while let start = find("<details", from: from), best.map({ start.lowerBound < $0.range.lowerBound }) ?? true {
+            guard let end = text[start.upperBound...].firstIndex(of: ">") else { break }
             let attributes = parseAttributes(String(text[start.upperBound..<end]))
-            best = Tag(range: start.lowerBound..<text.index(after: end), kind: .details(attributes), closing: "</details>")
+            if let type = attributes["type"], liftedDetailsTypes.contains(type) {
+                best = Tag(range: start.lowerBound..<text.index(after: end), kind: .details(attributes), closing: "</details>")
+                break
+            }
+            from = start.upperBound
         }
         return best
+    }
+
+    /// Ranges of fenced code blocks and inline code spans, where tags are text, not markup.
+    static func codeRanges(in text: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var fence: (mark: Character, length: Int, start: String.Index)?
+        var i = text.startIndex
+        while i < text.endIndex {
+            let lineEnd = text[i...].firstIndex(where: \.isNewline) ?? text.endIndex
+            let line = text[i..<lineEnd]
+            let stripped = line.drop { $0 == " " }
+            if let open = fence {
+                if stripped.prefix { $0 == open.mark }.count >= open.length {
+                    ranges.append(open.start..<lineEnd)
+                    fence = nil
+                }
+            } else if let mark = stripped.first, mark == "`" || mark == "~",
+                      case let run = stripped.prefix(while: { $0 == mark }).count, run >= 3 {
+                fence = (mark, run, i)
+            } else {
+                // Inline code: a run of backticks closed by a run of the same length on the line.
+                var j = line.startIndex
+                while j < line.endIndex {
+                    guard line[j] == "`" else { j = line.index(after: j); continue }
+                    let runEnd = line[j...].firstIndex { $0 != "`" } ?? line.endIndex
+                    let length = line.distance(from: j, to: runEnd)
+                    var k = runEnd
+                    var closed: String.Index?
+                    while let tick = line[k...].firstIndex(of: "`") {
+                        let end = line[tick...].firstIndex { $0 != "`" } ?? line.endIndex
+                        if line.distance(from: tick, to: end) == length { closed = end; break }
+                        k = end
+                    }
+                    if let closed {
+                        ranges.append(j..<closed)
+                        j = closed
+                    } else {
+                        j = runEnd
+                    }
+                }
+            }
+            i = lineEnd < text.endIndex ? text.index(after: lineEnd) : text.endIndex
+        }
+        if let open = fence { ranges.append(open.start..<text.endIndex) }
+        return ranges
     }
 
     private static func parseAttributes(_ text: String) -> [String: String] {

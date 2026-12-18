@@ -48,10 +48,26 @@ struct MarkdownTableView: View {
     let inline: (String) -> AttributedString
 
     private var columns: Int { max(table.header.count, table.rows.map(\.count).max() ?? 0) }
+    /// The width available to the table, measured; 0 until known.
+    @State private var available: CGFloat = 0
 
     var body: some View {
+        // Columns never go below their minimum, so a table with more of them than fit scrolls sideways.
+        let minimum = CGFloat(columns) * TableLayout.minimumColumn
+        Group {
+            if available > 0, minimum > available {
+                ScrollView(.horizontal) { grid.frame(width: minimum) }
+            } else {
+                grid
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { available = $0 }
+    }
+
+    private var grid: some View {
         let columns = columns
-        TableLayout(columns: columns) {
+        return TableLayout(columns: columns) {
             ForEach(0..<columns, id: \.self) { cell(table.header[safe: $0] ?? "", column: $0, header: true, last: table.rows.isEmpty) }
             ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
                 ForEach(0..<columns, id: \.self) { cell(row[safe: $0] ?? "", column: $0, header: false, last: index == table.rows.count - 1) }
@@ -86,7 +102,8 @@ struct MarkdownTableView: View {
 /// share the width by how much text they hold, so cells wrap. Each row is as tall as its tallest cell.
 struct TableLayout: Layout {
     let columns: Int
-    var minColumn: CGFloat = 64
+    static let minimumColumn: CGFloat = 64
+    var minColumn: CGFloat = TableLayout.minimumColumn
 
     struct Cache { var widths: [CGFloat] = []; var heights: [CGFloat] = []; var width: CGFloat = -1 }
     func makeCache(subviews: Subviews) -> Cache { Cache() }
@@ -99,16 +116,7 @@ struct TableLayout: Layout {
         for (i, view) in subviews.enumerated() {
             ideal[i % columns] = max(ideal[i % columns], ceil(view.sizeThatFits(.unspecified).width))
         }
-        var widths = ideal
-        let total = ideal.reduce(0, +)
-        if total > available {
-            // Columns narrower than a fair share keep their width; the rest split what's left by size.
-            let fair = available / CGFloat(columns)
-            let small = ideal.filter { $0 <= fair }
-            let left = max(0, available - small.reduce(0, +))
-            let bigTotal = ideal.filter { $0 > fair }.reduce(0, +)
-            widths = ideal.map { $0 <= fair ? $0 : max(minColumn, floor(left * $0 / max(bigTotal, 1))) }
-        }
+        let widths = Self.widths(ideal: ideal, available: available, minColumn: minColumn)
         cache.widths = widths
         let rows = (subviews.count + columns - 1) / columns
         cache.heights = (0..<rows).map { row in
@@ -117,6 +125,28 @@ struct TableLayout: Layout {
                 guard i < subviews.count else { return nil }
                 return ceil(subviews[i].sizeThatFits(ProposedViewSize(width: widths[col], height: nil)).height)
             }.max() ?? 0
+        }
+    }
+
+    /// Column widths for a table whose columns want `ideal`: all of them when they fit; otherwise columns
+    /// narrower than a fair share keep their width and the rest split what's left by size, none below
+    /// `minColumn`. Together they never come to more than `available` while every column fits at
+    /// `minColumn` (a table that doesn't scrolls sideways instead); a column held at the minimum leaves
+    /// the others less, so a narrow column (a side panel) doesn't push the table past its edge.
+    static func widths(ideal: [CGFloat], available: CGFloat, minColumn: CGFloat) -> [CGFloat] {
+        guard ideal.reduce(0, +) > available, !ideal.isEmpty else { return ideal }
+        let fair = available / CGFloat(ideal.count)
+        var widths: [CGFloat?] = ideal.map { $0 <= fair ? $0 : nil }
+        while true {
+            let left = max(0, available - widths.compactMap { $0 }.reduce(0, +))
+            let open = ideal.indices.filter { widths[$0] == nil }
+            let total = open.map { ideal[$0] }.reduce(0, +)
+            let short = open.filter { left * ideal[$0] / max(total, 1) < minColumn }
+            if short.isEmpty {
+                for i in open { widths[i] = floor(left * ideal[i] / max(total, 1)) }
+                return widths.map { $0 ?? minColumn }
+            }
+            for i in short { widths[i] = minColumn }
         }
     }
 
@@ -169,9 +199,20 @@ enum SyntaxHighlighter {
 
     /// Code with its keywords, strings, comments and numbers coloured. Remembered per code and
     /// language, so a code block in a streaming reply isn't coloured again on every frame.
-    static func highlight(_ code: String, language: String?) -> AttributedString {
+    /// `live` (the reply is still streaming): only the complete lines are coloured and the line being
+    /// written stays plain, so the block is painted again once per line instead of on every frame.
+    static func highlight(_ code: String, language: String?, live: Bool = false) -> AttributedString {
         let lang = (language ?? "").lowercased()
         guard code.utf16.count < 60_000, !["text", "txt", "plain", "plaintext"].contains(lang) else { return AttributedString(code) }
+        if live, let newline = code.lastIndex(of: "\n") {
+            let cut = code.index(after: newline)
+            if cut < code.endIndex {
+                let head = String(code[..<cut])
+                var result = memo.value(lang + "\u{0}" + head) { paint(head, lang) }
+                result.append(AttributedString(String(code[cut...])))
+                return result
+            }
+        }
         return memo.value(lang + "\u{0}" + code) { paint(code, lang) }
     }
 
@@ -191,7 +232,7 @@ enum SyntaxHighlighter {
         static let blockComment = regex(#"/\*[\s\S]*?\*/"#)
         static let cssProperty = regex(#"[\w-]+(?=\s*:)"#)
         static let cssNumber = regex(#"#[0-9a-fA-F]{3,8}\b|\b\d+(?:\.\d+)?(?:px|em|rem|%|vh|vw|s|ms)?\b"#)
-        static let cssSelector = regex(#"[.#]?[\w-]+(?=[^{}]*\{)"#)
+        static let cssSelector = regex(#"[.#]?[\w-]+(?=[^{};\n]{0,200}\{)"#)
         static let hashComment = regex(#"#[^\n]*"#)
         static let lineComment = regex(#"//[^\n]*"#)
         static let sqlComment = regex(#"--[^\n]*"#)
@@ -289,7 +330,18 @@ enum SnippetHTML {
     <script src="https://cdn.jsdelivr.net/npm/katex@0.16.22/dist/katex.min.js"></script>
     """
 
-    static func page(body: String, head: String = "", fontSize: CGFloat, script: String) -> String {
+    /// CSS for a snippet shown full screen (`fit`): the page fills the view and scrolls, the content is
+    /// centred, and a diagram's SVG is scaled to fit the page whatever size Mermaid gave it.
+    static let fitStyle = """
+    <style>
+    html, body { height: 100%; overflow: auto; }
+    #root { min-height: 100%; box-sizing: border-box; padding: 24px; display: flex; flex-direction: column; justify-content: center; }
+    pre.mermaid { height: calc(100vh - 48px); }
+    pre.mermaid svg { width: 100% !important; max-width: 100% !important; height: 100% !important; max-height: 100% !important; }
+    </style>
+    """
+
+    static func page(body: String, head: String = "", fontSize: CGFloat, fit: Bool = false, script: String) -> String {
         """
         <!DOCTYPE html><html><head><meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -302,7 +354,8 @@ enum SnippetHTML {
         code { font: 0.9em ui-monospace, Menlo, monospace; }
         .katex-display { margin: 0.4em 0; overflow-x: auto; overflow-y: hidden; }
         #root { padding: 1px 0; }
-        </style></head>
+        .unavailable { font-size: 0.8em; opacity: 0.6; }
+        </style>\(fit ? fitStyle : "")</head>
         <body><div id="root">\(body)</div>
         <script>
         function report() {
@@ -310,6 +363,17 @@ enum SnippetHTML {
           window.webkit.messageHandlers.size.postMessage(h);
         }
         new ResizeObserver(report).observe(document.getElementById('root'));
+        // The renderer comes from the network; after about 5 s without it, say so and stop waiting.
+        let attempts = 0;
+        function waiting() {
+          if (++attempts <= 100) return true;
+          const note = document.createElement('div');
+          note.className = 'unavailable';
+          note.textContent = "Couldn't load the renderer.";
+          document.getElementById('root').prepend(note);
+          report();
+          return false;
+        }
         \(script)
         </script></body></html>
         """
@@ -344,10 +408,10 @@ enum SnippetHTML {
     }
 
     /// Renders every `.tex` span (inline) and `.tex-block` (display) with KaTeX.
-    static func math(_ body: String, fontSize: CGFloat) -> String {
-        page(body: body, head: katex, fontSize: fontSize, script: """
+    static func math(_ body: String, fontSize: CGFloat, fit: Bool = false) -> String {
+        page(body: body, head: katex, fontSize: fontSize, fit: fit, script: """
         function render() {
-          if (!window.katex) { setTimeout(render, 50); return; }
+          if (!window.katex) { if (waiting()) setTimeout(render, 50); return; }
           document.querySelectorAll('.tex, .tex-block').forEach(el => {
             katex.render(el.textContent, el, { displayMode: el.classList.contains('tex-block'), throwOnError: false });
           });
@@ -357,13 +421,13 @@ enum SnippetHTML {
         """)
     }
 
-    static func mermaid(_ code: String, fontSize: CGFloat) -> String {
+    static func mermaid(_ code: String, fontSize: CGFloat, fit: Bool = false) -> String {
         page(body: "<pre class=\"mermaid\">\(escape(code))</pre>",
              head: "<script src=\"https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js\"></script>"
                 + "<style>pre.mermaid{margin:0;display:flex;justify-content:center;background:transparent}</style>",
-             fontSize: fontSize, script: """
+             fontSize: fontSize, fit: fit, script: """
         function render() {
-          if (!window.mermaid) { setTimeout(render, 50); return; }
+          if (!window.mermaid) { if (waiting()) setTimeout(render, 50); return; }
           const dark = matchMedia('(prefers-color-scheme: dark)').matches;
           mermaid.initialize({ startOnLoad: false, theme: dark ? 'dark' : 'neutral', fontFamily: '-apple-system, system-ui' });
           mermaid.run().then(report).catch(e => { document.getElementById('root').innerText = 'Diagram error: ' + e.message; report(); });
@@ -382,7 +446,14 @@ typealias PlatformViewRepresentable = UIViewRepresentable
 /// A WKWebView that passes scrolling to the chat, so snippets read as part of the message.
 final class SnippetWebView: WKWebView {
     #if os(macOS)
-    override func scrollWheel(with event: NSEvent) { nextResponder?.scrollWheel(with: event) }
+    /// Mostly sideways scrolls stay here, so a wide equation can be scrolled; the rest go to the chat.
+    override func scrollWheel(with event: NSEvent) {
+        if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
+            super.scrollWheel(with: event)
+        } else {
+            nextResponder?.scrollWheel(with: event)
+        }
+    }
     #endif
 }
 
@@ -390,6 +461,9 @@ final class SnippetWebView: WKWebView {
 struct HTMLSnippet: PlatformViewRepresentable {
     let html: String
     @Binding var height: CGFloat
+    /// Full screen: the page fills the view, scrolls and zooms (pinch, or ⌘-scroll on the Mac)
+    /// instead of passing scrolls to the chat.
+    var fill = false
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         var parent: HTMLSnippet
@@ -402,9 +476,10 @@ struct HTMLSnippet: PlatformViewRepresentable {
             Task { @MainActor in if abs(self.parent.height - height) > 0.5 { self.parent.height = height } }
         }
 
-        /// Links open in the browser, not inside the snippet.
+        /// Links open in the browser, not inside the snippet; only web and mail links open at all.
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
             guard action.navigationType == .linkActivated, let url = action.request.url else { return .allow }
+            guard HTMLSnippet.opensExternally(url) else { return .cancel }
             #if os(macOS)
             NSWorkspace.shared.open(url)
             #else
@@ -416,17 +491,24 @@ struct HTMLSnippet: PlatformViewRepresentable {
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
+    /// Link targets come from model output: only http, https and mailto are handed to the system.
+    static func opensExternally(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return ["http", "https", "mailto"].contains(scheme)
+    }
+
     private func make(_ context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.userContentController.add(context.coordinator, name: "size")
-        let view = SnippetWebView(frame: .zero, configuration: config)
+        let view = fill ? WKWebView(frame: .zero, configuration: config) : SnippetWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
         #if os(macOS)
         view.setValue(false, forKey: "drawsBackground")
+        view.allowsMagnification = fill
         #else
         view.isOpaque = false
         view.backgroundColor = .clear
-        view.scrollView.isScrollEnabled = false
+        view.scrollView.isScrollEnabled = fill
         view.scrollView.backgroundColor = .clear
         #endif
         return view
@@ -449,24 +531,118 @@ struct HTMLSnippet: PlatformViewRepresentable {
 }
 
 /// Math (a `$$` block or a paragraph with inline math) or a Mermaid diagram, rendered by WebKit.
+/// While the reply streams, a snippet still being written shows as plain text, and the web view
+/// is made (or reloaded) only once its content has stopped changing for a moment.
 struct WebSnippetView: View {
     @Environment(Look.self) private var look
+    @Environment(\.replyLive) private var live
     enum Kind: Hashable { case mathBlock(String), mathParagraph(String), mermaid(String) }
     let kind: Kind
-    @State private var height: CGFloat = 24
+    @State private var height: CGFloat
+    @State private var width: CGFloat = 0
+    /// While the reply is live, the page last settled on; nil until the content stops changing.
+    @State private var settled: String?
 
-    var body: some View {
-        HTMLSnippet(html: html, height: $height)
-            .frame(height: height)
-            .frame(maxWidth: .infinity)
+    /// How long the content must stay the same, while the reply streams, before it's rendered.
+    static let settleDelay: Duration = .milliseconds(700)
+
+    init(kind: Kind) {
+        self.kind = kind
+        // A row built again (scrolling back) starts at the height this snippet had last time.
+        _height = State(initialValue: SnippetHeights.value(for: kind, width: nil) ?? 24)
     }
 
-    private var html: String {
-        switch kind {
-        case .mathBlock(let tex): SnippetHTML.math("<div class=\"tex-block\">\(SnippetHTML.escape(tex))</div>", fontSize: look.bodySize)
-        case .mathParagraph(let text): SnippetHTML.math(SnippetHTML.paragraph(text), fontSize: look.bodySize)
-        case .mermaid(let code): SnippetHTML.mermaid(code, fontSize: look.bodySize * 0.9)
+    var body: some View {
+        let html = html
+        let page = live ? settled : html
+        Group {
+            if let page {
+                HTMLSnippet(html: page, height: $height)
+                    .frame(height: height)
+                    // Shown once the snippet renders (not while it streams as text); the sheet loads its own page.
+                    .fullScreenArtifact(kind.fullScreenTitle, isAvailable: kind.opensFullScreen) {
+                        FullScreenSnippet(kind: kind)
+                    }
+            } else {
+                Text(source)
+                    .font(kind.isParagraph ? look.readingFont : look.codeFont)
+                    .foregroundStyle(Palette.secondaryText)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
+        .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { new in
+            width = new
+            if let cached = SnippetHeights.value(for: kind, width: new) { height = cached }
+        }
+        .onChange(of: height) { _, new in
+            // Only a height measured for this content counts (not a page left from an earlier tick).
+            if page == html { SnippetHeights.store(new, for: kind, width: width) }
+        }
+        .task(id: live ? html : "") {
+            guard live, settled != html else { return }
+            try? await Task.sleep(for: Self.settleDelay)
+            if !Task.isCancelled { settled = html }
+        }
+    }
+
+    private var source: String {
+        switch kind {
+        case .mathBlock(let tex): tex
+        case .mathParagraph(let text): text
+        case .mermaid(let code): code
+        }
+    }
+
+    private var html: String { Self.html(kind, bodySize: look.bodySize) }
+
+    /// The snippet's page; `fit` for the full-screen sheet (larger math, a diagram scaled to the page).
+    static func html(_ kind: Kind, bodySize: CGFloat, fit: Bool = false) -> String {
+        switch kind {
+        case .mathBlock(let tex):
+            SnippetHTML.math("<div class=\"tex-block\">\(SnippetHTML.escape(tex))</div>", fontSize: fit ? bodySize * 1.6 : bodySize, fit: fit)
+        case .mathParagraph(let text): SnippetHTML.math(SnippetHTML.paragraph(text), fontSize: fit ? bodySize * 1.4 : bodySize, fit: fit)
+        case .mermaid(let code): SnippetHTML.mermaid(code, fontSize: bodySize * 0.9, fit: fit)
+        }
+    }
+}
+
+extension WebSnippetView.Kind {
+    var isParagraph: Bool { if case .mathParagraph = self { true } else { false } }
+    /// Diagrams and display math open full screen; a paragraph with inline math reads as text.
+    var opensFullScreen: Bool { !isParagraph }
+    var fullScreenTitle: String { if case .mermaid = self { "Diagram" } else { "Math" } }
+}
+
+/// A snippet in the full-screen sheet: its own web view, filling the sheet, zoomable.
+struct FullScreenSnippet: View {
+    @Environment(Look.self) private var look
+    let kind: WebSnippetView.Kind
+    @State private var height: CGFloat = 0
+
+    var body: some View {
+        HTMLSnippet(html: WebSnippetView.html(kind, bodySize: look.bodySize, fit: true), height: $height, fill: true)
+    }
+}
+
+/// Measured snippet heights, by content and width (in 40 pt steps), so a rebuilt row doesn't start
+/// at 24 pt and grow under the reader. Without a width, the last height measured for the content.
+enum SnippetHeights {
+    private struct Key: Hashable { let kind: WebSnippetView.Kind; let bucket: Int? }
+    private static var values: [Key: CGFloat] = [:]
+    private static let limit = 500
+
+    private static func bucket(_ width: CGFloat) -> Int { Int((width / 40).rounded()) }
+
+    static func value(for kind: WebSnippetView.Kind, width: CGFloat?) -> CGFloat? {
+        values[Key(kind: kind, bucket: width.map(bucket))]
+    }
+
+    static func store(_ height: CGFloat, for kind: WebSnippetView.Kind, width: CGFloat) {
+        guard height > 0, width > 0 else { return }
+        if values.count >= limit { values.removeAll() }
+        values[Key(kind: kind, bucket: bucket(width))] = height
+        values[Key(kind: kind, bucket: nil)] = height
     }
 }
 
@@ -504,28 +680,59 @@ struct Artifact: Identifiable, Hashable {
 struct ArtifactWebView: PlatformViewRepresentable {
     let html: String
 
-    final class Coordinator { var loaded: String? }
+    /// Links leave the artifact for the browser, as in HTMLSnippet, rather than replacing the preview with a site
+    /// it has no way back from; target=_blank links, which WebKit drops without a UI delegate, open there too.
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
+        var loaded: String?
+
+        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            guard action.navigationType == .linkActivated, let url = action.request.url else { return .allow }
+            // A link within the page (#section) stays in it.
+            if url.host == ArtifactWebView.base.host { return .allow }
+            await Self.open(url)
+            return .cancel
+        }
+
+        func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+                     for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+            // Only a link the person clicked: a script's window.open (on load, on a timer) opens nothing.
+            if action.navigationType == .linkActivated, let url = action.request.url { Task { await Self.open(url) } }
+            return nil
+        }
+
+        @MainActor private static func open(_ url: URL) async {
+            guard HTMLSnippet.opensExternally(url) else { return }
+            #if os(macOS)
+            NSWorkspace.shared.open(url)
+            #else
+            await UIApplication.shared.open(url)
+            #endif
+        }
+    }
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    private func make() -> WKWebView {
+    static let base = URL(string: "https://linda.invalid/")!
+
+    /// Drawn on the page's own white canvas, as a browser shows a page: one that sets no colours has black
+    /// text, which over the dark panel couldn't be read (as on iOS, where the web view is opaque already).
+    private func make(_ context: Context) -> WKWebView {
         let view = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        #if os(macOS)
-        view.setValue(false, forKey: "drawsBackground")
-        #endif
+        view.navigationDelegate = context.coordinator
+        view.uiDelegate = context.coordinator
         return view
     }
 
     private func update(_ view: WKWebView, _ context: Context) {
         guard context.coordinator.loaded != html else { return }
         context.coordinator.loaded = html
-        view.loadHTMLString(html, baseURL: URL(string: "https://linda.invalid/"))
+        view.loadHTMLString(html, baseURL: Self.base)
     }
 
     #if os(macOS)
-    func makeNSView(context: Context) -> WKWebView { make() }
+    func makeNSView(context: Context) -> WKWebView { make(context) }
     func updateNSView(_ view: WKWebView, context: Context) { update(view, context) }
     #else
-    func makeUIView(context: Context) -> WKWebView { make() }
+    func makeUIView(context: Context) -> WKWebView { make(context) }
     func updateUIView(_ view: WKWebView, context: Context) { update(view, context) }
     #endif
 }
@@ -570,6 +777,7 @@ Button { app.openArtifact = nil } label: { Image(systemName: "xmark") }
                 }
             } else {
                 ArtifactWebView(html: artifact.html)
+                    .fullScreenArtifact(artifact.title) { ArtifactWebView(html: artifact.html) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

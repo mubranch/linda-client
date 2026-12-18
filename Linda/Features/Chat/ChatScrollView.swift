@@ -11,11 +11,19 @@ import SwiftUI
 /// scrolling code: the scroll view is anchored to its bottom, both at first and when its content grows.
 /// (Turning the scroll view and its content half a turn does the same on iPhone, but on the Mac it
 /// reverses the scroll wheel.) The chat bar floats over it.
-struct ChatScrollView<Content: View, Bar: View>: View {
+struct ChatScrollView<Content: View, Tail: View, Bar: View>: View {
     @Environment(Look.self) private var look
-    /// Changes when a message is added, such as on Send: the view moves to the bottom to show it.
-    var messageCount: Int
+    /// Changes when the chat asks to show its newest message, such as on Send: the view moves to the
+    /// bottom. Not on a version switch or a deletion, which change the count but keep the reader's place.
+    var scrollToEndToken: Int
+    /// Earlier messages, laid out lazily.
     @ViewBuilder var content: Content
+    /// The latest messages: the ones that grow while a reply streams and that a new turn is added beside.
+    /// They are laid out eagerly. A lazy stack anchored to its bottom loses track of its rows when the
+    /// row at the bottom grows by screens at a time or a turn is added under a long reply: it shows
+    /// nothing at all, scrolling doesn't bring the rows back, and only reopening the chat does (seen on
+    /// iPhone with a 40-line reply, and when a queued message went out after one).
+    @ViewBuilder var tail: Tail
     @ViewBuilder var bar: Bar
     @State var barHeight: CGFloat = 0
     @State var position = ScrollPosition(edge: .bottom)
@@ -27,8 +35,11 @@ struct ChatScrollView<Content: View, Bar: View>: View {
                 ScrollViewReader { reader in
                     ScrollView {
                         VStack {
-                            LazyVStack(alignment: .leading, spacing: look.density.messageSpacing) {
-                                content
+                            VStack(alignment: .leading, spacing: look.density.messageSpacing) {
+                                LazyVStack(alignment: .leading, spacing: look.density.messageSpacing) {
+                                    content
+                                }
+                                tail
                             }
                             .frame(maxWidth: look.columnWidth)
                             .padding(.horizontal, 40)
@@ -52,7 +63,7 @@ struct ChatScrollView<Content: View, Bar: View>: View {
                     // "bottom" (no scrolling since the chat opened or since the last Send) setting it again
                     // changes nothing, so nothing scrolls. The reader always scrolls, after the new rows
                     // are in the stack.
-                    .onChange(of: messageCount) {
+                    .onChange(of: scrollToEndToken) {
                         Task { @MainActor in
                             reader.scrollTo(Self.bottomID, anchor: .bottom)
                         }
@@ -72,5 +83,67 @@ struct ChatScrollView<Content: View, Bar: View>: View {
             bar
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { barHeight = $0 }
         }
+    }
+}
+
+/// A chat's messages in the chat column, with a chat bar floating over them: the main chat and a
+/// sub-agent's thread in the side panel are the same view, so they read and behave alike.
+struct ChatTranscript<Bar: View>: View {
+    @Environment(Look.self) private var look
+    let chat: ChatController
+    let composer: ComposerState
+    let speech: SpeechPlayer
+    var scrollToEndToken: Int
+    @ViewBuilder var bar: Bar
+
+    var body: some View {
+        // Rows get what they'd read from the tree as values, so a streamed delta only re-runs the
+        // row whose message changed.
+        let path = chat.path
+        let latestId = path.last?.id
+        let split = ChatScrollLayout.eagerSplit(path.count)
+        ChatScrollView(scrollToEndToken: scrollToEndToken) {
+            ForEach(path[..<split]) { message in
+                row(message, latestId: latestId)
+            }
+        } tail: {
+            ForEach(path[split...]) { message in
+                row(message, latestId: latestId)
+            }
+        } bar: {
+            bar
+        }
+    }
+
+    /// The messages take the chat's accent (Settings › Appearance); the rest of the app stays in the system's.
+    private func row(_ message: ChatMessage, latestId: String?) -> some View {
+        messageRow(message, latestId: latestId).tint(look.accent)
+    }
+
+    @ViewBuilder private func messageRow(_ message: ChatMessage, latestId: String?) -> some View {
+        // A question asked of several models: its replies side by side.
+        if !message.isUser, let columns = chat.replyColumns(around: message), columns.count > 1 {
+            MultiReplyView(reply: message, columns: columns, chat: chat, composer: composer, speech: speech,
+                           isLatest: message.id == latestId)
+                .id("replies." + (message.parentId ?? message.id))
+        } else {
+            MessageRow(message: message, chat: chat, composer: composer, speech: speech,
+                       isLatest: message.id == latestId, branch: chat.branchPosition(of: message))
+                .id(message.id)
+        }
+    }
+}
+
+enum ChatScrollLayout {
+    /// Where a transcript of `count` messages splits into lazily laid-out earlier rows and the eager
+    /// tail: the last two turns, so the reply above a new question is still in the tail when it's added.
+    static func eagerSplit(_ count: Int) -> Int { max(0, count - 4) }
+}
+
+extension ChatScrollView {
+    /// A transcript that moves to the bottom whenever its message count changes (a read-only thread).
+    init(messageCount: Int, @ViewBuilder content: () -> Content, @ViewBuilder tail: () -> Tail,
+         @ViewBuilder bar: () -> Bar) {
+        self.init(scrollToEndToken: messageCount, content: content, tail: tail, bar: bar)
     }
 }

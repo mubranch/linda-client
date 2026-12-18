@@ -10,12 +10,13 @@ import SwiftUI
 enum SidebarItem: Hashable {
     case newChat
     case search
-    case plugins
+    case library
+    case automations
     case chat(String)
 
-    static let defaultItems: [SidebarItem] = [
-        .newChat, .search, .plugins
-    ]
+    /// The rows above the chats: New and Library. Search is the sidebar's search field (⌘K still opens the Search palette); the
+    /// plugins, prompts and skills are in Settings, as in Open WebUI's Workspace and Admin Panel.
+    static let defaultItems: [SidebarItem] = [.newChat, .library, .automations]
 
     var shortcut: KeyboardShortcut? {
         switch self {
@@ -33,8 +34,10 @@ enum SidebarItem: Hashable {
             "New"
         case .search:
             "Search"
-        case .plugins:
-            "Plugins"
+        case .library:
+            "Library"
+        case .automations:
+            "Automations"
         default: nil
         }
     }
@@ -45,8 +48,10 @@ enum SidebarItem: Hashable {
             "plus"
         case .search:
             "magnifyingglass"
-        case .plugins:
-            "poweroutlet.type.b"
+        case .library:
+            "square.stack"
+        case .automations:
+            "alarm"
         default: nil
         }
     }

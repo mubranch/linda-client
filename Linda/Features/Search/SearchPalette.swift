@@ -40,7 +40,7 @@ struct SearchPalette: View {
     private var items: [Row] {
         var rows: [Row] = []
         if kind == .all || kind == .chats {
-            var chats = app.chats
+            var chats = app.recentChats
             for c in serverChats where !chats.contains(where: { $0.id == c.id }) { chats.append(c) }
             rows += chats.map { chat in
                 Row(id: "chat:" + chat.id, icon: "bubble.left", title: chat.title, date: chat.updatedDate) { app.selection = .chat(chat.id) }
@@ -68,25 +68,22 @@ struct SearchPalette: View {
     // MARK: View
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.opacity(0.35)
-                .ignoresSafeArea()
-                .onTapGesture { close() }
-            palette
-                .frame(maxWidth: 680)
-                .padding(.horizontal, 40)
-                .padding(.top, 90)
-        }
+        CommandPaletteOverlay(close: close) { palette }
         .onAppear { focused = true }
         .task(id: query) {
             highlighted = 0
             let q = query.trimmingCharacters(in: .whitespaces)
-            guard q.count > 1 else { serverChats = []; return }
+            // The last query's server matches go at once: only title matches show until this one's come.
+            serverChats = []
+            guard q.count > 1 else { searching = false; return }
             searching = true
-            defer { searching = false }
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            serverChats = (try? await app.api?.searchChats(q)) ?? []
+            let found = try? await app.api?.searchChats(q)
+            // A search replaced by a newer query must not write stale hits or stop its spinner.
+            guard !Task.isCancelled else { return }
+            serverChats = found ?? []
+            searching = false
         }
         .onChange(of: kind) { highlighted = 0 }
     }
@@ -113,8 +110,7 @@ struct SearchPalette: View {
                         cycle(1); return .handled
                     }
                 if searching { ProgressView().controlSize(.small) }
-                Button { close() } label: { Image(systemName: "xmark").font(.system(size: 14, weight: .medium)) }
-                    .buttonStyle(HoverButtonStyle()).foregroundStyle(Palette.secondaryText).tip("Close", shortcut: "esc")
+                CommandPaletteCloseButton(action: close)
             }
             .padding(.horizontal, 22).padding(.top, 18).padding(.bottom, 12)
 
@@ -169,16 +165,10 @@ struct SearchPalette: View {
             }
             .padding(.horizontal, 22).padding(.vertical, 12)
         }
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .background(Palette.canvas.opacity(0.6), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Palette.hairline))
-        .shadow(color: .black.opacity(0.35), radius: 30, y: 12)
+        .commandPaletteCard()
     }
 
-    private func section(_ title: String) -> some View {
-        Text(title).font(look.captionFont).foregroundStyle(Palette.secondaryText)
-            .padding(.horizontal, 14).padding(.top, 6).padding(.bottom, 4)
-    }
+    private func section(_ title: String) -> some View { CommandPaletteSection(title) }
 
     private func row(_ r: Row, index: Int, showsReturn: Bool = false) -> some View {
         let on = highlighted == index
@@ -213,20 +203,12 @@ struct SearchPalette: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .uiTestID("search.row.\(r.id)")
         .id(r.id)
         .onHover { if $0 { highlighted = index } }
     }
 
-    private func hint(_ label: String, _ keys: [String]) -> some View {
-        HStack(spacing: 6) {
-            Text(label).font(look.captionFont).foregroundStyle(Palette.secondaryText)
-            ForEach(keys, id: \.self) { key in
-                Text(key).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.secondaryText)
-                    .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Palette.composerBorder))
-            }
-        }
-    }
+    private func hint(_ label: String, _ keys: [String]) -> some View { KeyHint(label, keys) }
 
     // MARK: Keys
 

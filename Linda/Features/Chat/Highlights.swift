@@ -54,15 +54,27 @@ final class HighlightStore {
         try? data.write(to: file, options: .atomic)
     }
 
+    /// How much of the preceding text a highlight keeps (`SelectableText.selection` takes up to this).
+    static let contextLength = 24
+
     /// Where each highlight falls in a block of text: the first match whose preceding text fits.
+    /// A `before` shorter than the context a highlight keeps means the text group started there, so the
+    /// match must sit exactly that far from the start: a highlight at the start of one group isn't
+    /// marked at the start of every other group.
     static func ranges(of highlights: [Highlight], in string: NSString) -> [(NSRange, Highlight)] {
         var out: [(NSRange, Highlight)] = []
         for highlight in highlights {
+            let beforeLength = (highlight.before as NSString).length
             var search = NSRange(location: 0, length: string.length)
             while search.length > 0 {
                 let found = string.range(of: highlight.text, options: [], range: search)
                 guard found.location != NSNotFound else { break }
-                let start = max(0, found.location - (highlight.before as NSString).length)
+                if beforeLength < contextLength, found.location != beforeLength {
+                    if found.location > beforeLength { break }
+                    search = NSRange(location: found.location + 1, length: string.length - found.location - 1)
+                    continue
+                }
+                let start = max(0, found.location - beforeLength)
                 let preceding = string.substring(with: NSRange(location: start, length: found.location - start))
                 if preceding == highlight.before {
                     out.append((found, highlight))

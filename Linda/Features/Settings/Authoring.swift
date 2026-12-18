@@ -3,13 +3,13 @@ import Foundation
 /// Open WebUI's built-in authoring functions, switched per model with `meta.builtinTools[category]`.
 /// A missing key means on, so Linda writes false for every model unless the person turns one on.
 enum AuthoringKind: String, CaseIterable, Identifiable {
-    /// create_tool: saving a tool runs its Python on the server.
+    /// manage_tool: creating or revising a tool runs its Python on the server.
     case tools
     /// create_skill, update_skill_files.
     case skills
     /// manage_model: edits any model, including these switches.
     case models
-    /// search_notes, view_note, manage_note: models writing into Notes on their own.
+    /// search_notes, manage_note: models reading and writing Notes on their own.
     case notes
     var id: String { rawValue }
     var title: String {
@@ -22,10 +22,10 @@ enum AuthoringKind: String, CaseIterable, Identifiable {
     }
     var detail: String {
         switch self {
-        case .tools: "create_tool. Saving a tool runs its Python on the server."
+        case .tools: "manage_tool. Creating or revising a tool runs its Python on the server."
         case .skills: "create_skill and update_skill_files."
         case .models: "manage_model. Can change any model's tools, prompts and these switches."
-        case .notes: "search_notes, view_note and manage_note. Lets the model read and write your notes."
+        case .notes: "search_notes and manage_note. Lets the model read and write your notes."
         }
     }
 }
@@ -72,18 +72,7 @@ enum Authoring {
             }
             guard changed else { return false }
             meta["builtinTools"] = .object(builtin)
-            for key in keptByServer { meta[key] = nil }
-            var params = row["params"]?.object ?? [:]
-            params["model_controls"] = nil  // left out, the server keeps the saved ones
-            var body: [String: JSONValue] = [
-                "id": .string(model.id),
-                "name": row["name"] ?? .string(model.name),
-                "meta": .object(meta),
-                "params": .object(params),
-                "commit_message": .string("Linda: built-in authoring switches"),
-            ]
-            body["base_model_id"] = row["base_model_id"] ?? .null
-            try await api.updateModelRow(.object(body))
+            try await api.updateModelRow(updatedRow(row, meta: meta, commit: "Linda: built-in authoring switches"))
             return true
         }
         // A connection model with no row: an override with the same id and name, carrying only the switches.
@@ -98,6 +87,47 @@ enum Authoring {
             "commit_message": .string("Linda: built-in authoring switches"),
         ]))
         return true
+    }
+
+    /// Renames a model for everyone on the server, as Open WebUI's model editor does: the saved row keeps
+    /// everything else; a connection model without one gets an override carrying the name, with every
+    /// authoring switch off.
+    static func rename(_ model: AIModel, to name: String, api: APIClient) async throws {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        let rows = try await api.modelRows()
+        backup(rows)
+        if let row = rows.first(where: { $0["id"]?.string == model.id }) {
+            guard let meta = (row["meta"] ?? .object([:])).object else { return }
+            try await api.updateModelRow(updatedRow(row, name: name, meta: meta, commit: "Linda: renamed"))
+            return
+        }
+        let off = Dictionary(uniqueKeysWithValues: AuthoringKind.allCases.map { ($0.rawValue, JSONValue.bool(false)) })
+        try await api.createModelRow(.object([
+            "id": .string(model.id),
+            "base_model_id": .string(model.id),
+            "name": .string(name),
+            "meta": .object(["builtinTools": .object(off)]),
+            "params": .object([:]),
+            "commit_message": .string("Linda: renamed"),
+        ]))
+    }
+
+    /// The update body for a saved row: the whole row as the server has it (`is_active`, `access_grants`,
+    /// the other `meta` keys), with only the name, meta and commit message changed, so servers that replace
+    /// the row on update keep the rest. The fields in `keptByServer` are left out: the server keeps those.
+    static func updatedRow(_ row: JSONValue, name: String? = nil, meta: [String: JSONValue], commit: String) -> JSONValue {
+        var body = row.object ?? [:]
+        if let name { body["name"] = .string(name) }
+        var meta = meta
+        for key in keptByServer { meta[key] = nil }
+        body["meta"] = .object(meta)
+        var params = row["params"]?.object ?? [:]
+        params["model_controls"] = nil  // left out, the server keeps the saved ones
+        body["params"] = .object(params)
+        body["base_model_id"] = row["base_model_id"] ?? .null
+        body["commit_message"] = .string(commit)
+        return .object(body)
     }
 
     /// A copy of the model rows as they were, before the first change, so nothing is lost if a write goes wrong.
@@ -118,9 +148,18 @@ enum Authoring {
         let byId = Dictionary(rows.compactMap { row in row["id"]?.string.map { ($0, row) } }, uniquingKeysWith: { a, _ in a })
         let off = Dictionary(uniqueKeysWithValues: AuthoringKind.allCases.map { ($0, false) })
         var changed = 0
+        var failures: [(id: String, error: Error)] = []
         for model in models {
-            if try await set(off, model: model, rows: byId, onlyMissing: true, api: api) { changed += 1 }
+            // One model the server rejects mustn't stop the pass for the ones after it.
+            do {
+                if try await set(off, model: model, rows: byId, onlyMissing: true, api: api) { changed += 1 }
+            } catch {
+                failures.append((model.id, error))
+                print("Linda: authoring switches failed for \(model.id):", error.localizedDescription)
+            }
         }
+        // Only a pass where every model failed is an error (so the caller retries it later).
+        if let first = failures.first, failures.count == models.count { throw first.error }
         return changed
     }
 }

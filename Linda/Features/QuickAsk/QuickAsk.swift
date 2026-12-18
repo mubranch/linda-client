@@ -10,6 +10,16 @@ import SwiftUI
 final class QuickAsk {
     static let shared = QuickAsk()
     static let shortcut = "⌃⌥Space"
+    /// Settings › Quick Ask: the model it asks ("" for the default model for new chats) and the folder its
+    /// chats go in ("" for none).
+    static let modelKey = "quickAsk.model"
+    static let folderKey = "quickAsk.folder"
+
+    /// The model a question asks: Quick Ask's own when the server still lists it, else the default.
+    static func model(in app: AppModel) -> String {
+        let own = UserDefaults.standard.string(forKey: modelKey) ?? ""
+        return !own.isEmpty && app.models.contains { $0.id == own } ? own : app.selectedModelId
+    }
 
     fileprivate weak var app: AppModel?
     /// Brings up the main window when none is open (set by the main window's scene).
@@ -77,7 +87,7 @@ final class QuickAsk {
     func open() {
         guard let app else { return }
         if bar != nil { bar?.makeKeyAndOrderFront(nil); return }
-        state.reset(model: app.selectedModelId)
+        state.reset(model: Self.model(in: app))
         let panel = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 760, height: 120),
                              styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
                              backing: .buffered, defer: false)
@@ -157,6 +167,8 @@ final class QuickAsk {
             process.waitUntilExit()
             await MainActor.run {
                 guard FileManager.default.fileExists(atPath: url.path) else { return }
+                // The bar was closed while the capture ran: nothing will use or remove the file.
+                guard self.bar != nil else { try? FileManager.default.removeItem(at: url); return }
                 if let old = self.state.image { try? FileManager.default.removeItem(at: old) }
                 self.state.image = url
                 self.bar?.makeKeyAndOrderFront(nil)
@@ -174,22 +186,19 @@ final class QuickAsk {
     // MARK: Sending
 
     private func send() {
-        let question = state.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Skills picked with $ or / go ahead of the question as <$id|Name> tokens.
+        let question = SkillMentions.outgoing(state.text, mentions: state.mentions).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty, let app, let api = app.api else { return }
         let image = state.image
         let model = state.model.isEmpty ? app.selectedModelId : state.model
-        let target = state.target
         state.image = nil   // the send owns it now
         close()
         NSApp.activate()
-        let chat: ChatController
-        if let target {
-            app.selection = .chat(target)
-            chat = app.controller(for: target)
-        } else {
-            app.newChat()
-            chat = app.draft
-        }
+        // Always a new chat, in Settings › Quick Ask's folder when it still exists.
+        app.newChat()
+        let chat: ChatController = app.draft
+        let folder = UserDefaults.standard.string(forKey: Self.folderKey) ?? ""
+        if !folder.isEmpty, app.folders.contains(where: { $0.id == folder }) { chat.newChatFolderId = folder }
         showMain()
         Task {
             var attachments: [Attachment] = []
@@ -203,6 +212,9 @@ final class QuickAsk {
                     attachment.status = .ready
                     attachments.append(attachment)
                 } catch {
+                    try? FileManager.default.removeItem(at: image)
+                    // Keep the question: the new chat's composer takes it.
+                    app.pendingComposerText = question
                     app.lastError = "Couldn't attach the screenshot: \(error.localizedDescription)"
                     return
                 }
@@ -217,14 +229,14 @@ final class QuickAsk {
 @MainActor @Observable
 fileprivate final class QuickAskState {
     var text = ""
+    /// Skills picked with `$` or `/`, as chips above the text.
+    var mentions: [SkillMention] = []
     var image: URL?
     var model = ""
-    /// nil starts a new chat; otherwise the chat to continue.
-    var target: String?
     var needsPermission = false
 
     func reset(model: String) {
-        text = ""; image = nil; target = nil; needsPermission = false
+        text = ""; mentions = []; image = nil; needsPermission = false
         self.model = model
     }
 }
@@ -394,47 +406,53 @@ private struct AskBar: View {
     @State private var hoverImage = false
     @State private var recorder = AudioRecorder()
     @State private var transcribing = false
+    @State private var slashMenu = SlashCommandMenu()
 
-    private var canSend: Bool { !state.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var canSend: Bool { !state.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !state.mentions.isEmpty }
     private var chosen: AIModel? { app.models.first { $0.id == state.model } }
-    private var targetTitle: String {
-        guard let id = state.target else { return "New Chat" }
-        return app.chats.first { $0.id == id }?.title ?? "Chat"
-    }
 
     var body: some View {
         VStack(spacing: 6) {
+            // Slash commands list above the box, inside the panel (a list outside its bounds would be cut off).
+            if slashMenu.listing(state.text, app: app) != .hidden {
+                SlashCommandList(menu: slashMenu, text: $state.text, mentions: $state.mentions)
+                    .frame(width: 760)
+            }
             // The same box as the chat bar: glass, a 15 pt corner, a 1 pt edge and its 30 pt buttons.
-            HStack(alignment: .bottom) {
-                Button(action: retake) {
-                    Image(systemName: "plus").iconStyle()
-                }
-                .buttonStyle(ChatBarButtonStyle())
-                .tip("Take a screenshot")
-                .accessibilityLabel("Take a screenshot")
-                imageChip
-                TextField("What can I help you with today?", text: $state.text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: look.bodySize))
-                    .lineLimit(6)
-                    .padding(.horizontal, 7)
-                    .frame(maxWidth: .infinity, minHeight: ChatBarButtonStyle.size, alignment: .leading)
-                    .focused($focused)
-                    .onKeyPress(.return, phases: .down) { press in
-                        if press.modifiers.contains(.shift) { return .ignored }
-                        if canSend { send() }
-                        return .handled
-                    }
-                destination
-                micButton
-                if !state.text.isEmpty {
-                    Button(action: send) {
-                        Image(systemName: "arrow.turn.down.left").iconStyle()
+            VStack(alignment: .leading, spacing: 10) {
+                if !state.mentions.isEmpty { SkillMentionChips(mentions: $state.mentions) }
+                HStack(alignment: .bottom) {
+                    Button(action: retake) {
+                        Image(systemName: "plus").iconStyle()
                     }
                     .buttonStyle(ChatBarButtonStyle())
-                    .disabled(!canSend)
-                    .tip("Send", shortcut: "↩")
-                    .accessibilityLabel("Send")
+                    .tip("Take a screenshot")
+                    .accessibilityLabel("Take a screenshot")
+                    imageChip
+                    TextField("What can I help you with today?", text: $state.text, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: look.bodySize))
+                        .lineLimit(6)
+                        .padding(.horizontal, 7)
+                        .frame(maxWidth: .infinity, minHeight: ChatBarButtonStyle.size, alignment: .leading)
+                        .focused($focused)
+                        .slashCommandKeys(slashMenu, text: $state.text, mentions: $state.mentions)
+                        .onKeyPress(.return, phases: .down) { press in
+                            if press.modifiers.contains(.shift) { return .ignored }
+                            if !slashMenu.matches(state.text, app: app).isEmpty { return .ignored }
+                            if canSend { send() }
+                            return .handled
+                        }
+                    micButton
+                    if !state.text.isEmpty || !state.mentions.isEmpty {
+                        Button(action: send) {
+                            Image(systemName: "arrow.turn.down.left").iconStyle()
+                        }
+                        .buttonStyle(ChatBarButtonStyle())
+                        .disabled(!canSend)
+                        .tip("Send", shortcut: "↩")
+                        .accessibilityLabel("Send")
+                    }
                 }
             }
             .padding(8)
@@ -442,6 +460,8 @@ private struct AskBar: View {
             .glassPanel(cornerRadius: 15)
             .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
             .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
+            .slashCommandMenu(slashMenu, text: $state.text, mentions: $state.mentions,
+                              focus: Binding(get: { focused }, set: { focused = $0 }), showsList: false)
             if let note {
                 Text(note)
                     .font(look.captionFont)
@@ -519,7 +539,7 @@ private struct AskBar: View {
             transcribing = true
             defer { transcribing = false }
             do {
-                let text = try await api.transcribe(url)
+                let text = try await api.transcribe(url, language: app.userSettings.speechLanguage.isEmpty ? nil : app.userSettings.speechLanguage)
                 state.text += (state.text.isEmpty ? "" : " ") + text
                 focused = true
             } catch {
@@ -529,39 +549,6 @@ private struct AskBar: View {
         } else {
             do { try await recorder.start() } catch { app.lastError = error.localizedDescription }
         }
-    }
-
-    /// Where the question goes: a new chat, or one of the recent ones; and which model answers.
-    private var destination: some View {
-        Menu {
-            Button("New Chat") { state.target = nil }
-            let recent = Array(app.chats.prefix(8))
-            if !recent.isEmpty {
-                Section("Continue a chat") {
-                    ForEach(recent) { chat in
-                        Button(chat.title.isEmpty ? "Untitled" : chat.title) { state.target = chat.id }
-                    }
-                }
-            }
-            Section("Model") {
-                Picker("Model", selection: $state.model) {
-                    ForEach(app.models) { Text($0.name).tag($0.id) }
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-            }
-        } label: {
-            Text(targetTitle).lineLimit(1).font(.system(size: 13))
-                .padding(.horizontal, 8)
-                .frame(height: ChatBarButtonStyle.size)
-        }
-        .menuStyle(.button)
-        .buttonStyle(HoverButtonStyle(inset: 0, cornerRadius: 8))
-        .menuIndicator(.hidden)
-        .foregroundStyle(Palette.secondaryText)
-        .fixedSize()
-        .frame(maxWidth: 180)
-        .tip("Where to ask, and which model")
     }
 }
 #endif

@@ -5,21 +5,66 @@ struct ChatView: View {
     @Environment(AppModel.self) private var app
     let chat: ChatController
 
-    @State private var composer = ComposerState()
+    /// The chat's composer lives with the chat, so a new chat keeps what was typed after Send when it
+    /// reopens under its saved id, and the field can take focus back.
+    private var composer: ComposerState { chat.composer }
     @State private var renaming = false
     @State private var newTitle = ""
     @State private var showingVoice = false
-    @State private var emptyHeight: CGFloat = 600
     @State private var speech = SpeechPlayer()
+    /// The chat bar's height, kept clear under the transcript.
+    @State private var barHeight: CGFloat = 0
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
 
-    var body: some View {
-        Group {
-            if chat.isEmpty && !chat.isLoading {
-                emptyState
-            } else {
-                conversation
+    /// The sub-agents this chat's replies handed work to, with what the server says of them.
+    private var subAgentThreads: [SubAgentThread] { chat.chatId == nil ? [] : SubAgentThread.threads(in: chat) }
+
+    private var subAgentsPlacement: ToolbarItemPlacement {
+        #if os(iOS)
+        .topBarTrailing
+        #else
+        .primaryAction
+        #endif
+    }
+
+    /// Opens the chat's sub-agents beside it (as the web app's Threads list), with how many still work.
+    private var subAgentsButton: some View {
+        let active = subAgentThreads.filter(\.isActive).count
+        return Button {
+            if app.openSubAgents?.parentChatId == chat.chatId, app.openSubAgents?.threadId == nil { app.openSubAgents = nil }
+            else { app.showSubAgents() }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "text.append")
+                if active > 0 { Text("\(active)").monospacedDigit() }
             }
         }
+        .help(active > 0 ? "Sub-agents (\(active) working)" : "Sub-agents")
+        .accessibilityLabel(active > 0 ? "Sub-agents, \(active) working" : "Sub-agents")
+        .uiTestID("chat.subAgents")
+    }
+
+    #if os(macOS)
+    /// Split View, as Open WebUI's Split screen: an empty pane beside the chat to drop another chat on;
+    /// on again, it closes the pane.
+    private var splitButton: some View {
+        // A plain button that reads the panel each time (not a toolbar Toggle, whose own on/off can go stale
+        // when the split closes some other way, as Open as Chat does).
+        Button { app.toggleSplitView(onNewChat: chat.chatId == nil) } label: {
+            Label("Split View", systemImage: "square.split.2x1")
+                .foregroundStyle(app.isSplit ? Color.accentColor : Palette.secondaryText)
+        }
+        .accessibilityAddTraits(app.isSplit ? .isSelected : [])
+        .help(app.isSplit ? "Close split view"
+              : chat.chatId == nil ? "Split view: two new chats side by side" : "Split view: drop a chat beside this one")
+        .uiTestID("chat.split")
+    }
+    #endif
+
+    var body: some View {
+        page
         .navigationTitle(chat.chatId == nil ? "" : chat.title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -28,6 +73,14 @@ struct ChatView: View {
             if let id = chat.chatId {
                 chatActions(id)
             }
+        }
+        .toolbar {
+            if !subAgentThreads.isEmpty {
+                ToolbarItem(placement: subAgentsPlacement) { subAgentsButton }
+            }
+            #if os(macOS)
+            ToolbarItem(placement: .primaryAction) { splitButton }
+            #endif
         }
         #if os(iOS)
         .toolbar {
@@ -42,23 +95,37 @@ struct ChatView: View {
         #endif
         .onChange(of: app.pendingComposerText, initial: true) { _, text in
             guard let text, chat.chatId == nil else { return }
-            composer.text = text
+            composer.restore(text, skills: app.skills)
+            composer.attachments += app.pendingComposerAttachments
             app.pendingComposerText = nil
+            app.pendingComposerAttachments = []
         }
+        // Reading a reply aloud stops with the chat: its Stop button goes with this page.
+        .onDisappear { speech.stop() }
         .task {
             if composer.model.isEmpty {
                 composer.model = chat.path.last(where: { !$0.isUser })?.model ?? app.selectedModelId
                 composer.codeInterpreter = app.codeInterpreterDefault
             }
+            // A model picked while the chat loaded stays picked.
+            let before = composer.model
             await chat.load()
-            if let last = chat.path.last(where: { !$0.isUser })?.model { composer.model = last }
+            if composer.model == before, let last = chat.path.last(where: { !$0.isUser })?.model {
+                composer.model = last
+                // A question last asked of several models asks them again.
+                let asked = chat.path.last(where: { $0.isUser })?.models ?? []
+                if asked.count > 1, asked.contains(last), composer.also.isEmpty {
+                    composer.model = asked[0]
+                    composer.also = Array(asked.dropFirst())
+                }
+            }
         }
         .onChange(of: app.selectedModelId) { _, new in if chat.isEmpty { composer.model = new } }
         .onChange(of: chat.streamingMessageId) { old, new in
             // Read finished replies aloud when that's switched on.
             guard app.autoReadReplies, let old, new == nil, !showingVoice,
                   let reply = chat.messages[old], let api = app.api else { return }
-            Task { try? await speech.speak(reply.text, id: reply.id, api: api, voice: app.voice) }
+            Task { try? await speech.speak(reply.text, id: reply.id, api: api, voice: app.voice, rate: app.userSettings.playbackRate) }
         }
         .sheet(isPresented: $showingVoice) {
             VoiceModeView(chat: chat, model: composer.model, codeInterpreter: composer.codeInterpreter)
@@ -70,43 +137,161 @@ struct ChatView: View {
         }
     }
 
-    // MARK: Empty state
+    // MARK: Page
 
-    private var emptyState: some View {
-        ScrollView {
-            VStack(spacing: 22) {
-                HStack(spacing: 12) {
-                    if look.showGreetingIcon {
-                        Image("Logo").resizable().scaledToFit().frame(width: 44, height: 44).foregroundStyle(.primary)
-                            .accessibilityHidden(true)
+    private var isEmptyPage: Bool { chat.isEmpty && !chat.isLoading }
+
+    /// The new chat's greeting or the conversation, with one chat bar over them that stays the same view
+    /// when the first Send turns the page into the conversation: the large bar in the middle becomes the
+    /// bar under the transcript with the same text field, so its focus and what's typed carry over.
+    private var page: some View {
+        let empty = isEmptyPage
+        return ZStack(alignment: .bottom) {
+            if empty {
+                Color.clear
+            } else {
+                conversation
+            }
+            VStack(spacing: 0) {
+                if empty {
+                    // The greeting above the bar; it gives way when the keyboard leaves no room.
+                    ViewThatFits(in: .vertical) {
+                        greeting.frame(maxWidth: .infinity).padding(.bottom, 22)
+                        Color.clear.frame(height: 0)
                     }
-                    Text(app.greeting).font(look.greetingFont).multilineTextAlignment(.center)
+                    .frame(maxHeight: .infinity, alignment: .bottom)
                 }
-                .frame(maxWidth: .infinity)
-                LargeChatBar(state: composer, chat: chat, onVoice: { showingVoice = true })
-                    .frame(maxWidth: Look.newChatComposerWidth)
-                if !app.chats.isEmpty {
-                    recents.frame(maxWidth: Look.newChatComposerWidth)
+                bar(empty: empty)
+                if empty {
+                    // Ideas over Recents while both fit, then fewer of each, then Recents alone, then neither.
+                    ViewThatFits(in: .vertical) {
+                        suggestions(ideas: 6, recents: 4)
+                        suggestions(ideas: 6, recents: 2)
+                        suggestions(ideas: 4, recents: 2)
+                        suggestions(ideas: 3, recents: 0)
+                        if !app.recentChats.isEmpty {
+                            recents(4).frame(maxWidth: Look.newChatComposerWidth).padding(.top, 22)
+                        }
+                        Color.clear.frame(height: 0)
+                    }
+                    .frame(maxHeight: .infinity, alignment: .top)
                 }
             }
-            // Room on each side as in the reference: the composer never runs to the window's edges.
-            .padding(.horizontal, 72)
-            .padding(.vertical, 40)
-            // Greeting and composer sit in the middle of the window.
-            .frame(maxWidth: .infinity, minHeight: emptyHeight, alignment: .center)
+            // Room on each side on a new chat: the composer never runs to the window's edges
+            // (on a phone, the usual margin, so the composer and greeting keep their width).
+            .padding(.horizontal, empty ? (compact ? 16 : 72) : 0)
+            .padding(.vertical, empty ? 40 : 0)
         }
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { emptyHeight = $0 }
-        .scrollDismissesKeyboard(.interactively)
     }
 
+    /// The chat bar: large on a new chat, under the transcript once there's a conversation.
+    private func bar(empty: Bool) -> some View {
+        VStack(spacing: 6) {
+            if !empty, let error = chat.lastError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            ChatBar(style: empty ? .large : .inline, state: composer, chat: chat, onVoice: { showingVoice = true })
+        }
+        .frame(maxWidth: empty ? Look.newChatComposerWidth : look.composerWidth)
+        .padding(empty ? [] : [.horizontal, .bottom])
+        .frame(maxWidth: .infinity)
+        .background(empty ? Color.clear : Palette.canvas)
+        // The transcript fades out above the bar instead of running into it.
+        .background(alignment: .top) {
+            if !empty {
+                LinearGradient(colors: [Palette.canvas.opacity(0), Palette.canvas], startPoint: .top, endPoint: .bottom)
+                    .frame(height: 24)
+                    .offset(y: -24)
+                    .allowsHitTesting(false)
+            }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { barHeight = $0 }
+    }
 
-    private var recents: some View {
+    /// Whether the page is phone-narrow.
+    private var compact: Bool {
+        #if os(iOS)
+        sizeClass == .compact
+        #else
+        false
+        #endif
+    }
+
+    /// The logo beside the greeting on one line, as on the Mac; when that doesn't fit (a phone, a long
+    /// name) the logo sits above it, the greeting a little smaller and on at most two lines.
+    private var greeting: some View {
+        let size: CGFloat = compact ? 30 : 40
+        let logo = look.showGreetingIcon
+            ? Image("Logo").resizable().scaledToFit().frame(width: size * 1.1, height: size * 1.1).foregroundStyle(.primary)
+                .accessibilityHidden(true)
+            : nil
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                logo
+                Text(app.greeting).font(look.display(size)).lineLimit(1).fixedSize()
+            }
+            VStack(spacing: 12) {
+                logo
+                Text(app.greeting).font(look.display(size)).multilineTextAlignment(.center)
+                    .lineLimit(2).minimumScaleFactor(0.7)
+            }
+        }
+    }
+
+    /// Prompts that show what Linda can do, each with its feature's icon; one fills the composer.
+    struct Idea: Identifiable {
+        let icon: String
+        let prompt: String
+        var id: String { prompt }
+    }
+
+    static let ideas: [Idea] = [
+        Idea(icon: DocumentKind.slides.icon, prompt: "Make a five-slide deck introducing a weekend hiking club"),
+        Idea(icon: DocumentKind.document.icon, prompt: "Write a one-page doc with a packing list for a camping trip"),
+        Idea(icon: "text.append", prompt: "Use sub-agents to compare three e-bikes under $2,000 in parallel"),
+        Idea(icon: "alarm", prompt: "Every weekday at 8 AM, brief me on the top tech news"),
+        Idea(icon: "server.rack", prompt: "On my machine, find the five largest files in my home folder"),
+    ]
+
+    private func suggestions(ideas count: Int, recents shown: Int) -> some View {
+        VStack(spacing: 18) {
+            ideas(count)
+            if shown > 0, !app.recentChats.isEmpty { recents(shown) }
+        }
+        .frame(maxWidth: Look.newChatComposerWidth).padding(.top, 22)
+    }
+
+    private func ideas(_ count: Int) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Ideas").font(look.captionFont).foregroundStyle(Palette.secondaryText).padding(.horizontal, 10).padding(.bottom, 4)
+            ForEach(Self.ideas.prefix(count)) { idea in
+                Button { composer.restore(idea.prompt, skills: app.skills) } label: {
+                    HStack {
+                        Image(systemName: idea.icon).foregroundStyle(Palette.secondaryText)
+                            .frame(width: 20)
+                        Text(idea.prompt).foregroundStyle(Palette.text).lineLimit(1)
+                        Spacer()
+                    }
+                    .font(look.labelFont)
+                    .padding(.horizontal, 10).padding(.vertical, 7)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(RowHoverButtonStyle())
+                .uiTestID("ideas.\(idea.icon)")
+            }
+        }
+    }
+
+    private func recents(_ count: Int) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text("Recents").font(look.captionFont).foregroundStyle(Palette.secondaryText).padding(.horizontal, 10).padding(.bottom, 4)
-            ForEach(app.chats.prefix(4)) { summary in
+            ForEach(app.recentChats.prefix(count)) { summary in
                 Button { app.selection = .chat(summary.id) } label: {
                     HStack {
                         Image(systemName: "bubble.left").foregroundStyle(Palette.secondaryText)
+                            .frame(width: 20)
                         Text(summary.title).foregroundStyle(Palette.text).lineLimit(1)
                         Spacer()
                         Text(Date(timeIntervalSince1970: TimeInterval(summary.updatedAt)),
@@ -118,6 +303,7 @@ struct ChatView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(RowHoverButtonStyle())
+                .uiTestID("recents.chat.\(summary.id)")
             }
         }
     }
@@ -125,31 +311,9 @@ struct ChatView: View {
     // MARK: Conversation
 
     var conversation: some View {
-        ChatScrollView(messageCount: chat.path.count) {
-            ForEach(chat.path) { message in
-                MessageRow(message: message, chat: chat, composer: composer, speech: speech)
-                    .id(message.id)
-            }
-        } bar: {
-            VStack(spacing: 6) {
-                if let error = chat.lastError {
-                    Text(error)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                }
-                InlineChatBar(state: composer, chat: chat, onVoice: { showingVoice = true })
-            }
-            .frame(maxWidth: look.composerWidth)
-            .padding([.horizontal, .bottom])
-            .frame(maxWidth: .infinity)
-            .background(Palette.canvas)
-            // The transcript fades out above the bar instead of running into it.
-            .background(alignment: .top) {
-                LinearGradient(colors: [Palette.canvas.opacity(0), Palette.canvas], startPoint: .top, endPoint: .bottom)
-                    .frame(height: 24)
-                    .offset(y: -24)
-                    .allowsHitTesting(false)
-            }
+        ChatTranscript(chat: chat, composer: composer, speech: speech, scrollToEndToken: chat.scrollToEndToken) {
+            // The chat bar itself is the page's, over this room, so it stays the same view as on a new chat.
+            Color.clear.frame(height: barHeight).allowsHitTesting(false)
         }
         .overlay {
             if chat.isLoading {

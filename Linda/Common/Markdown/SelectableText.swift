@@ -57,6 +57,57 @@ struct SelectableText: View {
         return out
     }
 
+    /// Whether a link in the text may be opened: web and mail links and citations. Link targets come from
+    /// model output, so file:, smb:, other apps' schemes and the like are never opened.
+    static func opens(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else { return false }
+        return ["http", "https", "mailto", Markdown.citationScheme].contains(scheme)
+    }
+
+    /// Makes `storage` show `text` by replacing only what follows their first difference, so a reply that
+    /// grows at the end re-lays-out only its tail. Returns false, having done nothing, when they're the same.
+    /// `previous` is the text last given to the storage: compared instead of the storage, whose attributes
+    /// the text system adjusts (a fallback font for an emoji, say), so those don't count as changes.
+    @discardableResult
+    static func update(_ storage: NSTextStorage, from previous: NSAttributedString? = nil, to text: NSAttributedString) -> Bool {
+        let old = previous.flatMap { $0.length == storage.length ? $0 : nil } ?? storage
+        guard let start = firstDifference(old, text) else { return false }
+        storage.beginEditing()
+        storage.replaceCharacters(in: NSRange(location: start, length: storage.length - start),
+                                  with: text.attributedSubstring(from: NSRange(location: start, length: text.length - start)))
+        storage.endEditing()
+        return true
+    }
+
+    /// The UTF-16 offset where two attributed strings first differ, in characters or attributes, or nil
+    /// when they're equal.
+    static func firstDifference(_ old: NSAttributedString, _ new: NSAttributedString) -> Int? {
+        let a = old.string as NSString, b = new.string as NSString
+        let limit = min(a.length, b.length)
+        var common = 0
+        let chunk = 2048
+        var x = [unichar](repeating: 0, count: chunk), y = [unichar](repeating: 0, count: chunk)
+        while common < limit {
+            let n = min(chunk, limit - common)
+            a.getCharacters(&x, range: NSRange(location: common, length: n))
+            b.getCharacters(&y, range: NSRange(location: common, length: n))
+            var i = 0
+            while i < n, x[i] == y[i] { i += 1 }
+            common += i
+            if i < n { break }
+        }
+        // The same characters may carry new attributes (a citation's source arrived, a highlight was added).
+        var index = 0
+        while index < common {
+            var r1 = NSRange(), r2 = NSRange()
+            let one = old.attributes(at: index, effectiveRange: &r1)
+            let two = new.attributes(at: index, effectiveRange: &r2)
+            if !NSDictionary(dictionary: one).isEqual(to: two) { return index }
+            index = min(NSMaxRange(r1), NSMaxRange(r2))
+        }
+        return common == a.length && common == b.length ? nil : common
+    }
+
     /// Lets the pill drop the text view's selection once it has acted.
     final class SelectionController {
         weak var view: PlatformTextView?
@@ -97,7 +148,7 @@ struct SelectableText: View {
         #else
         rect = rect.offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top)
         #endif
-        let start = max(0, range.location - 24)
+        let start = max(0, range.location - HighlightStore.contextLength)
         let before = string.substring(with: NSRange(location: start, length: range.location - start))
         let touching = HighlightStore.ranges(of: actions.highlights, in: string)
             .filter { NSIntersectionRange($0.0, range).length > 0 }.map(\.1)
@@ -146,9 +197,12 @@ struct SelectableText: View {
             context.coordinator.openURL = openURL
             context.coordinator.actions = actions
             context.coordinator.onSelect = onSelect
-            if !(view.textStorage?.isEqual(to: text) ?? false) {
-                let selection = view.selectedRanges
-                view.textStorage?.setAttributedString(text)
+            // Rows re-render on every streamed delta; the same text object needs no look at all.
+            guard text !== context.coordinator.shown, let storage = view.textStorage else { return }
+            let previous = context.coordinator.shown
+            context.coordinator.shown = text
+            let selection = view.selectedRanges
+            if SelectableText.update(storage, from: previous, to: text) {
                 // Keeps a selection made while a reply is still streaming in.
                 if let range = selection.first?.rangeValue, NSMaxRange(range) <= text.length { view.setSelectedRange(range) }
             }
@@ -171,6 +225,8 @@ struct SelectableText: View {
             var openURL: OpenURLAction
             var actions: SelectionActions?
             var onSelect: (TextSelection?) -> Void
+            /// The text last shown.
+            var shown: NSAttributedString?
             init(openURL: OpenURLAction, actions: SelectionActions?, onSelect: @escaping (TextSelection?) -> Void) {
                 self.openURL = openURL
                 self.actions = actions
@@ -203,8 +259,9 @@ struct SelectableText: View {
 
             func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
                 let url = (link as? URL) ?? (link as? String).flatMap(URL.init(string:))
-                if let url { openURL(url) }
-                return url != nil
+                // Handled either way: a link with another scheme is dropped, not opened by the system.
+                if let url, SelectableText.opens(url) { openURL(url) }
+                return true
             }
 
             /// A citation pill is an attachment carrying its link.
@@ -281,7 +338,15 @@ struct SelectableText: View {
         func updateUIView(_ view: UITextView, context: Context) {
             context.coordinator.openURL = openURL
             context.coordinator.actions = actions
-            if !view.attributedText.isEqual(to: text) { view.attributedText = text }
+            // Rows re-render on every streamed delta; the same text object needs no look at all.
+            guard text !== context.coordinator.shown else { return }
+            let previous = context.coordinator.shown
+            context.coordinator.shown = text
+            let selection = view.selectedRange
+            if SelectableText.update(view.textStorage, from: previous, to: text), selection.length > 0,
+               NSMaxRange(selection) <= text.length {
+                view.selectedRange = selection
+            }
         }
 
         func sizeThatFits(_ proposal: ProposedViewSize, uiView view: UITextView, context: Context) -> CGSize? {
@@ -296,6 +361,8 @@ struct SelectableText: View {
             var openURL: OpenURLAction
             var actions: SelectionActions?
             var storage: NSTextStorage?
+            /// The text last shown.
+            var shown: NSAttributedString?
             init(openURL: OpenURLAction) { self.openURL = openURL }
 
             /// Highlight and Reply lead the edit menu over selected reply text.
@@ -320,12 +387,14 @@ struct SelectableText: View {
             func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
                 switch textItem.content {
                 case .link(let url):
+                    guard SelectableText.opens(url) else { return nil }
                     return UIAction { [openURL] _ in openURL(url) }
                 case .textAttachment:
                     // A citation pill is an attachment carrying its link.
                     guard textItem.range.location < textView.attributedText.length,
                           let url = textView.attributedText.attribute(.link, at: textItem.range.location, effectiveRange: nil) as? URL
                     else { return defaultAction }
+                    guard SelectableText.opens(url) else { return nil }
                     return UIAction { [openURL] _ in openURL(url) }
                 default:
                     return defaultAction
@@ -342,6 +411,9 @@ struct RichTextBuilder {
     let citationScheme: String
     /// Names the inline citation pills show, by citation number.
     var citationLabels: [Int: String] = [:]
+    /// Links every bracketed number as a citation, for a reply still streaming in before its sources;
+    /// otherwise only numbers with a label are citations and the rest stay as written.
+    var citationsPending = false
 
     var bodySize: CGFloat { look.bodySize }
 
@@ -400,7 +472,7 @@ struct RichTextBuilder {
     func inline(_ markdown: String, size: CGFloat? = nil, weight: CGFloat = Look.textWeight, color: PlatformColorType? = nil,
                 plain: Bool = false) -> NSMutableAttributedString {
         let size = size ?? bodySize
-        let key = "\(size)|\(weight)|\(plain)|\(look.replyFont.rawValue)|\(look.family ?? "")|\(look.accentHex)|\(color.map { "\($0)" } ?? "")|\(citationScheme)|\(labelsKey)\u{0}" + markdown
+        let key = "\(size)|\(weight)|\(plain)|\(look.replyFont.rawValue)|\(look.family ?? "")|\(look.accentHex)|\(color.map { "\($0)" } ?? "")|\(citationScheme)|\(citationsPending)|\(labelsKey)\u{0}" + markdown
         let made = Self.memo.value(key) { styled(markdown, size: size, weight: weight, color: color, plain: plain) }
         return made.mutableCopy() as! NSMutableAttributedString
     }
@@ -415,7 +487,8 @@ struct RichTextBuilder {
         let design = plain ? Font.Design.default : look.replyFont.design
         let family = plain ? nil : look.family
         let textColor = color ?? Self.color("TextPrimary")
-        let parsed = plain ? AttributedString(markdown) : Markdown.inline(markdown)
+        let parsed = plain ? AttributedString(markdown)
+            : Markdown.inline(markdown, known: citationsPending ? nil : Set(citationLabels.keys))
         let out = NSMutableAttributedString()
         let accent = PlatformColorType(look.accent)
         for run in parsed.runs {
@@ -448,6 +521,10 @@ struct RichTextBuilder {
                                          italic: intent.contains(.emphasized))
             }
             if highlighted { attributes[.foregroundColor] = accent }
+            if run[Markdown.Footnote.self] == true {
+                attributes[.font] = font((size * 0.72).rounded(), weight: weight, design: design, family: family)
+                attributes[.baselineOffset] = (size * 0.38).rounded()
+            }
             if intent.contains(.strikethrough) { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }
             if let link = run.link {
                 attributes[.link] = link

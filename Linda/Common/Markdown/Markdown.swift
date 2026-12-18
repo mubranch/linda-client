@@ -31,6 +31,18 @@ enum Markdown {
         case rule
         case table(MarkdownTable)
         case math(String)
+        /// An image on a line of its own, ![alt](url), as the web app shows it (a generated image's link, a chart).
+        case image(url: String, alt: String)
+    }
+
+    /// ![alt](url) or ![alt](url "title"), alone on its line.
+    private static let imageLine = try! NSRegularExpression(pattern: #"^\s*!\[([^\]]*)\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)\s*$"#)
+
+    /// The image a line holds when the line is nothing but one image.
+    static func image(inLine line: String) -> (url: String, alt: String)? {
+        let ns = line as NSString
+        guard let match = imageLine.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return (ns.substring(with: match.range(at: 2)), ns.substring(with: match.range(at: 1)))
     }
 
     /// A block and the lines of the source it came from, so an edit can replace exactly those lines.
@@ -94,7 +106,10 @@ enum Markdown {
             let info = body.dropFirst(count).trimmingCharacters(in: .whitespaces)
             if count >= 3, !(first == "`" && info.contains("`")) { return .fence(Fence(mark: first, count: count, info: info)) }
         case ">":
-            return .quote(String(body.drop { $0 == ">" || $0 == " " }))
+            // One level of quoting off (the > and one space); a quote inside keeps its own >.
+            var inner = body.dropFirst()
+            if inner.first == " " { inner = inner.dropFirst() }
+            return .quote(String(inner))
         case "-", "*", "_", "+":
             if first != "+", trimmed.count >= 3, trimmed.allSatisfy({ $0 == first || $0 == " " }),
                trimmed.filter({ $0 == first }).count >= 3 { return .rule }
@@ -152,7 +167,8 @@ enum Markdown {
         var listIndents: [Int] = []
 
         init(_ source: String) {
-            lines = source.split(separator: "\n", omittingEmptySubsequences: false).map {
+            // "\r\n" is one Character, so it doesn't split on "\n": made "\n" first.
+            lines = source.replacingOccurrences(of: "\r\n", with: "\n").split(separator: "\n", omittingEmptySubsequences: false).map {
                 $0.hasSuffix("\r") ? String($0.dropLast()) : String($0)
             }
             kinds = lines.map(Markdown.line)
@@ -169,11 +185,15 @@ enum Markdown {
                 case .blank:
                     index += 1
                 case .fence(let fence):
+                    // A fence indented under a list item: its lines lose that indent too, as CommonMark has it.
+                    let fenceIndent = lines[index].prefix { $0 == " " }.count
                     index += 1
                     var body: [String] = []
                     while index < lines.count {
                         if case .fence(let close) = kinds[index], fence.closes(with: close) { break }
-                        body.append(lines[index])
+                        let line = lines[index]
+                        let lead = min(fenceIndent, line.prefix { $0 == " " }.count)
+                        body.append(String(line.dropFirst(lead)))
                         index += 1
                     }
                     index = min(index + 1, lines.count)
@@ -205,13 +225,24 @@ enum Markdown {
                     add(.bullet(text, ordered: item.ordered ? item.marker.replacingOccurrences(of: ")", with: ".") : nil,
                                 level: listIndents.count - 1, checked: item.checked), from: start)
                 case .text:
-                    if let math = displayMath() { add(.math(math), from: start); continue }
+                    if let (math, tail) = displayMath() {
+                        add(.math(math), from: start)
+                        // Text after a one-line block's closing mark, as in "$$E = mc^2$$ (Einstein)".
+                        if let tail { add(MathSyntax.containsInlineMath(tail) ? .mathText(tail) : .paragraph(tail), from: start) }
+                        continue
+                    }
                     if let table = table() { add(.table(table), from: start); continue }
                     var paragraph: [String] = []
                     while index < lines.count, kinds[index] == .text, !Self.opensMath(lines[index]) {
                         if !paragraph.isEmpty, Self.startsTable(lines, at: index) { break }
                         paragraph.append(lines[index])
                         index += 1
+                    }
+                    // A paragraph of images only, one a line, is those images.
+                    let images = paragraph.compactMap(Markdown.image(inLine:))
+                    if !images.isEmpty, images.count == paragraph.count {
+                        for image in images { add(.image(url: image.url, alt: image.alt), from: start) }
+                        continue
                     }
                     let text = paragraph.joined(separator: "\n")
                     add(MathSyntax.containsInlineMath(text) ? .mathText(text) : .paragraph(text), from: start)
@@ -231,23 +262,33 @@ enum Markdown {
             return MarkdownTable.cells(lines[i]).count == alignments.count
         }
 
-        /// $$ … $$ or \[ … \], on one line or several.
-        mutating func displayMath() -> String? {
+        /// $$ … $$ or \[ … \], on one line or several, and any text after a one-line block's closing mark.
+        /// A block that isn't closed ends at a blank line followed by more text (TeX allows no blank line
+        /// inside display math), so one stray $$ can't swallow the rest of a reply.
+        mutating func displayMath() -> (String, tail: String?)? {
             let trimmed = lines[index].trimmingCharacters(in: .whitespaces)
             guard let (open, close) = [("$$", "$$"), ("\\[", "\\]")].first(where: { trimmed.hasPrefix($0.0) }) else { return nil }
             let rest = String(trimmed.dropFirst(open.count))
             index += 1
-            if rest.count >= close.count, rest.hasSuffix(close) {
-                return String(rest.dropLast(close.count)).trimmingCharacters(in: .whitespaces)
+            if let end = rest.range(of: close) {
+                let tail = rest[end.upperBound...].trimmingCharacters(in: .whitespaces)
+                return (String(rest[..<end.lowerBound]).trimmingCharacters(in: .whitespaces), tail.isEmpty ? nil : tail)
             }
             var body = [rest]
+            var tail: String?
             while index < lines.count {
                 let line = lines[index].trimmingCharacters(in: .whitespaces)
+                if line.isEmpty, index + 1 < lines.count, kinds[index + 1] != .blank { break }
                 index += 1
-                if line.hasSuffix(close) { body.append(String(line.dropLast(close.count))); break }
+                if let end = line.range(of: close) {
+                    body.append(String(line[..<end.lowerBound]))
+                    let after = line[end.upperBound...].trimmingCharacters(in: .whitespaces)
+                    tail = after.isEmpty ? nil : after
+                    break
+                }
                 body.append(lines[index - 1])
             }
-            return body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            return (body.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), tail)
         }
 
         /// A GitHub table: a row of cells, then a |---| separator, then rows until a line without a pipe.
@@ -271,10 +312,13 @@ enum Markdown {
     /// Inline Markdown as an `AttributedString`, before any fonts are chosen: links (citations as
     /// `citationScheme` links), presentation intents for bold, italic, code and strike, and `Highlight`
     /// on ==highlighted== text. Remembered, so styling the same text again doesn't parse it again.
-    static func inline(_ text: String) -> AttributedString {
-        if let hit = inlines.object(forKey: text as NSString) { return hit.value }
-        let value = parseInline(text)
-        inlines.setObject(CacheBox(value), forKey: text as NSString, cost: text.utf16.count)
+    /// `known` is the citation numbers whose sources the reply has: a bracketed number outside it stays
+    /// literal text, as in "arr[0]". Nil links every citation, for a reply whose sources may still arrive.
+    static func inline(_ text: String, known: Set<Int>? = nil) -> AttributedString {
+        let key = (known.map { "\($0.sorted())" } ?? "*") + "\u{0}" + text
+        if let hit = inlines.object(forKey: key as NSString) { return hit.value }
+        let value = parseInline(text, known: known)
+        inlines.setObject(CacheBox(value), forKey: key as NSString, cost: key.utf16.count)
         return value
     }
 
@@ -292,16 +336,53 @@ enum Markdown {
         return cache
     }()
 
-    private static func parseInline(_ text: String) -> AttributedString {
-        let source = linkCitations(text)
+    /// A footnote reference, [^1] or [^note], drawn as a small raised label, as Open WebUI's footnote extension does.
+    enum Footnote: AttributedStringKey {
+        typealias Value = Bool
+        static let name = "linda.footnote"
+    }
+
+    private static let footnotePattern = try! NSRegularExpression(pattern: #"\[\^\s*([A-Za-z0-9_-]+)\s*\]"#)
+
+    /// Turns [^id] outside code into the bare id marked as a footnote.
+    private static func markFootnotes(_ result: inout AttributedString) {
+        var search = result.startIndex
+        while search < result.endIndex {
+            let rest = String(result.characters[search...])
+            guard let match = footnotePattern.firstMatch(in: rest, range: NSRange(location: 0, length: (rest as NSString).length)),
+                  let whole = Range(match.range, in: rest), let id = Range(match.range(at: 1), in: rest) else { return }
+            let start = result.characters.index(search, offsetBy: rest.distance(from: rest.startIndex, to: whole.lowerBound))
+            let end = result.characters.index(start, offsetBy: rest.distance(from: whole.lowerBound, to: whole.upperBound))
+            if result[start..<end].runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true }) {
+                search = end
+                continue
+            }
+            var label = AttributedString(String(rest[id]))
+            if let first = result[start..<end].runs.first { label.mergeAttributes(first.attributes) }
+            label[Footnote.self] = true
+            let offset = result.characters.distance(from: result.startIndex, to: start)
+            result.replaceSubrange(start..<end, with: label)
+            search = result.characters.index(result.startIndex, offsetBy: offset + label.characters.count)
+        }
+    }
+
+    private static func parseInline(_ text: String, known: Set<Int>?) -> AttributedString {
+        let source = linkCitations(text, known: known)
         var result = (try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
             ?? AttributedString(text)
+        if text.contains("[^") { markFootnotes(&result) }
         guard text.contains("==") else { return result }
         var search = result.startIndex
         while let open = result[search...].range(of: "=="), let close = result[open.upperBound...].range(of: "==") {
             guard open.upperBound < close.lowerBound else { search = close.upperBound; continue }
             // Not inside code.
             if result[open].runs.contains(where: { $0.inlinePresentationIntent?.contains(.code) == true }) { search = open.upperBound; continue }
+            // The marks hug the text, on one line, so "x == 1 and y == 2" stays as written.
+            let inside = result.characters[open.upperBound..<close.lowerBound]
+            if inside.first?.isWhitespace != false || inside.last?.isWhitespace != false || inside.contains(where: \.isNewline) {
+                search = open.upperBound
+                continue
+            }
             let inner = open.upperBound..<close.lowerBound
             result[inner][Highlight.self] = true
             let distance = result.characters.distance(from: result.startIndex, to: close.lowerBound) - 2
@@ -315,38 +396,64 @@ enum Markdown {
     /// Open WebUI's citation syntax: [1], [1,2], [1#3] and runs like [1][2#4] (not footnotes, not links).
     private static let citationPattern = try! NSRegularExpression(
         pattern: #"\[(\d+(?:#[^,\]\s]+)?(?:,\s*\d+(?:#[^,\]\s]+)?)*)\](?!\()"#)
-    private static let citationRange = try! NSRegularExpression(pattern: #"\[(\d+)(#[^\]\s,]+)?\]\s*[–-]\s*\[\1(#[^\]\s,]+)?\]"#)
-    private static let citationRun = try! NSRegularExpression(
-        pattern: #"\[(\d+(?:#[^\]\s,]+)?(?:,\s*\d+(?:#[^\]\s,]+)?)*)\]\s?(?:,\s?)?\[(\d+(?:#[^\]\s,]+)?)\]"#)
+    /// Between two citations of one run, as in [1][2], [3], [38] or [1#52] [1#72].
+    private static let citationGap = try! NSRegularExpression(pattern: #"^\s?(?:,\s?)?$"#)
+    /// Between the ends of a range of one source's passages, as in [1#3]–[1#5].
+    private static let citationRangeGap = try! NSRegularExpression(pattern: #"^\s*[–-]\s*$"#)
 
     /// Rewrites citations as Markdown links the source panel can open, leaving `code` alone.
-    static func linkCitations(_ text: String) -> String {
+    /// Adjacent references like [1#52][1#72] or [3], [38] become one marker. With `known`, a marker
+    /// none of whose numbers is a known source stays as written.
+    static func linkCitations(_ text: String, known: Set<Int>? = nil) -> String {
         guard text.contains("["), text.contains(where: \.isNumber) else { return text }
-        var text = citationRange.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: text.utf16.count), withTemplate: "[$1$2, $1$3]")
-        // Adjacent references like [1#52][1#72] or [3], [38] become one marker.
-        while true {
-            let merged = citationRun.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: text.utf16.count), withTemplate: "[$1, $2]")
-            if merged == text { break }
-            text = merged
-        }
         var out = ""
         for (i, segment) in text.components(separatedBy: "`").enumerated() {
             if i > 0 { out += "`" }
             guard i % 2 == 0 else { out += segment; continue }
-            let ns = segment as NSString
-            var last = 0
-            for match in citationPattern.matches(in: segment, range: NSRange(location: 0, length: ns.length)) {
-                out += ns.substring(with: NSRange(location: last, length: match.range.location - last))
-                let ids = ns.substring(with: match.range(at: 1))
-                let label = ids.split(separator: ",").map { $0.split(separator: "#").first.map(String.init) ?? "" }
-                    .reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
-                    .joined(separator: ",")
-                let encoded = ids.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ids
-                out += "[\u{200A}\(label)](\(citationScheme):\(encoded))"
-                last = match.range.location + match.range.length
-            }
-            out += ns.substring(from: last)
+            out += linkSegment(segment, known: known)
         }
+        return out
+    }
+
+    private static func linkSegment(_ segment: String, known: Set<Int>?) -> String {
+        let ns = segment as NSString
+        let matches = citationPattern.matches(in: segment, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return segment }
+        func number(_ id: String) -> Int? { Int(id.split(separator: "#").first?.trimmingCharacters(in: .whitespaces) ?? "") }
+        func fits(_ regex: NSRegularExpression, _ gap: String) -> Bool {
+            regex.firstMatch(in: gap, range: NSRange(location: 0, length: (gap as NSString).length)) != nil
+        }
+        // Runs of adjacent citations: their whole range and ids.
+        var runs: [(range: NSRange, ids: [String])] = []
+        for match in matches {
+            let ids = ns.substring(with: match.range(at: 1)).split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+            if let last = runs.last {
+                let end = NSMaxRange(last.range)
+                let gap = ns.substring(with: NSRange(location: end, length: match.range.location - end))
+                let sameSource = last.ids.count == 1 && ids.count == 1 && number(last.ids[0]) == number(ids[0])
+                if fits(citationGap, gap) || (sameSource && fits(citationRangeGap, gap)) {
+                    runs[runs.count - 1] = (NSUnionRange(last.range, match.range), last.ids + ids)
+                    continue
+                }
+            }
+            runs.append((match.range, ids))
+        }
+        var out = ""
+        var last = 0
+        for run in runs {
+            out += ns.substring(with: NSRange(location: last, length: run.range.location - last))
+            last = NSMaxRange(run.range)
+            let numbers = run.ids.compactMap(number)
+            if let known, !numbers.contains(where: known.contains) {
+                out += ns.substring(with: run.range)
+                continue
+            }
+            let label = numbers.reduce(into: [Int]()) { if !$0.contains($1) { $0.append($1) } }.map(String.init).joined(separator: ",")
+            let ids = run.ids.joined(separator: ", ")
+            let encoded = ids.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ids
+            out += "[\u{200A}\(label)](\(citationScheme):\(encoded))"
+        }
+        out += ns.substring(from: last)
         return out
     }
 }

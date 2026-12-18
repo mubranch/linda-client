@@ -1,3 +1,4 @@
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -77,18 +78,36 @@ struct PluginSource {
     }
 }
 
-/// Plugins: what's installed on the Open WebUI server, and installing more (admins only).
+/// Plugins: what's installed on the Open WebUI server, and installing more (admins only). The Skills and
+/// Prompts filters show Workspace › Skills and Prompts, which anyone with the permission can add to.
 struct PluginsView: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
     @Environment(\.openURL) private var openURL
 
-    enum Filter: String, CaseIterable, Identifiable { case all = "All", tools = "Tools", functions = "Functions", servers = "Servers"; var id: Self { self } }
+    /// Which of Open WebUI's places a Settings pane shows: Workspace › Tools, Prompts or Skills, Admin Panel ›
+    /// Functions, or Admin Settings › Integrations (tool and MCP servers).
+    enum Filter: String, CaseIterable, Identifiable {
+        case tools = "Tools", functions = "Functions", servers = "Servers", skills = "Skills", prompts = "Prompts"
+        var id: Self { self }
+        /// The Settings pane that shows it.
+        var pane: SettingsPane {
+            switch self {
+            case .tools: .tools
+            case .functions: .functions
+            case .servers: .integrations
+            case .skills: .skills
+            case .prompts: .prompts
+            }
+        }
+        /// Workspace items rather than server plugins: their own list, editor and Add button.
+        var isWorkspace: Bool { self == .skills || self == .prompts }
+    }
 
     @State private var plugins: [Plugin] = []
     @State private var loaded = false
     @State private var query = ""
-    @State private var filter: Filter = .all
+    let filter: Filter
     @State private var installing: InstallRequest?
     @State private var askingURL = false
     @State private var url = ""
@@ -99,16 +118,27 @@ struct PluginsView: View {
     @State private var error: String?
     @State private var community: [CommunityPlugin] = []
     @State private var loadingCommunity = false
+    @State private var listFailed = false
+    @State private var iconTask: Task<Void, Never>?
+    @State private var library = WorkspaceLibrary()
+    #if os(iOS)
+    @State private var editingSkill: SkillEditRequest?
+    @State private var editingPrompt: PromptEditRequest?
+    #endif
+    @State private var deletingSkill: WorkspaceSkill?
+    @State private var deletingPrompt: WorkspacePrompt?
+    /// What the file importer is open for: a SKILL.md rather than a plugin's source.
+    @State private var importingSkill = false
 
     private var isAdmin: Bool { app.user?.role == "admin" }
 
     private var shown: [Plugin] {
         plugins.filter { plugin in
             let matchesFilter = switch filter {
-            case .all: true
             case .tools: plugin.kind == .tool
             case .functions: plugin.kind.isFunction
             case .servers: plugin.kind.isServer
+            case .skills, .prompts: false
             }
             return matchesFilter && (query.isEmpty || plugin.name.localizedCaseInsensitiveContains(query)
                                      || plugin.description.localizedCaseInsensitiveContains(query))
@@ -116,29 +146,151 @@ struct PluginsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 0) {
-                if !isAdmin {
-                    notice("Installing and changing plugins needs an admin account on your Open WebUI server. You can still turn installed plugins on for a chat from the composer's tools menu.")
-                        .padding(.bottom, 24)
-                }
-                if let error {
-                    notice(error).foregroundStyle(.red).padding(.bottom, 24)
-                }
-                section("Your plugins") { installedList }
-                section("Discover") { discover }.padding(.top, 36)
+        workspaceDialogs(pluginDialogs(page))
+    }
+
+    /// A Settings pane's content. The Mac's Settings scroll it and it brings its own search and Add; iPhone
+    /// pushes it as a page with the search in its navigation bar and Add in its toolbar.
+    private var page: some View {
+        #if os(macOS)
+        loading(VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 10) {
+                PageSearchField(text: $query)
+                addControl.menuStyle(.button).fixedSize()
             }
-            .padding(.horizontal, PageMetrics.horizontalInset)
-            .padding(.top, 36).padding(.bottom, 40)
-            .frame(maxWidth: .infinity, alignment: .leading)   // fill the width even without a full-width header
-            .frame(maxWidth: PageMetrics.maxWidth)
-            .frame(maxWidth: .infinity)
+            .padding(.bottom, 20)
+            content
         }
-        .navigationTitle("Plugins")
-        .searchable(text: $query, placement: .toolbar, prompt: "Search plugins")
-        .toolbar { toolbarItems }
-        .task { await load() }
-        .refreshable { await load() }
+        .frame(maxWidth: .infinity, alignment: .leading))
+        #else
+        loading(ScrollView {
+            content
+                .padding(.horizontal, PageMetrics.horizontalInset)
+                .padding(.top, 16).padding(.bottom, 40)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .searchable(text: $query, prompt: searchPrompt)
+        .toolbar { ToolbarItem(placement: .primaryAction) { addControl } }
+        .refreshable { await load(); await loadWorkspace() })
+        #endif
+    }
+
+    private var searchPrompt: String {
+        switch filter {
+        case .skills: "Search skills"
+        case .prompts: "Search prompts"
+        case .functions: "Search functions"
+        case .servers: "Search tool servers"
+        case .tools: "Search tools"
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if filter.isWorkspace {
+                workspace
+            } else {
+                pluginSections
+            }
+        }
+    }
+
+    /// Loads the pane's lists when it appears.
+    private func loading(_ content: some View) -> some View {
+        content
+            .task { await load() }
+            .task(id: filter) { await loadWorkspace() }
+            .onDisappear { iconTask?.cancel() }
+    }
+
+    /// The Skills and Prompts filters' sheets and dialogs.
+    private func workspaceDialogs(_ content: some View) -> some View {
+        content
+        #if os(iOS)
+        .sheet(item: $editingSkill) { request in
+            SkillEditor(request: request, onSaved: { await library.skillsChanged(app) }, close: { editingSkill = nil })
+                .presentationBackground(.regularMaterial)
+        }
+        .sheet(item: $editingPrompt) { request in
+            PromptEditor(request: request, onSaved: { await library.promptsChanged(app) }, close: { editingPrompt = nil })
+                .presentationBackground(.regularMaterial)
+        }
+        #endif
+        .confirmationDialog("Delete \(deletingSkill?.name ?? "skill")?", isPresented: Binding(get: { deletingSkill != nil }, set: { if !$0 { deletingSkill = nil } }), presenting: deletingSkill) { skill in
+            Button("Delete", role: .destructive) { Task { await library.delete(skill, app: app) } }
+        } message: { _ in
+            Text("This removes it from your Open WebUI server, and from chats that use it.")
+        }
+        .confirmationDialog("Delete \(deletingPrompt.map { "/" + $0.command } ?? "prompt")?", isPresented: Binding(get: { deletingPrompt != nil }, set: { if !$0 { deletingPrompt = nil } }), presenting: deletingPrompt) { prompt in
+            Button("Delete", role: .destructive) { Task { await library.delete(prompt, app: app) } }
+        } message: { _ in
+            Text("This removes it from your Open WebUI server.")
+        }
+    }
+
+    // MARK: Workspace
+
+    @ViewBuilder private var workspace: some View {
+        if let error = library.error {
+            notice(error).foregroundStyle(.red).padding(.bottom, 24)
+        }
+        if filter == .skills {
+            section("Your skills") {
+                SkillsList(library: library, query: query, edit: { edit($0) }, delete: { deletingSkill = $0 })
+                    .uiTestID("workspace.skills")
+            }
+        } else {
+            section("Your prompts") {
+                PromptsList(library: library, query: query, edit: { edit($0) }, delete: { deletingPrompt = $0 })
+                    .uiTestID("workspace.prompts")
+            }
+        }
+    }
+
+    /// The Mac opens the editors as a palette over the window, as Search is; iPhone as a sheet.
+    private func edit(_ request: SkillEditRequest) {
+        #if os(macOS)
+        app.workspaceEditor = .skill(request, onSaved: { [library, app] in await library.skillsChanged(app) })
+        #else
+        editingSkill = request
+        #endif
+    }
+
+    private func edit(_ request: PromptEditRequest) {
+        #if os(macOS)
+        app.workspaceEditor = .prompt(request, onSaved: { [library, app] in await library.promptsChanged(app) })
+        #else
+        editingPrompt = request
+        #endif
+    }
+
+    private func loadWorkspace() async {
+        switch filter {
+        case .skills: await library.loadSkills(app)
+        case .prompts: await library.loadPrompts(app)
+        default: break
+        }
+    }
+
+    // MARK: Plugins
+
+    @ViewBuilder private var pluginSections: some View {
+        if !isAdmin {
+            notice("Installing and changing plugins needs an admin account on your Open WebUI server. You can still turn installed plugins on for a chat from the composer's tools menu.")
+                .padding(.bottom, 24)
+        }
+        if let error {
+            notice(error).foregroundStyle(.red).padding(.bottom, 24)
+        }
+        section(filter == .servers ? "Tool servers" : filter == .functions ? "Your functions" : "Your tools") { installedList.uiTestID("plugins.installed") }
+        if filter != .servers {
+            section("Discover") { discover }.padding(.top, 36)
+        }
+    }
+
+    /// The plugin filters' sheets and dialogs. One file importer serves both a plugin's .py and a SKILL.md.
+    private func pluginDialogs(_ content: some View) -> some View {
+        content
         .alert("Install from URL", isPresented: $askingURL) {
             TextField("https://github.com/…/plugin.py", text: $url)
             Button("Load") { Task { await loadURL() } }
@@ -146,11 +298,23 @@ struct PluginsView: View {
         } message: {
             Text("A GitHub or raw link to a tool or function's .py file.")
         }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.pythonScript, .plainText, .sourceCode]) { result in
+        .fileImporter(isPresented: $importing, allowedContentTypes: importingSkill ? UTType.skillFile : [.pythonScript, .plainText, .sourceCode]) { result in
             guard case .success(let file) = result else { return }
             let scoped = file.startAccessingSecurityScopedResource()
             defer { if scoped { file.stopAccessingSecurityScopedResource() } }
-            if let text = try? String(contentsOf: file, encoding: .utf8) {
+            guard let text = try? String(contentsOf: file, encoding: .utf8) else {
+                if importingSkill { library.error = "Couldn't read \(file.lastPathComponent)." }
+                return
+            }
+            if importingSkill {
+                var parsed = SkillFile(text)
+                // A SKILL.md without a name is named after its folder (skills ship as <name>/SKILL.md), else the file.
+                if parsed.name == nil {
+                    let base = file.deletingPathExtension().lastPathComponent
+                    parsed.name = base.uppercased() == "SKILL" ? file.deletingLastPathComponent().lastPathComponent : base
+                }
+                edit(SkillEditRequest(file: parsed))
+            } else {
                 installing = InstallRequest(source: PluginSource(text), origin: file.lastPathComponent,
                                             fallbackName: file.deletingPathExtension().lastPathComponent)
             }
@@ -173,30 +337,39 @@ struct PluginsView: View {
 
     // MARK: Header
 
-    @ToolbarContentBuilder private var toolbarItems: some ToolbarContent {
-        ToolbarItem(placement: .principal) {
-            Picker("Show", selection: $filter) {
-                ForEach(Filter.allCases) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.segmented).labelsHidden().fixedSize()
-            .tip("Show")
-        }
-        ToolbarItem(placement: .primaryAction) {
+    /// Add: a new or imported skill, a new prompt, or a plugin from a URL or a file.
+    @ViewBuilder private var addControl: some View {
+        if filter == .skills {
             Menu {
-                Button("Install from URL…", systemImage: "link") { url = ""; askingURL = true }
-                Button("Import File…", systemImage: "doc.badge.plus") { importing = true }
-                if let server = app.serverURL {
-                    Divider()
-                    Button("Add Tool or MCP Server…", systemImage: "server.rack") {
-                        openURL(server.appending(path: "admin/settings/tools"))
-                    }
-                }
+                Button("New Skill", systemImage: "plus") { edit(SkillEditRequest()) }
+                Button("Import SKILL.md…", systemImage: "doc.badge.plus") { importingSkill = true; importing = true }
             } label: {
                 Label("Add", systemImage: "plus")
             }
-            .disabled(!isAdmin)
-            .tip(isAdmin ? "Add a plugin" : "Adding plugins needs an admin account")
+            .tip("Add a skill")
+        } else if filter == .prompts {
+            Button("New Prompt", systemImage: "plus") { edit(PromptEditRequest()) }
+                .tip("New prompt")
+        } else {
+            pluginAddMenu
         }
+    }
+
+    private var pluginAddMenu: some View {
+        Menu {
+            Button("Install from URL…", systemImage: "link") { url = ""; askingURL = true }
+            Button("Import File…", systemImage: "doc.badge.plus") { importingSkill = false; importing = true }
+            if let server = app.serverURL {
+                Divider()
+                Button("Add Tool or MCP Server…", systemImage: "server.rack") {
+                    openURL(server.appending(path: "admin/settings/integrations"))
+                }
+            }
+        } label: {
+            Label("Add", systemImage: "plus")
+        }
+        .disabled(!isAdmin)
+        .tip(isAdmin ? "Add a plugin" : "Adding plugins needs an admin account")
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -218,7 +391,8 @@ struct PluginsView: View {
         if !loaded {
             ProgressView().controlSize(.small).padding(.vertical, 12)
         } else if shown.isEmpty {
-            Text(plugins.isEmpty ? "Nothing installed yet. Use Add to install a tool or function from a URL or a file."
+            Text(plugins.isEmpty && listFailed ? "Couldn't load your plugins. Pull to refresh or try again later."
+                 : plugins.isEmpty ? "Nothing installed yet. Use Add to install a tool or function from a URL or a file."
                                  : "No plugins match.")
                 .font(look.uiFont).foregroundStyle(Palette.secondaryText).padding(.vertical, 12)
         } else {
@@ -276,8 +450,7 @@ struct PluginsView: View {
         let types: [String] = switch filter {
         case .tools: ["tool"]
         case .functions: ["function"]
-        case .servers: []
-        case .all: ["tool", "function"]
+        case .servers, .skills, .prompts: []
         }
         var items: [CommunityPlugin] = []
         for type in types {
@@ -290,20 +463,25 @@ struct PluginsView: View {
     // MARK: Data
 
     /// Plugins without their own icon get the one from their openwebui.com page (matched by id, then name).
+    /// Iterates a snapshot and finds each row again by id after every await: `load()` can replace `plugins` meanwhile.
     private func findCommunityIcons() async {
-        for index in plugins.indices where plugins[index].iconURL == nil {
-            let plugin = plugins[index]
+        for plugin in plugins where plugin.iconURL == nil {
+            guard !Task.isCancelled else { return }
             let type: String
             switch plugin.kind {
             case .tool: type = "tool"
             case .pipe, .filter, .action: type = "function"
             default: continue
             }
-            if let cached = CommunityIconCache.url(for: plugin.id) { plugins[index].iconURL = cached; continue }
+            if let cached = CommunityIconCache.url(for: plugin.id) {
+                if let index = plugins.firstIndex(where: { $0.id == plugin.id }) { plugins[index].iconURL = cached }
+                continue
+            }
             let matches = await CommunityPlugin.fetch(type: type, query: plugin.name)
+            guard !Task.isCancelled else { return }
             let match = matches.first { $0.pluginId == plugin.id }
                 ?? matches.first { $0.name.localizedCaseInsensitiveCompare(plugin.name) == .orderedSame }
-            guard let url = match?.imageURL, plugins.indices.contains(index), plugins[index].id == plugin.id else { continue }
+            guard let url = match?.imageURL, let index = plugins.firstIndex(where: { $0.id == plugin.id }) else { continue }
             plugins[index].iconURL = url
             CommunityIconCache.store(url, for: plugin.id)
         }
@@ -311,8 +489,13 @@ struct PluginsView: View {
 
     private func load() async {
         guard let api = app.api else { return }
+        iconTask?.cancel()
         var result: [Plugin] = []
-        if let tools: JSONValue = try? await api.get("/api/v1/tools/list") {
+        var failure: Error?
+        func fetch(_ path: String) async -> JSONValue? {
+            do { return try await api.get(path) as JSONValue } catch { if failure == nil { failure = error }; return nil }
+        }
+        if let tools = await fetch("/api/v1/tools/list") {
             for item in tools.array ?? [] {
                 guard let id = item["id"]?.string else { continue }
                 result.append(Plugin(id: id, name: item["name"]?.string ?? id, kind: .tool,
@@ -322,7 +505,7 @@ struct PluginsView: View {
             }
         }
         // Everyone can see the server's functions (and change their own settings for them).
-        if let functions: JSONValue = try? await api.get("/api/v1/functions/") {
+        if let functions = await fetch("/api/v1/functions/") {
             for item in functions.array ?? [] {
                 guard let id = item["id"]?.string else { continue }
                 let kind: Plugin.Kind = switch item["type"]?.string { case "filter": .filter; case "action": .action; default: .pipe }
@@ -336,7 +519,7 @@ struct PluginsView: View {
             }
         }
         // Tool and MCP servers are configured in the admin panel; listed here so everything is in one place.
-        if let all: JSONValue = try? await api.get("/api/v1/tools/") {
+        if let all = await fetch("/api/v1/tools/") {
             for item in all.array ?? [] {
                 guard let id = item["id"]?.string, id.hasPrefix("server:") else { continue }
                 result.append(Plugin(id: id, name: item["name"]?.string ?? id,
@@ -344,10 +527,21 @@ struct PluginsView: View {
                                      description: item["meta"]?["description"]?.string ?? "", isActive: true))
             }
         }
-        plugins = result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        if let failure {
+            // Keep the previous list rather than reporting that nothing is installed.
+            if !(failure is CancellationError) && (failure as? URLError)?.code != .cancelled {
+                error = "Couldn't load your plugins: \(failure.localizedDescription)"
+                listFailed = true
+            }
+        } else {
+            plugins = result.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+            listFailed = false
+            if error?.hasPrefix("Couldn't load your plugins") == true { error = nil }
+        }
         loaded = true
-        await findCommunityIcons()
         await app.reloadTools()
+        iconTask?.cancel()
+        iconTask = Task { await findCommunityIcons() }
     }
 
     private func run(_ action: () async throws -> Void) async {
@@ -574,48 +768,31 @@ private struct InstallPluginSheet: View {
 
     private var source: PluginSource { request.source }
 
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                if let kind = source.kind {
-                    HStack(spacing: 8) {
-                        Image(systemName: kind.icon)
-                        Text(kind.rawValue + [source.author.map { " by \($0)" }, source.version.map { " · v\($0)" }].compactMap { $0 }.joined())
-                    }
-                    .font(look.uiFont).foregroundStyle(Palette.secondaryText)
-                } else {
-                    Text("This file doesn't look like an Open WebUI tool or function (no Tools, Pipe, Filter or Action class).")
-                        .font(look.uiFont).foregroundStyle(.red)
-                }
-                if let description = source.description { Text(description).font(look.uiFont) }
-                Form {
-                    TextField("Name", text: $name)
-                    TextField("ID", text: $id)
-                }
-                .formStyle(.columns)
-                Text("This code will run on your Open WebUI server with the server's permissions. Only install plugins you trust. From: \(request.origin)")
-                    .font(look.captionFont).foregroundStyle(.orange)
-                ScrollView([.vertical, .horizontal]) {
-                    Text(source.content)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 8))
-                if let error { Text(error).font(look.captionFont).foregroundStyle(.red) }
-            }
-            .padding(20)
-            .navigationTitle("Install \(name.isEmpty ? "plugin" : name)")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(installing ? "Installing…" : "Install") { Task { await install() } }
-                        .disabled(source.kind == nil || name.isEmpty || id.isEmpty || installing)
-                }
-            }
+    private var kindLine: String? {
+        source.kind.map { kind in
+            kind.rawValue + [source.author.map { " by \($0)" }, source.version.map { " · v\($0)" }].compactMap { $0 }.joined()
         }
-        .frame(minWidth: 680, minHeight: 560)
+    }
+
+    var body: some View {
+        SheetContainer("Install \(name.isEmpty ? "Plugin" : name)", subtitle: kindLine, width: .code, height: 600,
+                       primary: SheetAction(title: "Install", isEnabled: source.kind != nil && !name.isEmpty && !id.isEmpty, isBusy: installing) {
+                           Task { await install() }
+                       },
+                       error: error, id: "plugin.install") {
+            if source.kind == nil {
+                SheetNote(text: "This file doesn't look like an Open WebUI tool or function (no Tools, Pipe, Filter or Action class).",
+                          kind: .error)
+            }
+            if let description = source.description { SheetNote(text: description) }
+            SheetSection {
+                SheetField("Name") { TextField("Name", text: $name) }
+                SheetField("ID") { TextField("ID", text: $id) }
+            }
+            SheetNote(text: "This code runs on your Open WebUI server with the server's permissions. Only install plugins you trust. From \(request.origin).",
+                      kind: .warning)
+            SheetSection("Source") { SheetCode(text: source.content) }
+        }
         .onAppear {
             name = source.title ?? request.fallbackName.replacingOccurrences(of: "_", with: " ").capitalized
             id = request.suggestedId ?? PluginSource.identifier(from: source.title ?? request.fallbackName)
@@ -654,18 +831,13 @@ private struct SourceSheet: View {
     @State private var content = ""
 
     var body: some View {
-        NavigationStack {
-            ScrollView([.vertical, .horizontal]) {
-                Text(content.isEmpty ? "Loading…" : content)
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(16)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        SheetContainer(plugin.name, subtitle: "Source", width: .code, height: 560, id: "plugin.source") {
+            if content.isEmpty {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity)
+            } else {
+                SheetCode(text: content)
             }
-            .navigationTitle(plugin.name)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
-        .frame(minWidth: 680, minHeight: 520)
         .task {
             let item: JSONValue? = try? await app.api?.get("/api/v1/\(plugin.collection)/id/\(plugin.id)")
             content = item?["content"]?.string ?? "No source available."
@@ -674,8 +846,11 @@ private struct SourceSheet: View {
 }
 
 
-/// A plugin's icon from the community library: a web image, or an inline data: URL (often SVG).
+/// A plugin's icon (a tool's, a filter's, an action's or one from the community library): a web image, a path
+/// on the server (fetched with the session), or an inline data: URL (often SVG); its symbol while it loads,
+/// and for good when there's none or it doesn't load.
 struct RemoteIcon: View {
+    @Environment(AppModel.self) private var app
     let url: URL?
     let fallback: String
     @State private var image: Image?
@@ -688,14 +863,64 @@ struct RemoteIcon: View {
                 Image(systemName: fallback).font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
             }
         }
+        // Tests: whether the image or the symbol shows.
+        .uiTestID(image == nil ? "pluginIcon.symbol" : "pluginIcon.image")
         .task(id: url) {
-            guard let url, let (data, _) = try? await URLSession.shared.data(from: url) else { return }
-            #if os(macOS)
-            if let picture = NSImage(data: data) { image = Image(nsImage: picture) }
-            #else
-            if let picture = UIImage(data: data) { image = Image(uiImage: picture) }
-            #endif
+            image = nil
+            guard let url else { return }
+            image = await PluginIconCache.shared.image(for: url.absoluteString, api: app.api)
         }
+    }
+}
+
+/// Plugin icons by URL: in memory for the session and on disk across launches (Caches/PluginIcons), so a
+/// menu of plugins doesn't fetch them again; one that failed isn't asked for again this session.
+@MainActor
+final class PluginIconCache {
+    static let shared = PluginIconCache()
+    private var memory: [String: Image] = [:]
+    private var failed: Set<String> = []
+    private var loading: [String: Task<Image?, Never>] = [:]
+    let directory: URL
+
+    init(directory: URL? = nil) {
+        self.directory = directory ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appending(path: "PluginIcons", directoryHint: .isDirectory)
+    }
+
+    /// The disk file for an icon's link: its SHA-256, so any URL (data: ones too) makes a safe file name.
+    nonisolated static func fileName(for link: String) -> String {
+        SHA256.hash(data: Data(link.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// An image from icon bytes, or nil when they aren't one (an error page, an empty body).
+    nonisolated static func decode(_ data: Data) -> Image? {
+        #if os(macOS)
+        guard !data.isEmpty, let picture = NSImage(data: data), picture.size.width > 0 else { return nil }
+        return Image(nsImage: picture)
+        #else
+        guard !data.isEmpty, let picture = UIImage(data: data), picture.size.width > 0 else { return nil }
+        return Image(uiImage: picture)
+        #endif
+    }
+
+    func image(for link: String, api: APIClient?) async -> Image? {
+        if let image = memory[link] { return image }
+        if failed.contains(link) { return nil }
+        if let task = loading[link] { return await task.value }
+        let file = directory.appending(path: Self.fileName(for: link))
+        let task = Task<Image?, Never> {
+            if let data = try? Data(contentsOf: file), let image = Self.decode(data) { return image }
+            guard let api, let data = try? await api.markdownImage(link), let image = Self.decode(data) else { return nil }
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? data.write(to: file, options: .atomic)
+            return image
+        }
+        loading[link] = task
+        let image = await task.value
+        loading[link] = nil
+        if let image { memory[link] = image } else { failed.insert(link) }
+        return image
     }
 }
 

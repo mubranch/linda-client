@@ -27,7 +27,7 @@ struct SmoothMarkdown: View {
     @Environment(\.replyLive) private var live
     @AppStorage(StreamPace.key) private var pace = StreamPace.natural
     let text: String
-    /// How many characters are showing; nil shows all of it.
+    /// How much is showing, as a UTF-8 offset into `text` (cheap to turn back into an index); nil shows all of it.
     @State private var shown: Int?
     @State private var started = false
 
@@ -37,33 +37,43 @@ struct SmoothMarkdown: View {
         MarkdownText(visible)
             .onAppear {
                 // Text already there when the reply comes into view shows at once; only new text is paced.
-                if !started { started = true; shown = live && pace.base != nil ? text.count : nil }
+                if !started { started = true; shown = live && pace.base != nil ? text.utf8.count : nil }
             }
-            .task(id: text.count) { await reveal() }
+            .task(id: text.utf8.count) { await reveal() }
     }
 
     private var visible: String {
-        guard let shown, shown < text.count else { return text }
-        return String(text.prefix(shown))
+        guard let shown, shown < text.utf8.count else { return text }
+        return String(text[..<text.utf8.index(text.startIndex, offsetBy: shown)])
     }
 
     private func reveal() async {
-        guard let base = pace.base, var count = shown else { shown = nil; return }
+        guard let base = pace.base, let shown else { self.shown = nil; return }
+        let text = text
         let tick = 1.0 / 30
-        while count < text.count {
-            let backlog = Double(text.count - count)
-            // Catch up within about a second when chunks arrive faster than the pace.
-            let speed = max(base, backlog / 0.9)
-            var next = min(text.count, count + max(1, Int((speed * tick).rounded())))
-            // End on a word boundary so half words don't flicker in.
-            if next < text.count, let end = text.dropFirst(next).prefix(12).firstIndex(where: \.isWhitespace) {
-                next = text.distance(from: text.startIndex, to: end)
-            }
-            count = next
-            shown = count
+        var index = text.utf8.index(text.startIndex, offsetBy: min(shown, text.utf8.count))
+        // Characters still to show, counted once; each tick then only walks the characters it reveals.
+        var backlog = text[index...].count
+        while index < text.endIndex {
+            let next = Self.step(text, from: index, backlog: backlog, base: base, tick: tick)
+            backlog -= text[index..<next].count
+            index = next
+            self.shown = text.utf8.distance(from: text.startIndex, to: index)
             try? await Task.sleep(for: .seconds(tick))
             if Task.isCancelled { return }
         }
-        if !live { shown = nil }
+        if !live { self.shown = nil }
+    }
+
+    /// Where the next tick ends: about `speed × tick` characters on, at a word boundary so half
+    /// words don't flicker in. A backlog speeds it up so it catches up within about a second.
+    static func step(_ text: String, from index: String.Index, backlog: Int, base: Double, tick: Double) -> String.Index {
+        let speed = max(base, Double(backlog) / 0.9)
+        let count = max(1, Int((speed * tick).rounded()))
+        var next = text.index(index, offsetBy: count, limitedBy: text.endIndex) ?? text.endIndex
+        if next < text.endIndex, let end = text[next...].prefix(12).firstIndex(where: \.isWhitespace) {
+            next = end
+        }
+        return next
     }
 }

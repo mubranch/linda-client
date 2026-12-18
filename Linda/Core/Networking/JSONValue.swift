@@ -13,12 +13,33 @@ enum JSONValue: Codable, Hashable, Sendable {
 
     nonisolated init(from decoder: Decoder) throws {
         let c = try decoder.singleValueContainer()
+        // Every failed attempt throws (and builds) a DecodingError, so the kinds are tried in the order
+        // they are most common in chat payloads: a string costs no failed attempt, an object one, a number
+        // two, an array three. Objects and arrays are recognised by opening their container, then decoded
+        // as before. A JSON true/false never decodes as a Double, nor a number as a Bool.
         if c.decodeNil() { self = .null }
-        else if let b = try? c.decode(Bool.self) { self = .bool(b) }
-        else if let n = try? c.decode(Double.self) { self = .number(n) }
         else if let s = try? c.decode(String.self) { self = .string(s) }
-        else if let a = try? c.decode([JSONValue].self) { self = .array(a) }
-        else { self = .object(try c.decode([String: JSONValue].self)) }
+        else if (try? decoder.container(keyedBy: AnyKey.self)) != nil { self = .object(try c.decode([String: JSONValue].self)) }
+        else if let n = try? c.decode(Double.self) { self = .number(n) }
+        else if (try? decoder.unkeyedContainer()) != nil { self = .array(try c.decode([JSONValue].self)) }
+        else { self = .bool(try c.decode(Bool.self)) }
+    }
+
+    private struct AnyKey: CodingKey {
+        var stringValue: String
+        var intValue: Int? { nil }
+        nonisolated init(stringValue: String) { self.stringValue = stringValue }
+        nonisolated init?(intValue: Int) { nil }
+    }
+
+    /// Parses JSON data in one pass with JSONSerialization (no thrown errors per node), giving the same
+    /// value as decoding a JSONValue with JSONDecoder. Data JSONSerialization refuses goes through
+    /// JSONDecoder, so the result or the error is the decoder's.
+    nonisolated static func parse(_ data: Data) throws -> JSONValue {
+        if let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) {
+            return from(object)
+        }
+        return try JSONDecoder().decode(JSONValue.self, from: data)
     }
 
     nonisolated func encode(to encoder: Encoder) throws {
@@ -46,12 +67,15 @@ enum JSONValue: Codable, Hashable, Sendable {
     nonisolated var string: String? {
         switch self {
         case .string(let s): return s
-        case .number(let n): return n.rounded() == n ? String(Int(n)) : String(n)
+        case .number(let n):
+            if let i = Int(exactly: n) { return String(i) }
+            return String(n)
         default: return nil
         }
     }
     nonisolated var double: Double? { if case .number(let n) = self { return n }; return nil }
-    nonisolated var int: Int? { double.map { Int($0) } }
+    /// The number truncated toward zero, or nil when it doesn't fit in an Int (or is NaN/infinite).
+    nonisolated var int: Int? { double.flatMap { $0.isFinite ? Int(exactly: $0.rounded(.towardZero)) : nil } }
     nonisolated var bool: Bool? { if case .bool(let b) = self { return b }; return nil }
     nonisolated var array: [JSONValue]? { if case .array(let a) = self { return a }; return nil }
     nonisolated var object: [String: JSONValue]? { if case .object(let o) = self { return o }; return nil }
@@ -61,10 +85,12 @@ enum JSONValue: Codable, Hashable, Sendable {
     nonisolated static func from(_ any: Any?) -> JSONValue {
         switch any {
         case nil, is NSNull: return .null
-        case let b as Bool: return .bool(b)
+        // NSNumber before Bool: an NSNumber holding 0 or 1 also casts to Bool, so only
+        // a CFBoolean (JSON true/false, or a bridged Swift Bool) becomes .bool.
         case let n as NSNumber:
             if CFGetTypeID(n) == CFBooleanGetTypeID() { return .bool(n.boolValue) }
             return .number(n.doubleValue)
+        case let b as Bool: return .bool(b)
         case let s as String: return .string(s)
         case let a as [Any]: return .array(a.map { from($0) })
         case let o as [String: Any]: return .object(o.mapValues { from($0) })

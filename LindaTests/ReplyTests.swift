@@ -60,7 +60,7 @@ struct StopTests {
     }
 }
 
-/// A reply shows its thinking in a single disclosure group.
+/// A reply shows its thinking where it happened, in groups between the text, as Open WebUI does.
 struct ThinkingGroupTests {
     private func thought(_ text: String) -> JSONValue {
         ["type": "reasoning", "status": "completed", "content": [["type": "reasoning_text", "text": .string(text)]]]
@@ -69,23 +69,61 @@ struct ThinkingGroupTests {
         ["type": "message", "content": [["type": "output_text", "text": .string(text)]]]
     }
 
-    @Test func interleavedStepsMakeOneGroup() {
-        let output: [JSONValue] = [
-            thought("First"),
-            answer("Part one"),
-            thought("Second"),
-            ["type": "function_call", "call_id": "c", "name": "search_web", "status": "completed", "arguments": "{}"],
-            ["type": "function_call_output", "call_id": "c", "output": "[]"],
-            thought("Third"),
-            answer("Part two"),
-        ]
+    private func call(_ id: String) -> [JSONValue] {
+        [["type": "function_call", "call_id": .string(id), "name": "search_web", "status": "completed", "arguments": "{}"],
+         ["type": "function_call_output", "call_id": .string(id), "output": "[]"]]
+    }
+
+    private func kinds(_ segments: [OutputSegment]) -> [String] {
+        segments.map { segment in
+            switch segment.kind {
+            case .steps(let items): "steps(\(items.count))"
+            case .item(_, let item): item["type"]?.string ?? "?"
+            }
+        }
+    }
+
+    @Test func stepsStayWhereTheyHappened() {
+        // Thinking after some of the text shows after that text, as in Open WebUI.
+        let output: [JSONValue] = [thought("First"), answer("Part one"), thought("Second"), answer("Part two")]
+        #expect(kinds(OutputSegment.split(output)) == ["steps(1)", "message", "steps(1)", "message"])
+        // Without a tool call there's nothing to fold.
+        #expect(kinds(OutputSegment.split(output, fold: true)) == ["steps(1)", "message", "steps(1)", "message"])
+    }
+
+    @Test func thinkingAfterTheLastTextIsShown() {
+        let output: [JSONValue] = [thought("First"), answer("Answer"), thought("Second thoughts")]
         let segments = OutputSegment.split(output)
-        let groups = segments.filter(\.isSteps)
-        #expect(groups.count == 1)
-        #expect(segments.first?.isSteps == true)
-        guard case .steps(let items) = groups[0].kind else { return }
-        #expect(items.count == 5)
-        #expect(segments.count == 3)
+        #expect(kinds(segments) == ["steps(1)", "message", "steps(1)"])
+        guard case .steps(let items) = segments[2].kind else { Issue.record("no steps"); return }
+        #expect(ChainStep.steps(items).first?.target == "Second thoughts")
+    }
+
+    @Test func foldingPutsTheWorkBeforeTheAnswerInOneGroupInOrder() {
+        let output: [JSONValue] = [thought("First"), answer("Part one")] + call("c") + [thought("Third"), answer("Part two")]
+        #expect(kinds(OutputSegment.split(output)) == ["steps(1)", "message", "steps(3)", "message"])
+        let folded = OutputSegment.split(output, fold: true)
+        #expect(kinds(folded) == ["steps(5)", "message"])
+        guard case .steps(let items) = folded[0].kind else { Issue.record("no steps"); return }
+        #expect(ChainStep.steps(items).map(\.verb) == ["Thought", "Wrote", "Searched the web", "Thought"])
+    }
+
+    @Test func foldingWaitsForApprovals() {
+        let pending: JSONValue = ["type": "function_call", "call_id": "p", "name": "run", "status": "pending", "arguments": "{}"]
+        let output: [JSONValue] = [thought("First"), answer("Part one"), pending]
+        #expect(kinds(OutputSegment.split(output, fold: true)) == ["steps(1)", "message", "steps(1)"])
+    }
+
+    @Test func aToolOutputStaysWithItsCall() {
+        // Text the model wrote between a call and its result doesn't take the result away from the call.
+        let output: [JSONValue] = [call("c")[0], answer("While that runs"), call("c")[1]]
+        let segments = OutputSegment.split(output)
+        #expect(kinds(segments) == ["steps(2)", "message"])
+    }
+
+    @Test func anEmptyMessageDoesNotSplitSteps() {
+        let output: [JSONValue] = [thought("First"), answer(""), thought("Second")]
+        #expect(kinds(OutputSegment.split(output)) == ["steps(2)"])
     }
 
     @Test func thoughtsInARowReadAsOne() {
@@ -109,8 +147,10 @@ struct ThinkingGroupTests {
         let items = message.displayOutput
         #expect(items.map { $0["type"]?.string } == ["reasoning", "reasoning", "message"])
         #expect(message.text == "The answer is 4.")
-        #expect(OutputSegment.split(items).filter(\.isSteps).count == 1)
-        #expect(ChainStep.steps(items).count == 1)
+        let groups = OutputSegment.split(items).filter(\.isSteps)
+        #expect(groups.count == 1)
+        guard case .steps(let stepItems)? = groups.first?.kind else { Issue.record("no steps"); return }
+        #expect(ChainStep.steps(stepItems).count == 1)
     }
 
     @Test func unclosedThinkIsRunningOnlyWhileStreaming() {

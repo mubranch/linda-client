@@ -12,7 +12,7 @@ struct SourcePanel: View {
 
     enum Content {
         case loading
-        case pdf(PDFDocument)
+        case pdf(PDFDocument, Data)
         case text(String)
         case image(Data, svg: Bool)
         case markdown(String)
@@ -42,17 +42,19 @@ struct SourcePanel: View {
                     switch content {
                     case .loading:
                         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-                    case .pdf(let document):
-                        PDFKitView(document: document, highlights: selection.passages.map(\.text), page: selection.page)
+                    case .pdf(let document, let data):
+                        PDFKitView(document: document, data: data, highlights: selection.passages.map(\.text), page: selection.page)
                     case .text(let text):
                         HighlightedTextView(text: text, highlights: selection.passages.map(\.text))
                     case .image(let data, let svg):
                         ImageFileView(data: data, isSVG: svg)
+                            .fullScreenArtifact(citation.title) { ImageFileView(data: data, isSVG: svg) }
                     case .markdown(let text):
                         if showingSource {
                             HighlightedTextView(text: text, highlights: selection.passages.map(\.text))
                         } else {
                             MarkdownFileView(text: text)
+                                .fullScreenArtifact(citation.title) { MarkdownFileView(text: text) }
                         }
                     case .passagesOnly:
                         PassageList(passages: selection.passages)
@@ -164,7 +166,7 @@ Button { app.openSource = nil } label: { Image(systemName: "xmark") }
             localFile = fileURL
 
             if file.data.starts(with: Data("%PDF".utf8)), let document = PDFDocument(data: file.data) {
-                content = .pdf(document)
+                content = .pdf(document, file.data)
             } else if FileKind.isMarkdown(name: name, mime: file.mimeType), let text = String(data: file.data, encoding: .utf8) {
                 content = .markdown(text)
             } else if FileKind.isImage(name: name, mime: file.mimeType, data: file.data) {
@@ -222,27 +224,81 @@ private struct HighlightedTextView: View {
     @Environment(Look.self) private var look
     let text: String
     let highlights: [String]
+    /// Built once, off the main actor, rather than on every body evaluation.
+    @State private var attributed: AttributedString?
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
+        ScrollView {
+            if let attributed {
                 Text(attributed)
                     .font(.system(size: look.bodySize * 0.9, design: .monospaced))
                     .foregroundStyle(Palette.text)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(16)
+            } else {
+                ProgressView().frame(maxWidth: .infinity).padding(32)
             }
+        }
+        .task(id: highlights) {
+            attributed = await Self.build(text: text, highlights: highlights, color: Palette.citationHighlight)
         }
     }
 
-    private var attributed: AttributedString {
-        var result = AttributedString(text)
-        for highlight in highlights {
-            let needle = highlight.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard needle.count > 3, let range = result.range(of: String(needle.prefix(400))) else { continue }
-            result[range].backgroundColor = Palette.citationHighlight
+    @concurrent nonisolated private static func build(text: String, highlights: [String], color: Color) async -> AttributedString {
+        let needles = SourceText.needles(highlights)
+        var result = AttributedString(SourceText.excerpt(text, needles: needles))
+        for needle in needles {
+            guard let range = result.range(of: needle) else { continue }
+            result[range].backgroundColor = color
         }
+        return result
+    }
+}
+
+/// What a text source shows: a large file is cut to its opening plus a window around each cited passage,
+/// so the panel doesn't lay out megabytes of text.
+enum SourceText {
+    nonisolated static let limit = 200_000
+    nonisolated static let window = 5_000
+    nonisolated static let gap = "\n\n[…]\n\n"
+
+    /// The passages as searched for: trimmed, longer than three characters, at most 400 characters.
+    nonisolated static func needles(_ highlights: [String]) -> [String] {
+        highlights.compactMap { highlight in
+            let needle = highlight.trimmingCharacters(in: .whitespacesAndNewlines)
+            return needle.count > 3 ? String(needle.prefix(400)) : nil
+        }
+    }
+
+    nonisolated static func excerpt(_ text: String, needles: [String], limit: Int = limit, window: Int = window) -> String {
+        guard text.utf16.count > limit, text.count > limit else { return text }
+        let headEnd = text.index(text.startIndex, offsetBy: limit)
+        // Windows around passages that start past the opening, merged where they overlap.
+        var ranges: [Range<String.Index>] = []
+        for needle in needles {
+            guard let found = text.range(of: needle), found.upperBound > headEnd else { continue }
+            let lower = text.index(found.lowerBound, offsetBy: -window, limitedBy: headEnd) ?? headEnd
+            let upper = text.index(found.upperBound, offsetBy: window, limitedBy: text.endIndex) ?? text.endIndex
+            ranges.append(max(lower, headEnd)..<upper)
+        }
+        ranges.sort { $0.lowerBound < $1.lowerBound }
+        var merged: [Range<String.Index>] = []
+        for range in ranges {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        var result = String(text[..<headEnd])
+        var end = headEnd
+        for range in merged {
+            result += range.lowerBound > end ? gap : ""
+            result += text[range]
+            end = range.upperBound
+        }
+        if end < text.endIndex { result += gap }
         return result
     }
 }
@@ -251,6 +307,8 @@ private struct HighlightedTextView: View {
 
 private struct PDFKitView {
     let document: PDFDocument
+    /// The PDF's bytes, which the passage search opens in its own document off the main thread.
+    let data: Data
     let highlights: [String]
     let page: Int?
 
@@ -261,37 +319,65 @@ private struct PDFKitView {
             view.displayMode = .singlePageContinuous
             view.displaysPageBreaks = true
         }
-        // Find each cited passage by its opening words (PDF text and extracted text differ in whitespace).
-        var found: [PDFSelection] = []
+        DispatchQueue.main.async {
+            if let page, let target = document.page(at: max(0, page - 1)) { view.go(to: target) }
+        }
+        // findString scans the whole document, so the search runs off the main thread; the highlights
+        // are made on the shown document from the pages and character ranges it finds.
+        let document = document, data = data, highlights = highlights
+        Task {
+            let spans = await Self.findPassages(data: data, highlights: highlights)
+            guard view.document === document else { return }
+            let found = spans.compactMap { span -> PDFSelection? in
+                guard let start = document.page(at: span.startPage), let end = document.page(at: span.endPage) else { return nil }
+                return document.selection(from: start, atCharacterIndex: span.startChar, to: end, atCharacterIndex: span.endChar)
+            }
+            guard !found.isEmpty else { return }
+            found.forEach { $0.color = PlatformColor(Palette.citationHighlight) }
+            view.highlightedSelections = found
+            view.go(to: found[0])
+        }
+    }
+
+    /// A found passage: from a character on one page to a character (inclusive) on another.
+    struct Span: Sendable {
+        var startPage: Int, startChar: Int, endPage: Int, endChar: Int
+    }
+
+    /// Finds each cited passage by its opening words (PDF text and extracted text differ in whitespace),
+    /// extended to its closing words when those are found after it.
+    @concurrent nonisolated static func findPassages(data: Data, highlights: [String]) async -> [Span] {
+        guard let document = PDFDocument(data: data) else { return [] }
+        func span(from match: PDFSelection, to end: PDFSelection) -> Span? {
+            guard let startPage = match.pages.first, let endPage = end.pages.last else { return nil }
+            let endRange = end.range(at: 0, on: endPage)
+            guard endRange.location != NSNotFound, endRange.length > 0 else { return nil }
+            return Span(startPage: document.index(for: startPage), startChar: match.range(at: 0, on: startPage).location,
+                        endPage: document.index(for: endPage), endChar: NSMaxRange(endRange) - 1)
+        }
+        var found: [Span] = []
         for highlight in highlights {
+            if Task.isCancelled { break }
             let words = highlight.split(whereSeparator: \.isWhitespace)
             for length in [12, 8, 5] where words.count >= min(length, 3) {
                 let snippet = words.prefix(length).joined(separator: " ")
-                if let match = document.findString(snippet, withOptions: [.caseInsensitive]).first {
-                    if let last = words.count > length ? words.suffix(min(length, 8)).joined(separator: " ") : nil,
-                       let end = document.findString(last, withOptions: [.caseInsensitive]).first(where: { $0.pages.first.map { document.index(for: $0) } ?? 0 >= document.index(for: match.pages.first!) }) {
-                        match.add(end)
-                        if let start = match.pages.first, let endPage = end.pages.last,
-                           let joined = document.selection(from: start, atCharacterIndex: match.range(at: 0, on: start).location,
-                                                           to: endPage, atCharacterIndex: NSMaxRange(end.range(at: 0, on: endPage)) - 1) {
-                            found.append(joined)
-                            break
-                        }
+                guard let match = document.findString(snippet, withOptions: [.caseInsensitive]).first,
+                      let matchPage = match.pages.first else { continue }
+                if words.count > length {
+                    let last = words.suffix(min(length, 8)).joined(separator: " ")
+                    let startIndex = document.index(for: matchPage)
+                    if let end = document.findString(last, withOptions: [.caseInsensitive])
+                        .first(where: { ($0.pages.first.map { document.index(for: $0) } ?? 0) >= startIndex }),
+                       let joined = span(from: match, to: end) {
+                        found.append(joined)
+                        break
                     }
-                    found.append(match)
-                    break
                 }
+                if let single = span(from: match, to: match) { found.append(single) }
+                break
             }
         }
-        found.forEach { $0.color = PlatformColor(Palette.citationHighlight) }
-        view.highlightedSelections = found
-        DispatchQueue.main.async {
-            if let first = found.first {
-                view.go(to: first)
-            } else if let page, let target = document.page(at: max(0, page - 1)) {
-                view.go(to: target)
-            }
-        }
+        return found
     }
 }
 

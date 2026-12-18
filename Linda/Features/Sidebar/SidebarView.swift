@@ -14,8 +14,20 @@ struct SidebarView: View {
     @State var isAccountMenuPresented = false
     @AppStorage("sidebar.collapsed") private var collapsedRaw = ""
     @Environment(\.sidebarHidden) private var sidebarHidden
-    @AppStorage("sidebar.sort.recents") private var recentsSort = SidebarSort.updated
-    @AppStorage("sidebar.sort.pinned") private var pinnedSort = SidebarSort.updated
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    #endif
+    /// A folder name being typed: for a new folder (under a parent, or at the top) or a rename.
+    @State var folderPrompt: FolderPrompt?
+    @State var folderName = ""
+    @State var deletingFolder: ChatFolder?
+    /// The server's matches for `query` (titles and messages, as Search finds them); nil until they arrive.
+    @State var found: [ChatSummary]?
+
+    enum FolderPrompt: Equatable {
+        case new(parentId: String?)
+        case rename(ChatFolder)
+    }
 
     var body: some View {
         content
@@ -67,137 +79,201 @@ struct SidebarView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             }
+            .alert(folderPromptTitle, isPresented: Binding(get: { folderPrompt != nil }, set: { if !$0 { folderPrompt = nil } })) {
+                TextField("Name", text: $folderName)
+                Button(folderPromptIsRename ? "Rename" : "Create") { submitFolderPrompt() }
+                Button("Cancel", role: .cancel) {}
+            }
+            .alert(
+                "Delete “\(deletingFolder?.name ?? "")”?",
+                isPresented: Binding(get: { deletingFolder != nil }, set: { if !$0 { deletingFolder = nil } })
+            ) {
+                Button("Delete", role: .destructive) {
+                    if let folder = deletingFolder {
+                        Task { await app.deleteFolder(folder.id) }
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Its subfolders are deleted too. Their chats aren't: they move to Chats.")
+            }
+            .environment(\.sidebarActions, SidebarActions(
+                renameChat: { startRename($0) },
+                newFolder: { startNewFolder(parentId: $0) },
+                renameFolder: { folder in
+                    folderName = folder.name
+                    folderPrompt = .rename(folder)
+                },
+                deleteFolder: { deletingFolder = $0 }
+            ))
     }
 
     @ViewBuilder var content: some View {
-        #if os(macOS)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                VStack(spacing: 2) {
-                    defaultItems
-                }
-                sections
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        // Ages ("7h") and date headings move on as time passes.
+        TimelineView(.everyMinute) { context in
+            list(now: context.date)
         }
-        .contentMargins(10)
-        #else
-        List(selection: Binding(get: { app.selection }, set: { app.selection = $0 })) {
+    }
+
+    /// One standard sidebar list on the Mac and iPhone: the destinations, then Pinned, Folders and the chats
+    /// under their date sections (Today, Yesterday…), each a section that folds away.
+    @ViewBuilder func list(now: Date) -> some View {
+        List(selection: Binding(get: { listSelection }, set: { app.selection = $0 })) {
             Section {
                 defaultItems
             }
-            sections
+            sections(now: now)
         }
         .listStyle(.sidebar)
+        .searchable(text: Binding(get: { app.sidebarQuery }, set: { app.sidebarQuery = $0 }), placement: .sidebar, prompt: "Search")
+        .task(id: app.sidebarQuery) {
+            let text = app.sidebarQuery.trimmingCharacters(in: .whitespaces)
+            // The last query's matches go at once; the title filter shows until this one's are in.
+            found = nil
+            guard !text.isEmpty else { return }
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            let results = try? await app.api?.searchChats(text)
+            guard !Task.isCancelled else { return }
+            found = results ?? []
+        }
+        #if os(iOS)
         .refreshable { await app.refreshAll() }
+        #endif
+    }
+
+    /// What the search shows: the server's matches once they're in, and until then the loaded chats whose title matches.
+    private var searchResults: [ChatSummary] {
+        if let found { return found }
+        let text = app.sidebarQuery.trimmingCharacters(in: .whitespaces)
+        let loaded = AppModel.mergedRecents([app.pinned, app.sidebarChats] + app.folderChats.values.map { $0 })
+        return loaded.filter { SkillMentions.readable($0.title).localizedStandardContains(text) }
+    }
+
+    /// What the list shows as picked: New Chat while nothing is.
+    private var listSelection: SidebarItem? {
+        #if os(iOS)
+        // On a phone a new chat that just got its id still reads as New Chat: a changed pick makes the collapsed
+        // split view push the page again, which took the text field away while the next message was being typed.
+        if sizeClass == .compact, let saved = app.savedDraftId, app.selection == .chat(saved) { return .newChat }
+        return app.selection
+        #else
+        return app.selection ?? .newChat
         #endif
     }
 
     // MARK: Items
 
     var defaultItems: some View {
-        ForEach(SidebarItem.defaultItems, id: \.self) { item in
-            if let symbol = item.symbol,
-                let displayName = item.displayName
-            {
-                #if os(macOS)
-                Label(displayName, systemImage: symbol)
-                    .keyboardShortcut(item.shortcut)
-                    .labelStyle(
-                        SidebarLabelStyle(
-                            isSelected: isSelected(item)
-                        )
-                    )
-                    .onTapGesture {
-                        app.selection = item
-                    }
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction {
-                        app.selection = item
-                    }
-                #else
-                Label(displayName, systemImage: symbol)
-                    .tag(item)
-                #endif
+        // Automations only when the server lets this account use them.
+        ForEach(SidebarItem.defaultItems.filter { $0 != .automations || !app.automations.unavailable }, id: \.self) { item in
+            if let symbol = item.symbol, let displayName = item.displayName {
+                // The icon in the label colour, set on the icon itself: the sidebar list tints row icons with the accent.
+                Label {
+                    Text(displayName)
+                } icon: {
+                    Image(systemName: symbol).foregroundStyle(Color.primary)
+                }
+                .tag(item)
+                    .uiTestID("sidebar.\(item)")
             }
+        }
+        .task(id: app.user?.id) { if app.user != nil, !app.automations.loaded { await app.automations.refresh(api: app.api) } }
+    }
+
+    @ViewBuilder func sections(now: Date) -> some View {
+        if !app.sidebarQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+            Section("Results") {
+                let results = searchResults
+                ForEach(results) { SidebarChatRow(chat: $0, now: now).environment(\.uiTestScope, "sidebar.results") }
+                if results.isEmpty {
+                    Text(found == nil ? "Searching…" : "No chats found")
+                        .foregroundStyle(.secondary)
+                        .uiTestID("sidebar.noResults")
+                }
+            }
+        } else {
+            browsing(now: now)
         }
     }
 
-    @ViewBuilder var sections: some View {
+    @ViewBuilder func browsing(now: Date) -> some View {
         if !app.pinned.isEmpty {
-            SidebarSection("Pinned", isExpanded: expandedBinding("pinned")) {
-                ForEach(sorted(app.pinned, by: pinnedSort)) { chatRow($0) }
-            } sortMenu: {
-                sortPicker($pinnedSort)
+            Section(isExpanded: expandedBinding("pinned")) {
+                ForEach(app.pinned) { SidebarChatRow(chat: $0, now: now).environment(\.uiTestScope, "sidebar.pinned") }
+            } header: {
+                Text("Pinned").uiTestID("sidebar.heading.Pinned")
             }
         }
 
-        SidebarSection("Recents", isExpanded: expandedBinding("recents")) {
-            ForEach(sorted(app.chats, by: recentsSort)) { chatRow($0) }
-        } sortMenu: {
-            sortPicker($recentsSort)
+        if app.foldersAvailable {
+            Section(isExpanded: expandedBinding("folders")) {
+                ForEach(FolderNode.tree(app.folders)) { node in
+                    SidebarFolderRow(node: node, now: now)
+                        .environment(\.uiTestScope, "sidebar.section.Folders")
+                }
+            } header: {
+                HStack(spacing: 2) {
+                    Text("Folders")
+                    Spacer(minLength: 4)
+                    SidebarIconButton("New Folder", systemImage: "plus") { startNewFolder(parentId: nil) }
+                        .uiTestID("sidebar.newFolder")
+                    // The chat list's options: which chats it shows, and Mark All as Read.
+                    SidebarMenuButton(title: "Chat list options", debugName: "folders") { chatsMenu }
+                }
+                .uiTestID("sidebar.heading.Folders")
+            }
+        }
+
+        // Each chat once in the whole list: one shown under Pinned or in an open folder isn't repeated here, as the
+        // list can't hold the same row (tag) twice while chats move between lists.
+        let elsewhere = Set(app.pinned.map(\.id)).union(app.folderChats.values.joined().map(\.id))
+        let groups = SidebarOrganization.dateGroups(app.sidebarChats, excluding: elsewhere, now: now)
+        ForEach(groups) { group in
+            Section(isExpanded: expandedBinding("date." + group.title)) {
+                ForEach(group.chats) { chat in
+                    SidebarChatRow(chat: chat, now: now)
+                        .environment(\.uiTestScope, "sidebar.section.Chats")
+                        #if os(macOS)
+                        // A chat dropped on the chat list leaves its folder.
+                        .dropDestination(for: String.self) { items, _ in leaveFolders(items) }
+                        #endif
+                }
+            } header: {
+                Text(group.title)
+                    .uiTestID("sidebar.date.\(group.title)")
+                    .contextMenu { chatsMenu }
+            }
+        }
+        if groups.isEmpty, app.chatListStatus != .active {
+            Section {
+                Text(app.chatListStatus == .archived ? "No archived chats" : "No chats")
+                    .foregroundStyle(.secondary)
+                    // The way back to the active chats when no date section shows.
+                    .contextMenu { chatsMenu }
+            }
         }
     }
 
-    @ViewBuilder func chatRow(_ chat: ChatSummary) -> some View {
-        #if os(macOS)
-        Text(chat.title)
-            .modifier(
-                SidebarTextStyle(isSelected: app.selection == .chat(chat.id)) {
-                    chatMenu(chat)
-                }
-            )
-            .onTapGesture {
-                app.selection = .chat(chat.id)
-            }
-            .accessibilityAddTraits(.isButton)
-            .accessibilityAction {
-                app.selection = .chat(chat.id)
-            }
-            .contextMenu {
-                ChatActions(chatId: chat.id, title: chat.title, onRename: { startRename(chat) })
-            }
-            .help(chat.title)
-        #else
-        Text(chat.title)
-            .lineLimit(1)
-            .tag(SidebarItem.chat(chat.id))
-            .contextMenu {
-                ChatActions(chatId: chat.id, title: chat.title, onRename: { startRename(chat) })
-            }
-            .swipeActions(edge: .trailing) {
-                Button("Delete", systemImage: "trash", role: .destructive) {
-                    Task { await app.delete(chat.id) }
-                }
-                Button("Archive", systemImage: "archivebox") {
-                    Task { await app.archive(chat.id) }
-                }
-            }
-            .swipeActions(edge: .leading) {
-                Button(
-                    app.isPinned(chat.id) ? "Unpin" : "Pin",
-                    systemImage: app.isPinned(chat.id) ? "pin.slash" : "pin"
-                ) {
-                    Task { await app.togglePin(chat.id) }
-                }
-                .tint(.orange)
-            }
-        #endif
+    private func leaveFolders(_ items: [String]) -> Bool {
+        let ids = SidebarDrag.chatIds(items)
+        guard !ids.isEmpty else { return false }
+        Task { for id in ids { await app.moveChat(id, toFolder: nil) } }
+        return true
     }
 
-    func chatMenu(_ chat: ChatSummary) -> some View {
-        PanelMenu(debugName: "chat") {
-            ChatActions(chatId: chat.id, title: chat.title, onRename: { startRename(chat) })
-        } label: {
-            Image(systemName: "ellipsis")
+    /// The chat list's options, as Open WebUI's Chats menu: which chats, and Mark all as read. In the Folders
+    /// header's ⋯ menu and the date sections' context menu. Chats are always newest first by last activity.
+    @ViewBuilder var chatsMenu: some View {
+        PanelChoices(
+            title: "Chats",
+            selection: Binding(get: { app.chatListStatus }, set: { app.chatListStatus = $0 }),
+            options: [("Active", .active), ("Archived", .archived), ("All", .all)]
+        )
+        MenuDivider()
+        Button("Mark All as Read", systemImage: "checkmark") {
+            Task { await app.markAllRead() }
         }
-        .menuStyle(.button)
-        .buttonStyle(ChatBarButtonStyle())
-        .menuIndicator(.hidden)
-        .fixedSize()
-        .padding(.vertical, -5)
-        .help("More")
-        .accessibilityLabel("More actions")
     }
 
     // MARK: State
@@ -224,22 +300,32 @@ struct SidebarView: View {
         })
     }
 
-    func sortPicker(_ selection: Binding<SidebarSort>) -> some View {
-        PanelChoices(
-            title: "Sort by",
-            selection: selection,
-            options: [("Recently updated", .updated), ("Recently created", .created), ("Name", .name)]
-        )
+    var folderPromptIsRename: Bool {
+        if case .rename = folderPrompt { true } else { false }
     }
 
-    func sorted(_ chats: [ChatSummary], by sort: SidebarSort) -> [ChatSummary] {
-        switch sort {
-        case .updated:
-            chats.sorted { $0.updatedAt > $1.updatedAt }
-        case .created:
-            chats.sorted { $0.createdAt > $1.createdAt }
-        case .name:
-            chats.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+    var folderPromptTitle: String {
+        switch folderPrompt {
+        case .rename: "Rename Folder"
+        case .new(let parentId?): "New Folder in “\(app.folders.first { $0.id == parentId }?.name ?? "Folder")”"
+        default: "New Folder"
+        }
+    }
+
+    func startNewFolder(parentId: String?) {
+        folderName = ""
+        folderPrompt = .new(parentId: parentId)
+    }
+
+    func submitFolderPrompt() {
+        let name = folderName
+        switch folderPrompt {
+        case .new(let parentId):
+            Task { await app.createFolder(name: name, parentId: parentId) }
+        case .rename(let folder):
+            Task { await app.renameFolder(folder.id, to: name) }
+        case nil:
+            break
         }
     }
 

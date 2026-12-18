@@ -54,16 +54,22 @@ struct URLWebView: View {
 private struct LegacyWebView: PlatformViewRepresentable {
     let url: URL
 
-    private func update(_ view: WKWebView) {
-        guard view.url != url else { return }
+    /// The URL last asked for: after a redirect the view's own URL differs, and comparing with
+    /// that would load the page again on every update.
+    final class Coordinator { var requested: URL? }
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    private func update(_ view: WKWebView, _ context: Context) {
+        guard context.coordinator.requested != url else { return }
+        context.coordinator.requested = url
         view.load(URLRequest(url: url))
     }
 
     #if os(macOS)
     func makeNSView(context: Context) -> WKWebView { WKWebView() }
-    func updateNSView(_ view: WKWebView, context: Context) { update(view) }
+    func updateNSView(_ view: WKWebView, context: Context) { update(view, context) }
     #else
     func makeUIView(context: Context) -> WKWebView { WKWebView() }
-    func updateUIView(_ view: WKWebView, context: Context) { update(view) }
+    func updateUIView(_ view: WKWebView, context: Context) { update(view, context) }
     #endif
 }

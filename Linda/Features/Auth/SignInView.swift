@@ -60,7 +60,8 @@ struct SignInView: View {
         }
         .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { error = app.lastError }
+        // Shown here once; left set, MainView would show it again as an alert after signing in.
+        .onAppear { error = app.lastError; app.lastError = nil }
     }
 
     private func signIn() {

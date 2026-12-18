@@ -16,6 +16,8 @@ struct VoiceModeView: View {
     @State private var player = SpeechPlayer()
     @State private var heard = ""
     @State private var loop: Task<Void, Never>?
+    /// Bumped whenever a loop starts or is stopped; a loop whose number is old has been superseded.
+    @State private var generation = 0
 
     var body: some View {
         VStack(spacing: 28) {
@@ -88,19 +90,21 @@ struct VoiceModeView: View {
 
     private func begin() {
         loop?.cancel()
-        loop = Task { await run() }
+        generation += 1
+        let id = generation
+        loop = Task { await run(id) }
     }
 
     private func pause() {
-        loop?.cancel()
-        _ = recorder.stop()
-        player.stop()
+        teardown()
         stage = .paused
     }
 
     private func teardown() {
         loop?.cancel()
-        _ = recorder.stop()
+        loop = nil
+        generation += 1
+        discardRecording()
         player.stop()
     }
 
@@ -109,9 +113,19 @@ struct VoiceModeView: View {
         dismiss()
     }
 
-    private func run() async {
+    private func discardRecording() {
+        if let url = recorder.stop() { try? FileManager.default.removeItem(at: url) }
+    }
+
+    /// Whether loop `id` is still the live one. A paused or replaced loop never touches the shared state again,
+    /// so a quick Resume's new loop keeps its recording and a cancelled request isn't shown as a failure.
+    private func isCurrent(_ id: Int) -> Bool {
+        id == generation && !Task.isCancelled
+    }
+
+    private func run(_ id: Int) async {
         guard let api = app.api else { return }
-        while !Task.isCancelled {
+        while isCurrent(id) {
             do {
                 // Listen until the speaker pauses.
                 stage = .listening
@@ -121,26 +135,44 @@ struct VoiceModeView: View {
                     recorder.onSilence = { continuation.yield() }
                 }
                 try await recorder.start()
+                guard isCurrent(id) else {
+                    // Paused or closed while the microphone was starting: don't leave it recording.
+                    if loop == nil { discardRecording() }
+                    return
+                }
                 for await _ in silence { break }
-                guard !Task.isCancelled, let url = recorder.stop() else { return }
+                guard isCurrent(id) else { return }
+                guard let url = recorder.stop() else {
+                    stage = .failed("Linda stopped listening. Tap Pause, then Resume to try again.")
+                    return
+                }
 
                 stage = .transcribing
-                let text = try await api.transcribe(url)
-                try? FileManager.default.removeItem(at: url)
+                let text: String
+                do {
+                    defer { try? FileManager.default.removeItem(at: url) }
+                    text = try await api.transcribe(url, language: app.userSettings.speechLanguage.isEmpty ? nil : app.userSettings.speechLanguage)
+                }
+                guard isCurrent(id) else { return }
                 guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
                 heard = text
 
                 stage = .thinking
-                await chat.send(text, attachments: [], model: model, codeInterpreter: codeInterpreter)
-                while chat.isStreaming && !Task.isCancelled { try await Task.sleep(for: .milliseconds(200)) }
-                guard !Task.isCancelled, let reply = chat.path.last, !reply.isUser else { continue }
+                let reply: ChatMessage
+                switch try await chat.voiceTurn(text, model: model, codeInterpreter: codeInterpreter, isCurrent: { isCurrent(id) }) {
+                case .reply(let answer): reply = answer
+                case .cancelled: return
+                case .failed(let message):
+                    stage = .failed(message)
+                    return
+                }
 
                 stage = .speaking
-                try await player.speak(reply.text, id: reply.id, api: api, voice: app.voice)
-            } catch is CancellationError {
-                return
+                try await player.speak(reply.text, id: reply.id, api: api, voice: app.voice, rate: app.userSettings.playbackRate)
             } catch {
-                _ = recorder.stop()
+                // Once paused or replaced, any error (a cancelled request included) is the old loop's and is dropped.
+                guard isCurrent(id), !(error is CancellationError) else { return }
+                discardRecording()
                 stage = .failed(error.localizedDescription)
                 return
             }

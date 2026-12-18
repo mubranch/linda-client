@@ -47,6 +47,10 @@ struct ChainStep: Identifiable {
             case "open_webui:code_interpreter":
                 steps.append(code(item, id: index))
                 lastWasThought = false
+            case "message":
+                // Text written between steps, in a folded reply's chain.
+                if let step = said(item, id: index) { steps.append(step) }
+                lastWasThought = false
             default:
                 // A tool's output belongs to its call, so it doesn't break a run of thinking.
                 if item["type"]?.string != "function_call_output" { lastWasThought = false }
@@ -79,6 +83,15 @@ struct ChainStep: Identifiable {
         return ChainStep(id: id, verb: running ? "Thinking" : "Thought", target: first.trimmingCharacters(in: CharacterSet(charactersIn: "*# ")),
                          detail: text.isEmpty ? nil : .text(text), running: running, activeVerb: "Thinking",
                          phrase: Phrase(singular: "thought", plural: "thought"))
+    }
+
+    private static func said(_ item: JSONValue, id: Int) -> ChainStep? {
+        let text = (item["content"]?.array ?? []).compactMap { $0["text"]?.string }.joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let first = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
+        return ChainStep(id: id, verb: "Wrote", target: first.trimmingCharacters(in: CharacterSet(charactersIn: "*# ")),
+                         detail: .text(text), activeVerb: "Writing", phrase: Phrase(singular: "wrote", plural: "wrote"))
     }
 
     private static func code(_ item: JSONValue, id: Int) -> ChainStep {
@@ -186,11 +199,14 @@ struct ReasoningChainView: View {
     let items: [JSONValue]
     /// Set while the reply works: its current status ("Reading 10 pages…"), or empty when it has none.
     var live: String?
+    /// The reply is paused on a question or an approval for the person: it reads as waiting, not working.
+    var waiting = false
     @State private var expanded: Bool
 
-    init(items: [JSONValue], live: String? = nil) {
+    init(items: [JSONValue], live: String? = nil, waiting: Bool = false) {
         self.items = items
         self.live = live
+        self.waiting = waiting
         let defaults = UserDefaults.standard
         _expanded = State(initialValue: defaults.bool(forKey: "look.expandDetails")
                           || (defaults.object(forKey: "look.collapseSteps") as? Bool == false))
@@ -204,11 +220,12 @@ struct ReasoningChainView: View {
 
     private var summary: String {
         let steps = steps
+        if waiting { return "Waiting for your answer" }
         if let live, !live.isEmpty { return live.hasSuffix("…") || live.hasSuffix("...") ? live : live + "…" }
         if let running = steps.last(where: \.running) { return running.activeVerb + "…" }
         if live != nil { return steps.isEmpty ? "Thinking…" : "Working…" }
         // Done: one short phrase, like "Searched the web": the last thing it did besides thinking.
-        let actions = steps.filter { $0.phrase.singular != "thought" }
+        let actions = steps.filter { !["thought", "wrote"].contains($0.phrase.singular) }
         guard let last = actions.last else { return "Thought process" }
         let text = last.phrase.text(actions.filter { $0.phrase == last.phrase }.count)
         return text.prefix(1).uppercased() + text.dropFirst()
@@ -216,8 +233,8 @@ struct ReasoningChainView: View {
 
     var body: some View {
         let steps = steps
-        let working = live != nil || steps.contains(where: \.running)
-        if !steps.isEmpty || live != nil {
+        let working = !waiting && (live != nil || steps.contains(where: \.running))
+        if !steps.isEmpty || live != nil || waiting {
             VStack(alignment: .leading, spacing: 8) {
                 Button {
                     withAnimation(.snappy(duration: 0.22)) { expanded.toggle() }
@@ -225,6 +242,9 @@ struct ReasoningChainView: View {
                     HStack(spacing: 6) {
                         if working {
                             ProgressView().controlSize(.mini)
+                                .frame(width: 12, height: 12)
+                        } else if waiting {
+                            Image(systemName: "hourglass").font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
                                 .frame(width: 12, height: 12)
                         }
                         Text(summary)

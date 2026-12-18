@@ -23,16 +23,27 @@ struct LindaApp: App {
             RootView()
                 .environment(app)
                 .environment(app.look)
-                .tint(app.look.accent)
                 .preferredColorScheme(app.colorScheme)
                 .task { await app.start() }
                 #if os(macOS)
-                .onAppear { HistoryGestures.install(app); QuickAsk.shared.install(app); DebugSnapshot.schedule() }
+                .onAppear {
+                    HistoryGestures.install(app); QuickAsk.shared.install(app); DebugSnapshot.schedule()
+                    #if DEBUG
+                    Automation.start(app)
+                    #endif
+                }
                 .background(OpenWindowHook())
                 #endif
                 .onChange(of: scenePhase) { _, phase in
                     // Pick up server-side changes (new models, plugins, terminals) when coming back.
-                    if phase == .active { Task { await app.refresh(force: false) } }
+                    // iPhone: a background refresh just after the next automation run, to tell about it.
+                    if phase == .background { AutomationWatcher.shared.scheduleBackgroundCheck() }
+                    if phase == .active {
+                        // A launch that couldn't reach the server tries again.
+                        Task { await app.retryIfOffline() }
+                        app.resyncAfterResume()
+                        Task { await app.refresh(force: false) }
+                    }
                 }
         }
         #if os(macOS)
@@ -86,7 +97,28 @@ struct RootView: View {
             SignInView()
         case .signedIn:
             MainView()
+        case .offline:
+            OfflineView()
         }
+    }
+}
+
+/// The saved session couldn't be checked: offer a retry, or a way back to the sign-in form.
+private struct OfflineView: View {
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        ContentUnavailableView {
+            Label("Can't Reach the Server", systemImage: "wifi.exclamationmark")
+        } description: {
+            Text(app.lastError ?? "Check your connection and try again.")
+        } actions: {
+            Button("Retry") { Task { await app.retryIfOffline() } }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+            Button("Use Another Account") { Task { await app.signOut() } }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

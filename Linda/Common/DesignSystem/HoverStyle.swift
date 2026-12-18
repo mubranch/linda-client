@@ -49,16 +49,19 @@ struct HoverStyle: ViewModifier {
 struct ChatBarButtonStyle: ButtonStyle {
     /// Every chat bar button is this square; the text beside them is at least this tall, so they line up.
     static let size: CGFloat = 30
+    /// For a button inside a sidebar row, which is only as tall as its text plus padding.
+    static let compactSize: CGFloat = 24
 
     var isOn = false
+    var size: CGFloat = ChatBarButtonStyle.size
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .foregroundStyle(isOn ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
-            .frame(width: Self.size, height: Self.size)
+            .frame(width: size, height: size)
             .contentShape(Rectangle())
             .hoverEffect()
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: size < Self.size ? 6 : 8))
             .opacity(configuration.isPressed ? 0.6 : 1)
     }
 }

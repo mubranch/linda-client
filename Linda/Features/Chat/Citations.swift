@@ -97,10 +97,13 @@ struct SourceSelection: Identifiable, Hashable {
         if !paragraphIds.isEmpty {
             for passage in citation.passages {
                 for paragraph in passage.paragraphs where paragraphIds.contains(paragraph.id) {
-                    let chars = Array(passage.text)
-                    let start = max(0, min(paragraph.start, chars.count))
-                    let end = max(start, min(paragraph.end, chars.count))
-                    marked.append(.init(text: String(chars[start..<end]), page: passage.page, paragraphs: []))
+                    // The server's offsets count Unicode code points (Python string indexes).
+                    let scalars = Array(passage.text.unicodeScalars)
+                    let start = max(0, min(paragraph.start, scalars.count))
+                    let end = max(start, min(paragraph.end, scalars.count))
+                    var slice = String.UnicodeScalarView()
+                    slice.append(contentsOf: scalars[start..<end])
+                    marked.append(.init(text: String(slice), page: passage.page, paragraphs: []))
                 }
             }
         }

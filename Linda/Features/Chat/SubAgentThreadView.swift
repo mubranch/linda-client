@@ -7,9 +7,12 @@ struct SubAgentThreadView: View {
     @Environment(Look.self) private var look
     let thread: SubAgentThread
     let chat: ChatController
-    let back: () -> Void
+    /// Back to the list of sub-agents; nil for a chat opened beside the current one (split view).
+    let back: (() -> Void)?
 
-    @State private var composer = ComposerState()
+    /// The chat's own composer, as in the main column: what's typed survives the pane being rebuilt (a new chat
+    /// here moving to its saved page when its first message saves it).
+    private var composer: ComposerState { chat.composer }
     @State private var speech = SpeechPlayer()
     @State private var showingVoice = false
 
@@ -23,17 +26,14 @@ struct SubAgentThreadView: View {
             header
                 .background(Palette.canvas)
                 .zIndex(1)
-            ChatScrollView(messageCount: chat.path.count) {
-                ForEach(chat.path) { message in
-                    MessageRow(message: message, chat: chat, composer: composer, speech: speech)
-                        .id(message.id)
-                }
-            } bar: {
+            // The main chat's own transcript and column, so the thread reads like any chat.
+            ChatTranscript(chat: chat, composer: composer, speech: speech, scrollToEndToken: chat.path.count) {
                 VStack(spacing: 6) {
                     if let error = chat.lastError {
                         Text(error).font(.caption).foregroundStyle(.red)
                     }
-                    InlineChatBar(state: composer, chat: chat, placeholder: "Reply in thread", onVoice: { showingVoice = true })
+                    InlineChatBar(state: composer, chat: chat, placeholder: back == nil ? "Reply" : "Reply in thread",
+                          onVoice: { showingVoice = true })
                 }
                 .padding([.horizontal, .bottom])
                 .frame(maxWidth: .infinity)
@@ -44,13 +44,20 @@ struct SubAgentThreadView: View {
             .clipped()
         }
         .task {
-            composer.model = thread.modelId ?? app.selectedModelId
+            let picked = !composer.model.isEmpty
+            if !picked { composer.model = thread.modelId ?? app.selectedModelId }
             await chat.load()
-            if let last = chat.path.last(where: { !$0.isUser })?.model { composer.model = last }
+            if !picked, let last = chat.path.last(where: { !$0.isUser })?.model { composer.model = last }
         }
-        .task(id: thread.isRunning) {
-            // A background sub-agent saves its work as it goes: keep the thread current until it reports.
-            guard thread.isRunning else { await chat.load(); return }
+        .onChange(of: chat.handedBack, initial: true) { _, back in
+            guard let back else { return }
+            composer.restore(back.text, skills: app.skills)
+            composer.attachments += back.attachments
+            chat.handedBack = nil
+        }
+        .task(id: thread.isActive) {
+            // A sub-agent saves its work as it goes: keep the thread current until it's done.
+            guard thread.isActive else { await chat.load(); return }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
                 if chat.streamingMessageId == nil { await chat.load() }
@@ -63,19 +70,26 @@ struct SubAgentThreadView: View {
 
     private var header: some View {
         HStack(spacing: 6) {
-            Button(action: back) { Image(systemName: "chevron.left") }
-                .buttonStyle(IconButtonStyle())
-                .tip("All sub-agents")
-                .accessibilityLabel("Back to all sub-agents")
-                .keyboardShortcut("[", modifiers: .command)
-            SubAgentStatusIcon(status: thread.status)
+            if let back {
+                Button(action: back) { Image(systemName: "chevron.left") }
+                    .buttonStyle(IconButtonStyle())
+                    .tip("All sub-agents")
+                    .accessibilityLabel("Back to all sub-agents")
+                    .keyboardShortcut("[", modifiers: .command)
+                SubAgentStatusIcon(status: thread.status)
+            } else {
+                Color.clear.frame(width: 4, height: 1)
+            }
             Text(title)
                 .font(look.uiFont)
                 .foregroundStyle(Palette.secondaryText)
                 .lineLimit(1)
             Spacer(minLength: 8)
             Menu {
-                Button("Open as Chat", systemImage: "arrow.up.right.square") { app.selection = .chat(thread.id) }
+                if !thread.id.isEmpty {
+                    Button("Open as Chat", systemImage: "scope") { app.selection = .chat(thread.id) }
+                        .uiTestID("panel.openAsChat")
+                }
                 Button("Reload", systemImage: "arrow.clockwise") { Task { await chat.load() } }
                 Divider()
                 Button("Close Panel", systemImage: "xmark") { app.openSubAgents = nil }

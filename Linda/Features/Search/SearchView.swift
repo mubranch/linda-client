@@ -9,7 +9,7 @@ struct SearchView: View {
     @State private var searching = false
     @FocusState private var focused: Bool
 
-    private var shown: [ChatSummary] { query.isEmpty ? app.chats : results }
+    private var shown: [ChatSummary] { query.isEmpty ? app.recentChats : results }
 
     var body: some View {
         ScrollView {
@@ -33,7 +33,7 @@ struct SearchView: View {
                     ForEach(shown) { chat in
                         Button { app.selection = .chat(chat.id) } label: {
                             HStack(spacing: 12) {
-                                Text(chat.title).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
+                                Text(SkillMentions.readable(chat.title)).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
                                 Spacer(minLength: 12)
                                 Text(chat.updatedDate.relativeDescription)
                                     .font(look.captionFont).foregroundStyle(Palette.secondaryText)
@@ -61,12 +61,15 @@ struct SearchView: View {
         #endif
         .onAppear { focused = true }
         .task(id: query) {
-            guard !query.isEmpty else { results = []; return }
+            guard !query.isEmpty else { results = []; searching = false; return }
             searching = true
-            defer { searching = false }
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
-            results = (try? await app.api?.searchChats(query)) ?? []
+            let found = try? await app.api?.searchChats(query)
+            // A search replaced by a newer query must not clear its results or spinner.
+            guard !Task.isCancelled else { return }
+            results = found ?? []
+            searching = false
         }
     }
 }

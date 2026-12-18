@@ -50,8 +50,11 @@ final class Secrets {
         await refresh()
     }
 
+    /// Forgets the vault: the token, and every secret looked up from it, here and in iCloud Keychain
+    /// (the iPhone's copies too).
     func disconnect() {
         Keychain.delete(account: Self.tokenAccount)
+        Keychain.deleteAll(prefix: Self.cachePrefix)
         cache = [:]
         items = []
         status = .notSetUp
@@ -134,38 +137,95 @@ final class Secrets {
             throw APIError(status: 0, message: "Add a service-account token first.")
         }
         let config = try Self.configDirectory()
-        return try await Task.detached {
+        // The token goes only in the environment, never on the command line or to disk.
+        let environment = [
+            "OP_SERVICE_ACCOUNT_TOKEN": token,
+            "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "OP_CONFIG_DIR": config.path,
+            "OP_CACHE": "false",
+            // op's daemon makes its socket folder in TMPDIR; under the App Sandbox only the container's is writable.
+            "TMPDIR": NSTemporaryDirectory(),
+            "OP_BIOMETRIC_UNLOCK_ENABLED": "false",
+        ]
+        let result = try await Self.execute(URL(fileURLWithPath: path), args, environment: environment)
+        guard result.status == 0 else {
+            // op notes the custom config folder on every run; keep only the error.
+            let message = String(decoding: result.err, as: UTF8.self)
+                .split(separator: "\n").filter { !$0.hasPrefix("Using configuration") }.joined(separator: "\n")
+                .replacingOccurrences(of: #"^\[ERROR\] \S+ \S+ "#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw APIError(status: 0, message: message.isEmpty ? "op exited with status \(result.status)." : message)
+        }
+        return String(decoding: result.out, as: UTF8.self)
+    }
+
+    /// Runs a program and collects its output without blocking a thread of the cooperative pool. Both pipes are
+    /// read at once (so a chatty stderr can't stall it), and a run past `timeout` seconds is terminated with an error.
+    nonisolated static func execute(_ executable: URL, _ args: [String], environment: [String: String]? = nil,
+                                    timeout: TimeInterval = 20) async throws -> (status: Int32, out: Data, err: Data) {
+        nonisolated final class Run: @unchecked Sendable {
+            let lock = NSLock()
             let process = Process()
-            process.executableURL = URL(fileURLWithPath: path)
-            process.arguments = args
-            // The token goes only in the environment, never on the command line or to disk.
-            process.environment = [
-                "OP_SERVICE_ACCOUNT_TOKEN": token,
-                "HOME": FileManager.default.homeDirectoryForCurrentUser.path,
-                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-                "OP_CONFIG_DIR": config.path,
-                "OP_CACHE": "false",
-                // op's daemon makes its socket folder in TMPDIR; under the App Sandbox only the container's is writable.
-                "TMPDIR": NSTemporaryDirectory(),
-                "OP_BIOMETRIC_UNLOCK_ENABLED": "false",
-            ]
-            let out = Pipe(), err = Pipe()
-            process.standardOutput = out
-            process.standardError = err
-            try process.run()
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            let errData = err.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            guard process.terminationStatus == 0 else {
-                // op notes the custom config folder on every run; keep only the error.
-                let message = String(decoding: errData, as: UTF8.self)
-                    .split(separator: "\n").filter { !$0.hasPrefix("Using configuration") }.joined(separator: "\n")
-                    .replacingOccurrences(of: #"^\[ERROR\] \S+ \S+ "#, with: "", options: .regularExpression)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                throw APIError(status: 0, message: message.isEmpty ? "op exited with status \(process.terminationStatus)." : message)
+            var out = Data(), err = Data()
+            var continuation: CheckedContinuation<Int32, any Error>?
+            /// Resumes the caller once; later calls do nothing.
+            func resume(_ result: Result<Int32, any Error>) {
+                lock.withLock {
+                    let c = continuation
+                    continuation = nil
+                    return c
+                }?.resume(with: result)
             }
-            return String(decoding: data, as: UTF8.self)
-        }.value
+        }
+        let run = Run()
+        run.process.executableURL = executable
+        run.process.arguments = args
+        if let environment { run.process.environment = environment }
+        let outPipe = Pipe(), errPipe = Pipe()
+        run.process.standardOutput = outPipe
+        run.process.standardError = errPipe
+        let readers = DispatchGroup()
+        readers.enter()
+        readers.enter()
+
+        let status = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, any Error>) in
+                run.lock.withLock { run.continuation = continuation }
+                if Task.isCancelled { run.resume(.failure(CancellationError())); return }
+                run.process.terminationHandler = { process in
+                    let status = process.terminationStatus
+                    readers.notify(queue: .global()) { run.resume(.success(status)) }
+                }
+                do {
+                    try run.process.run()
+                } catch {
+                    readers.leave()
+                    readers.leave()
+                    run.resume(.failure(error))
+                    return
+                }
+                DispatchQueue.global().async {
+                    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    run.lock.withLock { run.out = data }
+                    readers.leave()
+                }
+                DispatchQueue.global().async {
+                    let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+                    run.lock.withLock { run.err = data }
+                    readers.leave()
+                }
+                DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                    guard run.process.isRunning else { return }
+                    run.process.terminate()
+                    run.resume(.failure(APIError(status: 0, message: "\(executable.lastPathComponent) didn't answer within \(Int(timeout)) seconds.")))
+                }
+            }
+        } onCancel: {
+            if run.process.isRunning { run.process.terminate() }
+            run.resume(.failure(CancellationError()))
+        }
+        return run.lock.withLock { (status, run.out, run.err) }
     }
     #endif
 }

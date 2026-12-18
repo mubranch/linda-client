@@ -1,6 +1,27 @@
 import AVFoundation
 import Foundation
 
+#if os(iOS)
+/// Counts Linda's users of the shared audio session, so it's deactivated (letting other apps' audio resume)
+/// only when the last recorder or player is done with it.
+enum AudioSessionUse {
+    private static var users = 0
+
+    static func acquire(options: AVAudioSession.CategoryOptions) throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.playAndRecord, mode: .default, options: options)
+        try session.setActive(true)
+        users += 1
+    }
+
+    static func release() {
+        users = max(0, users - 1)
+        guard users == 0 else { return }
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+#endif
+
 /// Records the microphone to an .m4a file for Open WebUI's speech-to-text.
 @Observable
 final class AudioRecorder: NSObject {
@@ -15,16 +36,27 @@ final class AudioRecorder: NSObject {
     var stopsOnSilence = false
     private var heardSpeech = false
     private var quietSince: Date?
+    private var holdsSession = false
 
     func start() async throws {
         guard await Self.requestPermission() else {
             throw APIError(status: 0, message: "Linda needs microphone access. Turn it on in Settings.")
         }
+        // A second start replaces the first recording instead of leaking it and its meter task.
+        if let previous = stop() { try? FileManager.default.removeItem(at: previous) }
         #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothHFP])
-        try session.setActive(true)
+        try AudioSessionUse.acquire(options: [.defaultToSpeaker, .allowBluetoothHFP])
+        holdsSession = true
         #endif
+        do {
+            try startRecorder()
+        } catch {
+            releaseSession()
+            throw error
+        }
+    }
+
+    private func startRecorder() throws {
         let url = FileManager.default.temporaryDirectory.appending(path: "linda-\(UUID().uuidString).m4a")
         let settings: [String: Any] = [
             AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
@@ -34,7 +66,10 @@ final class AudioRecorder: NSObject {
         ]
         let recorder = try AVAudioRecorder(url: url, settings: settings)
         recorder.isMeteringEnabled = true
-        recorder.record()
+        guard recorder.record() else {
+            try? FileManager.default.removeItem(at: url)
+            throw APIError(status: 0, message: "Linda couldn't start recording.")
+        }
         self.recorder = recorder
         isRecording = true
         heardSpeech = false
@@ -42,7 +77,8 @@ final class AudioRecorder: NSObject {
         meterTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(80))
-                self?.updateMeter()
+                guard let self else { return }
+                self.updateMeter()
             }
         }
     }
@@ -66,12 +102,20 @@ final class AudioRecorder: NSObject {
     func stop() -> URL? {
         meterTask?.cancel()
         meterTask = nil
+        releaseSession()
         guard let recorder else { return nil }
         recorder.stop()
         self.recorder = nil
         isRecording = false
         level = 0
         return recorder.url
+    }
+
+    private func releaseSession() {
+        #if os(iOS)
+        if holdsSession { AudioSessionUse.release() }
+        #endif
+        holdsSession = false
     }
 
     static func requestPermission() async -> Bool {
@@ -93,11 +137,12 @@ final class SpeechPlayer: NSObject, AVAudioPlayerDelegate {
     private(set) var speakingId: String?
     private var player: AVAudioPlayer?
     private var finished: CheckedContinuation<Void, Never>?
+    private var holdsSession = false
 
     var isSpeaking: Bool { speakingId != nil }
 
     /// Speaks text and returns when playback ends or is stopped.
-    func speak(_ text: String, id: String, api: APIClient, voice: String?) async throws {
+    func speak(_ text: String, id: String, api: APIClient, voice: String?, rate: Double = 1) async throws {
         stop()
         speakingId = id
         let spoken = Self.plainText(text)
@@ -105,17 +150,35 @@ final class SpeechPlayer: NSObject, AVAudioPlayerDelegate {
         do {
             let data = try await api.speech(spoken, voice: voice)
             guard speakingId == id else { return }
+            try Task.checkCancellation()
             #if os(iOS)
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-            try AVAudioSession.sharedInstance().setActive(true)
+            try AudioSessionUse.acquire(options: [.defaultToSpeaker])
+            holdsSession = true
             #endif
             let player = try AVAudioPlayer(data: data)
             player.delegate = self
+            if rate != 1 {
+                player.enableRate = true
+                player.rate = Float(min(max(rate, 0.5), 2))
+            }
             self.player = player
-            player.play()
-            await withCheckedContinuation { finished = $0 }
+            guard player.play() else { throw APIError(status: 0, message: "Linda couldn't play the speech.") }
+            let playing = ObjectIdentifier(player)
+            #if os(iOS)
+            // A call or another app's audio pauses the player without telling its delegate: stop instead of waiting forever.
+            let observer = NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+                guard (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt) == AVAudioSession.InterruptionType.began.rawValue else { return }
+                MainActor.assumeIsolated { self?.finish(playing) }
+            }
+            defer { NotificationCenter.default.removeObserver(observer) }
+            #endif
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { finished = $0 }
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.finish(playing) }
+            }
         } catch {
-            speakingId = nil
+            if speakingId == id { stop() }
             throw error
         }
     }
@@ -126,15 +189,26 @@ final class SpeechPlayer: NSObject, AVAudioPlayerDelegate {
         speakingId = nil
         finished?.resume()
         finished = nil
+        #if os(iOS)
+        if holdsSession { AudioSessionUse.release() }
+        #endif
+        holdsSession = false
+    }
+
+    /// Ends playback if `playing` is still the current player (a late event from an earlier one is ignored).
+    private func finish(_ playing: ObjectIdentifier) {
+        guard let player, ObjectIdentifier(player) == playing else { return }
+        stop()
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in
-            self.player = nil
-            self.speakingId = nil
-            self.finished?.resume()
-            self.finished = nil
-        }
+        let playing = ObjectIdentifier(player)
+        Task { @MainActor in self.finish(playing) }
+    }
+
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let playing = ObjectIdentifier(player)
+        Task { @MainActor in self.finish(playing) }
     }
 
     /// Drops Markdown and code so replies read naturally.

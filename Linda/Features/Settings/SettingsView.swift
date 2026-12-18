@@ -9,11 +9,22 @@ extension SettingsPane {
         case .general: "General"
         case .appearance: "Appearance"
         case .reader: "Reader"
+        case .slides: "Slides"
+        case .docs: "Docs"
+        case .personalization: "Personalization"
         case .voice: "Voice"
+        case .notifications: "Notifications"
+        case .quickAsk: "Quick Ask"
         case .models: "Models"
+        case .prompts: "Prompts"
+        case .skills: "Skills"
+        case .tools: "Tools"
+        case .functions: "Functions"
+        case .integrations: "Integrations"
         case .subagents: "Sub-agents"
         case .authoring: "Model authoring"
         case .archived: "Archived chats"
+        case .data: "Data controls"
         }
     }
     var icon: String {
@@ -24,34 +35,85 @@ extension SettingsPane {
         case .general: "gearshape"
         case .appearance: "paintpalette"
         case .reader: "doc.plaintext"
+        case .slides: "rectangle.on.rectangle.angled"
+        case .docs: "doc.richtext"
+        case .personalization: "sparkles"
         case .voice: "waveform"
+        case .notifications: "bell"
+        case .quickAsk: "bolt"
         case .models: "cpu"
-        case .subagents: "person.2"
+        case .prompts: "text.bubble"
+        case .skills: "wand.and.stars"
+        case .tools: "wrench.and.screwdriver"
+        case .functions: "function"
+        case .integrations: "server.rack"
+        case .subagents: "text.append"
         case .authoring: "lock.shield"
         case .archived: "archivebox"
+        case .data: "externaldrive"
         }
     }
     /// Words a search in the settings nav matches.
     var keywords: String {
         switch self {
-        case .account: "account name email role log out sign out"
+        case .account: "account profile name bio gender birth date email role password api key log out sign out"
         case .server: "server address url open webui version connection live updates admin"
         case .secrets: "secrets 1password vault service account token api key op password"
-        case .general: "general default model send return code interpreter"
+        case .general: "general default model send return code interpreter title tags follow-up suggestions web search copy clipboard"
         case .appearance: "appearance theme dark light mode accent color font serif text size width spacing bubbles greeting"
         case .reader: "reader view theme sepia font zoom text size summarize article"
-        case .voice: "voice speech read aloud"
-        case .models: "models context window length size tokens num_ctx"
+        case .slides: "slides slide deck presentation themes theme default colors fonts brand palette"
+        case .docs: "docs documents document report page themes theme default colors fonts house style"
+        case .personalization: "personalization system prompt instructions custom memory memories remember"
+        case .voice: "voice audio speech read aloud language dictation transcription playback speed auto-send"
+        case .notifications: "notifications notify alert sound reply finished"
+        case .quickAsk: "quick ask floating bar shortcut screenshot model folder"
+        case .models: "models context window length size tokens num_ctx parameters temperature top_p top_k max tokens seed stop penalty function calling advanced"
+        case .prompts: "workspace prompts slash commands / templates"
+        case .skills: "workspace skills $ skill.md instructions manage"
+        case .tools: "workspace tools plugins install community discover valves python"
+        case .functions: "admin functions plugins pipe filter action install community discover valves"
+        case .integrations: "admin integrations tool servers mcp openapi external tools connections"
         case .subagents: "sub-agents subagents delegate delegation routing models parallel background admin"
         case .authoring: "model authoring create tool skill manage model builtin security admin workspace"
-        case .archived: "archived chats restore delete"
+        case .archived: "archived chats restore unarchive delete"
+        case .data: "data controls export import archive all delete all shared links files uploads"
         }
     }
-    static let groups: [[SettingsPane]] = [[.account, .server, .secrets], [.general, .appearance, .reader, .voice, .models], [.subagents, .authoring], [.archived]]
+    /// As Open WebUI lays them out: the user's settings, then the Workspace's Prompts, Skills and Tools, then the
+    /// Admin Panel's Functions and settings (Integrations' tool servers, Sub-agents, model authoring), then data.
+    static let groups: [[SettingsPane]] = [[.account, .server, .secrets],
+                                           [.general, .appearance, .personalization, .reader, .slides, .docs, .voice, .notifications, .quickAsk, .models],
+                                           [.prompts, .skills, .tools],
+                                           [.functions, .integrations, .subagents, .authoring], [.archived, .data]]
 
-    /// Panes this user can open: server settings like Sub-agents are for admins.
+    /// Admin Panel panes: only for admins, as in Open WebUI.
+    static let adminOnly: Set<SettingsPane> = [.functions, .integrations, .subagents, .authoring]
+
+    /// Panes this user can open.
     static func groups(isAdmin: Bool) -> [[SettingsPane]] {
-        groups.map { $0.filter { isAdmin || ($0 != .subagents && $0 != .authoring) } }.filter { !$0.isEmpty }
+        groups.map { $0.filter { (isAdmin || !adminOnly.contains($0)) && $0.onThisPlatform } }.filter { !$0.isEmpty }
+    }
+
+    /// Quick Ask is the Mac's floating bar; iPhone has none.
+    var onThisPlatform: Bool {
+        #if os(macOS)
+        true
+        #else
+        self != .quickAsk
+        #endif
+    }
+
+    /// The plugins or workspace list this pane shows, if it's one.
+    var pluginsFilter: PluginsView.Filter? {
+        switch self {
+        case .prompts: .prompts
+        case .skills: .skills
+        case .tools: .tools
+        case .functions: .functions
+        case .integrations: .servers
+        default: nil
+        }
     }
 }
 
@@ -65,30 +127,37 @@ struct SettingsView: View {
     var body: some View {
         #if os(macOS)
         VStack(spacing: 0) {
-            HStack {
-                Text("Settings").font(Look.font(Look.baseUISize + 1, weight: 500)).foregroundStyle(Palette.text)
-                Spacer()
-                Button { dismiss() } label: { Image(systemName: "xmark") }
-                    .buttonStyle(IconButtonStyle()).keyboardShortcut(.cancelAction)
-                    .accessibilityLabel("Close").tip("Close", shortcut: "esc")
-            }
-            .padding(.horizontal, 18).frame(height: 50)
+            SheetHeader(title: "Settings", id: "settings") { dismiss() }
             Divider()
             HStack(spacing: 0) {
                 nav.frame(width: 220)
                 Divider()
                 ScrollView {
+                    if let error = app.userSettings.lastError {
+                        SettingsNotice(text: error) { app.userSettings.lastError = nil }
+                            .padding(.horizontal, 18).padding(.top, 14)
+                    }
                     pane(app.settingsPane)
+                        .uiTestContainer("settings.pane.\(app.settingsPane.rawValue)")
                         .padding(.horizontal, 18).padding(.vertical, 14)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .id(app.settingsPane)
             }
         }
-        .frame(width: 900, height: 640)
+        // As tall as the window allows up to what shows most panes and the whole nav without scrolling; the nav
+        // and the pane scroll inside it when it's shorter.
+        .frame(width: 900)
+        .frame(minHeight: 480, idealHeight: 760, maxHeight: 760)
         .background(Palette.canvas)
         #else
         List {
+            if let error = app.userSettings.lastError {
+                Section {
+                    SettingsNotice(text: error) { app.userSettings.lastError = nil }
+                        .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
+                }
+            }
             ForEach(SettingsPane.groups(isAdmin: app.user?.role == "admin"), id: \.self) { group in
                 Section {
                     ForEach(group) { pane in
@@ -114,43 +183,70 @@ struct SettingsView: View {
         case .general: GeneralSettings()
         case .appearance: AppearanceSettings()
         case .reader: ReaderSettings()
+        case .slides: SlideSettings()
+        case .docs: DocSettings()
+        case .personalization: PersonalizationSettings()
         case .voice: VoiceSettings()
+        case .notifications: NotificationSettings()
+        case .quickAsk:
+            #if os(macOS)
+            QuickAskSettings()
+            #else
+            EmptyView()
+            #endif
         case .models: ModelSettings()
         case .subagents: SubAgentSettings()
         case .authoring: AuthoringSettings()
+        case .prompts, .skills, .tools, .functions, .integrations: PluginsView(filter: pane.pluginsFilter!)
         case .archived: ArchivedChatsView()
+        case .data: DataSettings()
         }
     }
 
     #if os(macOS)
+    /// The search field over the panes' list, which scrolls inside the sheet when it's taller than the sheet
+    /// (an admin's 24 panes are), with the pane that's open scrolled into view.
     private var nav: some View {
         @Bindable var app = app
         return VStack(alignment: .leading, spacing: 0) {
-            PageSearchField(text: $query).padding(.bottom, 12)
-            ForEach(Array(filteredGroups.enumerated()), id: \.offset) { index, group in
-                if index > 0 { Divider().padding(.horizontal, 10).padding(.vertical, 8) }
-                ForEach(group) { pane in
-                    Button { app.settingsPane = pane } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: pane.icon).fontWeight(.light).frame(width: 18)
-                            Text(pane.title)
-                            Spacer()
+            PageSearchField(text: $query).padding([.horizontal, .top], 16).padding(.bottom, 8)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(filteredGroups.enumerated()), id: \.offset) { index, group in
+                            if index > 0 { Divider().padding(.horizontal, 10).padding(.vertical, 8) }
+                            ForEach(group) { pane in
+                                navRow(pane).id(pane)
+                            }
                         }
-                        .font(look.uiFont)
-                        .foregroundStyle(Palette.text)
-                        .padding(.horizontal, 10)
-                        .frame(height: 34)
-                        .background(app.settingsPane == pane ? Palette.selection.opacity(0.7) : .clear,
-                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(HoverButtonStyle(inset: 0, cornerRadius: 8))
-                    .accessibilityAddTraits(app.settingsPane == pane ? .isSelected : [])
+                    .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 16)
                 }
+                .scrollIndicators(.automatic)
+                .onAppear { proxy.scrollTo(app.settingsPane, anchor: .center) }
+                .onChange(of: app.settingsPane) { _, pane in withAnimation { proxy.scrollTo(pane) } }
             }
-            Spacer()
         }
-        .padding(16)
+    }
+
+    private func navRow(_ pane: SettingsPane) -> some View {
+        Button { app.settingsPane = pane } label: {
+            HStack(spacing: 12) {
+                Image(systemName: pane.icon).fontWeight(.light).frame(width: 18)
+                Text(pane.title)
+                Spacer()
+            }
+            .font(look.uiFont)
+            .foregroundStyle(Palette.text)
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(app.settingsPane == pane ? Palette.selection.opacity(0.7) : .clear,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HoverButtonStyle(inset: 0, cornerRadius: 8))
+        .accessibilityAddTraits(app.settingsPane == pane ? .isSelected : [])
+        .uiTestID("settings.nav.\(pane.rawValue)")
     }
 
     private var filteredGroups: [[SettingsPane]] {
@@ -247,17 +343,47 @@ struct SettingRow<Control: View>: View {
     }
 }
 
-/// The light gray "Edit" style button used on the right of rows.
+/// The light gray "Edit" style button used on the right of rows; darker on hover and press.
 struct SettingButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { SettingButtonBody(configuration: configuration) }
+
+    private struct SettingButtonBody: View {
+        @Environment(Look.self) private var look
+        @Environment(\.isEnabled) private var isEnabled
+        let configuration: Configuration
+        @State private var hovering = false
+
+        var body: some View {
+            configuration.label
+                .font(look.uiFont)
+                .foregroundStyle(configuration.role == .destructive ? Color.red : Palette.text)
+                .opacity(isEnabled ? 1 : 0.45)
+                .padding(.horizontal, 12).frame(height: 30)
+                .background(configuration.isPressed ? Palette.text.opacity(0.12) : hovering ? PageMetrics.cardHover : PageMetrics.cardFill,
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+                .onHover { hovering = isEnabled && $0 }
+                .animation(.easeOut(duration: 0.12), value: hovering)
+        }
+    }
+}
+
+/// A dismissible line of text above a pane, for a setting that couldn't be saved.
+struct SettingsNotice: View {
     @Environment(Look.self) private var look
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(look.uiFont)
-            .foregroundStyle(configuration.role == .destructive ? Color.red : Palette.text)
-            .padding(.horizontal, 12).frame(height: 30)
-            .background(configuration.isPressed ? PageMetrics.cardHover : PageMetrics.cardFill,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(Rectangle())
+    let text: String
+    var dismiss: () -> Void
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+            Text(text).font(look.uiFont).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button { dismiss() } label: { Image(systemName: "xmark") }
+                .buttonStyle(HoverButtonStyle()).foregroundStyle(Palette.secondaryText)
+                .accessibilityLabel("Dismiss").tip("Dismiss")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
 
@@ -266,9 +392,11 @@ struct SettingButtonStyle: ButtonStyle {
 private struct GeneralSettings: View {
     @Environment(AppModel.self) private var app
     @AppStorage("menubar.enabled") private var menuBarItem = true
+    @AppStorage("documents.enabled") private var documents = true
 
     var body: some View {
         @Bindable var app = app
+        @Bindable var prefs = app.userSettings
         SettingsPage {
             SettingsGroup("Chats") {
                 SettingRow("Default model", detail: "Used for new chats.") {
@@ -276,17 +404,40 @@ private struct GeneralSettings: View {
                 }
                 #if os(macOS)
                 SettingRow("Send with Return", detail: "Press Shift-Return for a new line.") {
-                    Toggle("Send with Return", isOn: $app.sendWithReturn).labelsHidden().toggleStyle(.accentSwitch)
+                    Toggle("Send with Return", isOn: $app.sendWithReturn).labelsHidden().toggleStyle(.switch)
                 }
                 #endif
                 SettingRow("Code interpreter", detail: "Turn it on for new chats by default.") {
-                    Toggle("Code interpreter", isOn: $app.codeInterpreterDefault).labelsHidden().toggleStyle(.accentSwitch)
+                    Toggle("Code interpreter", isOn: $app.codeInterpreterDefault).labelsHidden().toggleStyle(.switch)
+                }
+                if app.webSearchAvailable {
+                    SettingRow("Web search", tag: "Server", detail: "Turn web search on for new chats by default.") {
+                        Toggle("Web search", isOn: $prefs.webSearchByDefault).labelsHidden().toggleStyle(.switch)
+                    }
+                }
+                SettingRow("Documents and slides", detail: "Let the model write documents and slide decks that open beside the chat.") {
+                    Toggle("Documents and slides", isOn: $documents).labelsHidden().toggleStyle(.switch)
+                        .onChange(of: documents) { _, on in if on { Task { await app.reloadTools() } } }
+                }
+                SettingRow("Auto-copy replies", detail: "Copy each finished reply to the clipboard.") {
+                    Toggle("Auto-copy replies", isOn: $prefs.responseAutoCopy).labelsHidden().toggleStyle(.switch)
+                }
+            }
+            SettingsGroup("Generated for you") {
+                SettingRow("Chat titles", tag: "Server", detail: "Name new chats from their first messages.") {
+                    Toggle("Chat titles", isOn: $prefs.titleAuto).labelsHidden().toggleStyle(.switch)
+                }
+                SettingRow("Tags", tag: "Server", detail: "Tag new chats by topic.") {
+                    Toggle("Tags", isOn: $prefs.autoTags).labelsHidden().toggleStyle(.switch)
+                }
+                SettingRow("Follow-up suggestions", tag: "Server", detail: "Suggest questions to ask next under the latest reply.") {
+                    Toggle("Follow-up suggestions", isOn: $prefs.autoFollowUps).labelsHidden().toggleStyle(.switch)
                 }
             }
             #if os(macOS)
             SettingsGroup("Screenshot and ask") {
                 SettingRow("Menu bar item", detail: "Ask about part of your screen from anywhere. Shortcut: \(QuickAsk.shortcut). The first capture asks for Screen Recording permission.") {
-                    Toggle("Menu bar item", isOn: $menuBarItem).labelsHidden().toggleStyle(.accentSwitch)
+                    Toggle("Menu bar item", isOn: $menuBarItem).labelsHidden().toggleStyle(.switch)
                         .onChange(of: menuBarItem) { _, on in QuickAsk.shared.setMenuBarItem(on) }
                 }
             }
@@ -380,16 +531,16 @@ private struct AppearanceSettings: View {
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
                 }
                 SettingRow("Message bubbles", detail: "Show your messages in bubbles.") {
-                    Toggle("Message bubbles", isOn: $look.userBubbles).labelsHidden().toggleStyle(.accentSwitch)
+                    Toggle("Message bubbles", isOn: $look.userBubbles).labelsHidden().toggleStyle(.switch)
                 }
                 SettingRow("Greeting icon", detail: "Show an icon next to the greeting.") {
-                    Toggle("Greeting icon", isOn: $look.showGreetingIcon).labelsHidden().toggleStyle(.accentSwitch)
+                    Toggle("Greeting icon", isOn: $look.showGreetingIcon).labelsHidden().toggleStyle(.switch)
                 }
                 SettingRow("Collapse intermediate steps", detail: "Fold thinking and tool calls into one line above the answer.") {
-                    Toggle("Collapse intermediate steps", isOn: $look.collapseSteps).labelsHidden().toggleStyle(.accentSwitch)
+                    Toggle("Collapse intermediate steps", isOn: $look.collapseSteps).labelsHidden().toggleStyle(.switch)
                 }
                 SettingRow("Always expand details", detail: "Open thinking and tool details by default.") {
-                    Toggle("Always expand details", isOn: $look.expandDetails).labelsHidden().toggleStyle(.accentSwitch)
+                    Toggle("Always expand details", isOn: $look.expandDetails).labelsHidden().toggleStyle(.switch)
                 }
                 SettingRow("Restore defaults", detail: "Put every appearance setting back.") {
                     Button("Restore") { look.reset(); app.appearance = "system" }.buttonStyle(SettingButtonStyle())
@@ -429,38 +580,50 @@ private struct AppearancePreview: View {
 
 private struct VoiceSettings: View {
     @Environment(AppModel.self) private var app
+    @State private var voices: [(id: String, name: String)] = []
 
     var body: some View {
         @Bindable var app = app
+        @Bindable var prefs = app.userSettings
         SettingsPage {
-            SettingsGroup("Voice") {
-                SettingRow("Voice", tag: "Server", detail: "Uses your Open WebUI server's speech. Leave empty for the server default.") {
-                    TextField("Voice", text: $app.voice, prompt: Text("Server default"))
-                        .textFieldStyle(.roundedBorder).frame(width: 200).labelsHidden()
+            SettingsGroup("Reading aloud") {
+                SettingRow("Voice", tag: "Server", detail: "Uses your Open WebUI server's speech.") {
+                    if voices.isEmpty {
+                        TextField("Voice", text: $app.voice, prompt: Text("Server default"))
+                            .textFieldStyle(.roundedBorder).frame(width: 200).labelsHidden()
+                    } else {
+                        Picker("Voice", selection: $app.voice) {
+                            Text("Server default").tag("")
+                            if !app.voice.isEmpty, !voices.contains(where: { $0.id == app.voice }) {
+                                Text(app.voice).tag(app.voice)
+                            }
+                            ForEach(voices, id: \.id) { Text($0.name).tag($0.id) }
+                        }
+                        .labelsHidden().frame(maxWidth: 220)
+                    }
                 }
-                SettingRow("Read replies aloud", detail: "Speak each new reply automatically.") {
-                    Toggle("Read replies aloud", isOn: $app.autoReadReplies).labelsHidden().toggleStyle(.accentSwitch)
+                SettingRow("Speed", detail: "How fast replies are read.") {
+                    HStack(spacing: 10) {
+                        Slider(value: $prefs.playbackRate, in: 0.5...2, step: 0.25).frame(width: 160)
+                        Text(prefs.playbackRate.formatted(.number.precision(.fractionLength(0...2))) + "×")
+                            .monospacedDigit().foregroundStyle(Palette.secondaryText).frame(width: 40, alignment: .trailing)
+                    }
+                }
+                SettingRow("Read replies aloud", tag: "Server", detail: "Speak each new reply automatically.") {
+                    Toggle("Read replies aloud", isOn: $app.autoReadReplies).labelsHidden().toggleStyle(.switch)
+                }
+            }
+            SettingsGroup("Dictation") {
+                SettingRow("Language", tag: "Server", detail: "The language you speak, as a code such as en or de. Leave empty to detect it.") {
+                    TextField("Language", text: $prefs.speechLanguage, prompt: Text("Detect"))
+                        .textFieldStyle(.roundedBorder).frame(width: 120).labelsHidden()
+                }
+                SettingRow("Send after dictation", tag: "Server", detail: "Send your message as soon as it's transcribed.") {
+                    Toggle("Send after dictation", isOn: $prefs.speechAutoSend).labelsHidden().toggleStyle(.switch)
                 }
             }
         }
-    }
-}
-
-private struct AccountSettings: View {
-    @Environment(AppModel.self) private var app
-
-    var body: some View {
-        SettingsPage {
-            SettingsGroup("Account") {
-                SettingRow("Name") { value(app.user?.name) }
-                SettingRow("Email") { value(app.user?.email) }
-                SettingRow("Role") { value(app.user?.role.capitalized) }
-                SettingRow("Log out", detail: "Sign out of this server on this device.") {
-                    Button("Log out", role: .destructive) { Task { await app.signOut() } }
-                        .buttonStyle(SettingButtonStyle())
-                }
-            }
-        }
+        .task { voices = (try? await app.api?.voices()) ?? [] }
     }
 }
 
@@ -503,7 +666,7 @@ private extension ServerSettings {
     }
 }
 
-private func value(_ text: String?) -> some View {
+func value(_ text: String?) -> some View {
     Text(text ?? "–").foregroundStyle(Palette.secondaryText).textSelection(.enabled).lineLimit(1)
 }
 
@@ -634,11 +797,21 @@ private struct SecretsSettings: View {
 private struct ArchivedChatsView: View {
     @Environment(AppModel.self) private var app
     @State private var chats: [ChatSummary] = []
+    @State private var error: String?
 
     var body: some View {
         SettingsPage {
+            if let error {
+                SettingsNotice(text: error) { self.error = nil }
+            }
             SettingsGroup("Archived chats") {
-                if chats.isEmpty {
+                if chats.count > 1 {
+                    SettingRow("Restore all", detail: "Move every archived chat back to Recents.") {
+                        Button("Restore All") { Task { await restoreAll() } }
+                            .buttonStyle(SettingButtonStyle())
+                    }
+                }
+                if chats.isEmpty, error == nil {
                     SettingRow("No archived chats", detail: "Chats you archive appear here.") { EmptyView() }
                 }
                 ForEach(chats) { chat in
@@ -657,6 +830,23 @@ private struct ArchivedChatsView: View {
     }
 
     private func load() async {
-        chats = (try? await app.api?.archivedChats()) ?? []
+        // A failed load says so, rather than showing "No archived chats" as if they were gone.
+        do {
+            chats = try await app.api?.archivedChats() ?? []
+            error = nil
+        } catch {
+            if !ErrorText.isCancellation(error.localizedDescription) { self.error = error.localizedDescription }
+        }
+    }
+
+    private func restoreAll() async {
+        do {
+            try await app.api?.unarchiveAllChats()
+            error = nil
+        } catch {
+            self.error = error.localizedDescription
+        }
+        await load()
+        await app.reloadChats()
     }
 }

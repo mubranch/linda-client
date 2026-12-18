@@ -13,17 +13,54 @@ final class ComposerState {
     var text = ""
     var attachments: [Attachment] = []
     var model = ""
+    /// Models picked beside `model` (the model menu's checkboxes): each answers, side by side.
+    var also: [String] = []
     var codeInterpreter = false
     /// Set while editing an earlier question (sends as a new branch).
     var editing: ChatMessage?
     /// Text picked from a reply with Reply; it goes out as a quote above the message.
     var quote: String?
+    /// Skills picked with `$` or `/`, shown as chips above the text; they go out as `<$id|Name>` ahead of it.
+    var mentions: [SkillMention] = []
+    /// Whether the text field has the focus, and when a bar holding it went away: the bar that replaces
+    /// it (a new chat's large bar giving way to the one under the conversation, or the page reopening as
+    /// the saved chat) takes the focus over, so what's typed right after Send lands in the field.
+    var isFocused = false
+    var focusLeftAt: Date?
 
-    /// The message to send: the quote, if any, as a Markdown block quote above what was typed.
+    /// Whether a bar appearing now should take the focus.
+    var focusHandedOver: Bool {
+        isFocused || focusLeftAt.map { Date().timeIntervalSince($0) < 1 } == true
+    }
+
+    /// Whether there's anything to send: typed text, or skill mentions on their own.
+    var hasContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !mentions.isEmpty
+    }
+
+    /// What was typed with the mentions' tokens ahead of it.
+    var mentionedText: String { SkillMentions.outgoing(text, mentions: mentions) }
+
+    /// The message to send: the quote, if any, as a Markdown block quote above the mentions and what was typed.
     var outgoingText: String {
-        guard let quote, !quote.isEmpty else { return text }
+        guard let quote, !quote.isEmpty else { return mentionedText }
         let quoted = quote.split(separator: "\n", omittingEmptySubsequences: false).map { "> \($0)" }.joined(separator: "\n")
-        return quoted + "\n\n" + text
+        return quoted + "\n\n" + mentionedText
+    }
+
+    /// Puts a saved message back in the composer: its mention tokens become chips, the rest is the text.
+    func load(_ content: String, skills: [SkillItem]) {
+        let parts = SkillMentions.extract(content, skills: skills)
+        text = parts.text
+        mentions = parts.mentions
+    }
+
+    /// Hands a message back to the composer after what is being typed, as Open WebUI's draftPrompt does.
+    func restore(_ content: String, skills: [SkillItem]) {
+        let parts = SkillMentions.extract(content, skills: skills)
+        let draft = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        text = draft.isEmpty ? parts.text : text.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression) + "\n\n" + parts.text
+        mentions += parts.mentions.filter { new in !mentions.contains(new) }
     }
 }
 
@@ -52,16 +89,57 @@ struct ChatBar: View {
     @State private var valvesTarget: ValvesTarget?
     @State private var recorder = AudioRecorder()
     @State private var transcribing = false
+    @State private var slashMenu = SlashCommandMenu()
+    #if os(iOS)
+    /// Whether the text field is first responder; `ComposerTextView` keeps it and UIKit in step.
+    @State private var focused = false
+    #else
     @FocusState private var focused: Bool
+    #endif
 
     var body: some View {
-        Group {
-            switch style {
-            case .inline:
-                inlineBody
-            case .large:
-                largeBody
+        // One layout for both styles, with the text field always in the same place: a new chat's large bar
+        // turning into the one under the conversation keeps the same field, its focus and what's typed,
+        // so a second message typed straight after the first Send isn't lost in the swap.
+        VStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 10) {
+                header
+                HStack(alignment: .bottom) {
+                    if style == .inline {
+                        addMenu
+                    }
+                    textField(placeholder: style == .inline ? placeholder : "How can I help you today?")
+                        .lineLimit(style == .inline ? 1...6 : 2...6)
+                    if style == .inline {
+                        micButton
+                        toolsButton
+                        sendButtons
+                    }
+                }
+                if style == .large {
+                    HStack {
+                        addMenu
+                        Spacer()
+                        micButton
+                        toolsButton
+                        sendButtons
+                    }
+                }
             }
+            .padding(8)
+            .glassPanel(cornerRadius: 15)
+            // A visible 1 pt edge, as in the reference app.
+            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
+            .slashCommandMenu(slashMenu, text: $state.text, mentions: $state.mentions, focus: Binding(get: { focused }, set: { focused = $0 }))
+
+            // The row under the box: the chat's machine on the left, the model on the right, as in the reference.
+            HStack {
+                if app.machinesAvailable { MachinePicker(chat: chat) }
+                Spacer(minLength: 8)
+                pickers
+            }
+            .lineLimit(1)
+            .padding(.horizontal, 8)
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { urls.forEach(upload) }
@@ -79,91 +157,56 @@ struct ChatBar: View {
             }
             return true
         }
+        .onAppear { if state.focusHandedOver { refocus() } }
+        .onDisappear {
+            if state.isFocused { state.focusLeftAt = Date() }
+            state.isFocused = false
+            // Dictation still running when the chat is left: what was said goes into this chat's composer (it
+            // belongs to the chat, not to this view), and the microphone and audio session are let go.
+            if recorder.isRecording { Task { await toggleDictation() } }
+        }
+        .onChange(of: focused) { _, now in state.isFocused = now }
         .onChange(of: state.editing) { _, editing in if editing != nil { focused = true } }
         .onChange(of: state.quote) { _, quote in if quote != nil { focused = true } }
-    }
-
-    // MARK: Layouts
-
-    var inlineBody: some View {
-        // The model row sits 15 pt under the box, as in the reference.
-        VStack(spacing: 4) {
-            VStack(alignment: .leading, spacing: 10) {
-                header
-                HStack(alignment: .bottom) {
-                    addMenu
-                    toolsButton
-                    textField(placeholder: placeholder)
-                        .lineLimit(6)
-                    micButton
-                    voiceButton
-                    sendButtons
-                }
-            }
-            .padding(8)
-            .glassPanel(cornerRadius: 15)
-            // A visible 1 pt edge, as in the reference app.
-            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
-
-            HStack {
-                Spacer()
-                pickers
-            }
-            .lineLimit(1)
-            .padding(.horizontal, 8)
-        }
-    }
-
-    var largeBody: some View {
-        VStack {
-            VStack(alignment: .leading, spacing: 10) {
-                header
-                textField(placeholder: "How can I help you today?")
-                    .lineLimit(2...6)
-                HStack {
-                    addMenu
-                    toolsButton
-                    Spacer()
-                    micButton
-                    voiceButton
-                    sendButtons
-                }
-            }
-            .padding(8)
-            .glassPanel(cornerRadius: 15)
-            // A visible 1 pt edge, as in the reference app.
-            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
-
-            HStack {
-                Spacer()
-                pickers
-            }
-            .lineLimit(1)
-            .padding(.horizontal, 8)
-        }
     }
 
     // MARK: Pieces
 
     /// Queued messages, the message being edited and attachments, above the text.
     @ViewBuilder var header: some View {
+        if chat.isStreaming, chat.pendingQuestion == nil, TodoItem.hasActive(chat.todos) { TodoListView(todos: chat.todos) }
         if !chat.queued.isEmpty { queueList }
         if let editing = state.editing {
             HStack {
-                Label("Editing your message", systemImage: "pencil")
+                Label("Editing your message", systemImage: "square.and.pencil")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("Cancel") {
                     state.editing = nil
                     state.text = ""
+                    state.mentions = []
                 }
                 .font(.caption)
                 .buttonStyle(HoverButtonStyle())
+                .uiTestID("chat.editCancel")
+                // Changes the question in place, with no new reply (Send asks again as a new version).
+                Button("Save") {
+                    let text = state.mentionedText
+                    state.editing = nil
+                    state.text = ""
+                    state.mentions = []
+                    Task { await chat.saveQuestion(editing, newText: text) }
+                }
+                .font(.caption)
+                .buttonStyle(HoverButtonStyle())
+                .disabled(!state.hasContent)
+                .uiTestID("chat.editSave")
             }
             .id(editing.id)
         }
         if let quote = state.quote { quoteRow(quote) }
+        if !state.mentions.isEmpty { SkillMentionChips(mentions: $state.mentions) }
         if !state.attachments.isEmpty { attachmentStrip }
     }
 
@@ -192,28 +235,71 @@ struct ChatBar: View {
     }
 
     func textField(placeholder: String) -> some View {
+        #if os(iOS)
+        // Return sends without the field ever ending editing, so the keyboard stays up and what's typed
+        // right after Send lands in the field (see `ComposerTextView`).
+        ComposerTextView(text: $state.text, isFocused: $focused, fontSize: look.bodySize,
+                         lines: style == .inline ? 1...6 : 2...6,
+                         onReturn: { returnPressed(hasMarkedText: $0) },
+                         onKey: { slashMenu.handle($0, text: $state.text, mentions: $state.mentions, app: app) })
+            .overlay(alignment: .topLeading) {
+                if state.text.isEmpty {
+                    Text(placeholder)
+                        .font(.system(size: look.bodySize))
+                        .foregroundStyle(Color(uiColor: .placeholderText))
+                        .lineLimit(1)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityLabel(placeholder)
+            .uiTestID("chat.field")
+            .padding(.horizontal, 7)
+            .frame(maxWidth: .infinity, minHeight: ChatBarButtonStyle.size, alignment: .leading)
+        #else
         TextField(placeholder, text: $state.text, axis: .vertical)
+            .uiTestID("chat.field")
             .textFieldStyle(.plain)
             // A standard system font: its line height is measured right, so one line isn't clipped.
             .font(.system(size: look.bodySize))
             .padding(.horizontal, 7)
             .frame(maxWidth: .infinity, minHeight: ChatBarButtonStyle.size, alignment: .leading)
             .focused($focused)
+            // Inside the Return handler below, so Return picks from the slash command list before it can send.
+            .slashCommandKeys(slashMenu, text: $state.text, mentions: $state.mentions)
             .onSubmit { if app.sendWithReturn { send() } }
-            #if os(macOS)
             .onKeyPress(.return, phases: .down) { press in
                 if !app.sendWithReturn || press.modifiers.contains(.shift) { return .ignored }
+                // The slash command list has rows: Return is its to handle (a message alone leaves it to Send).
+                if !slashMenu.matches(state.text, app: app).isEmpty { return .ignored }
+                // Return that confirms an input method's marked text (Japanese, Chinese, Korean) isn't Send.
+                if let editor = NSApp.keyWindow?.firstResponder as? NSTextView, editor.hasMarkedText() { return .ignored }
                 send()
                 return .handled
             }
-            #endif
+        #endif
     }
+
+    #if os(iOS)
+    /// Return in the field: picks from the `/` list when it has rows, sends when Return sends, else a new line.
+    private func returnPressed(hasMarkedText: Bool) -> ComposerReturn {
+        let action = ComposerReturn.action(hasMarkedText: hasMarkedText,
+                                           listHasRows: !slashMenu.matches(state.text, app: app).isEmpty,
+                                           sendWithReturn: app.sendWithReturn)
+        switch action {
+        case .pick: _ = slashMenu.handle(.pick, text: $state.text, mentions: $state.mentions, app: app)
+        case .send: send()
+        case .newline: break
+        }
+        return action
+    }
+    #endif
 
     /// Tool permissions, the model, its thinking level and how full the context is.
     var pickers: some View {
         HStack(spacing: 4) {
             if app.toolPermissionsEnabled { ApprovalModePicker() }
-            ModelPicker(selection: $state.model)
+            ModelPicker(selection: $state.model, also: $state.also)
             EffortPicker(model: $state.model)
             contextRing
         }
@@ -224,14 +310,15 @@ struct ChatBar: View {
     /// prompt (tools, system, search results) plus the conversation's text and tool results at ~4 characters a token.
     /// Hidden until the chat has a reply, so a new chat shows no empty ring.
     @ViewBuilder var contextRing: some View {
-        let reply = chat.path.last { !$0.isUser && ($0.contextTokens != nil || $0.contextFromStatus != nil) }
+        let path = chat.path
+        let reply = path.last { !$0.isUser && ($0.contextTokens != nil || $0.contextFromStatus != nil) }
         let status = reply?.contextFromStatus
         let window = app.contextWindows[state.model] ?? app.models.first(where: { $0.id == state.model })?.contextWindow ?? status?.window
         if let used = status?.used ?? reply?.contextTokens {
             ContextRing(used: used, window: window)
-        } else if chat.path.contains(where: { !$0.isUser }) {
-            let added = chat.path.last { $0.contextBreakdown != nil }?.addedContextTokens ?? 0
-            ContextRing(used: max(1, added + chat.path.reduce(0) { $0 + $1.promptCharacters } / 4) + state.text.count / 4,
+        } else if path.contains(where: { !$0.isUser }) {
+            let added = path.last { $0.contextBreakdown != nil }?.addedContextTokens ?? 0
+            ContextRing(used: max(1, added + path.reduce(0) { $0 + $1.promptCharacters } / 4) + state.text.count / 4,
                         window: window, estimated: true)
         }
     }
@@ -249,6 +336,8 @@ struct ChatBar: View {
                     Image(systemName: "paperclip")
                 }
             }
+            // Fresh skills each time the menu opens (at most once a minute).
+            .onAppear { Task { await app.loadSkillsIfStale() } }
             if !app.knowledge.isEmpty {
                 PanelSubmenu("Use Knowledge", systemImage: "book") {
                     ForEach(app.knowledge) { base in
@@ -256,85 +345,143 @@ struct ChatBar: View {
                     }
                 }
             }
+            // Always shown, so there's a way to Workspace › Skills even before there are any.
+            let on = chat.skillIds.intersection(app.skills.map(\.id)).count
+            PanelSubmenu("Skills", systemImage: "wand.and.stars", detail: on > 0 ? "\(on) on" : nil) {
+                ForEach(app.skills) { skill in
+                    Button { chat.setSkill(skill.id, on: !chat.skillIds.contains(skill.id)) } label: {
+                        HStack {
+                            Text(skill.name)
+                            Spacer(minLength: 16)
+                            if chat.skillIds.contains(skill.id) {
+                                Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(.tint)
+                            }
+                        }
+                    }
+                    .buttonStyle(PanelRowButtonStyle(keepsOpen: true))
+                    .help(skill.description)
+                    .accessibilityAddTraits(chat.skillIds.contains(skill.id) ? .isSelected : [])
+                }
+                if app.skills.isEmpty {
+                    Text(app.skillsReady ? "No skills yet" : "Loading…")
+                        .foregroundStyle(Palette.secondaryText)
+                        .padding(.horizontal, 10).padding(.vertical, 7)
+                        .frame(minHeight: 32)
+                }
+                MenuDivider()
+                Button("Manage Skills…", systemImage: "slider.horizontal.3") { app.openWorkspace(.skills) }
+            }
         } label: {
             Image(systemName: "plus")
                 .iconStyle()
         }
+        // Asked for before the menu opens, so the Skills submenu has them.
+        .task { await app.loadSkillsIfStale() }
         .menuStyle(.button)
         .buttonStyle(ChatBarButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
         .help("Add files and more")
         .accessibilityLabel("Add files or knowledge")
+        .uiTestID("chat.add")
     }
 
+    /// Dictation and voice side by side: the mic dictates, the chevron beside it opens the voice menu (Voice Mode).
+    /// While dictation records or transcribes, the mic only stops it.
     var micButton: some View {
-        Button(action: {
-            Task { await toggleDictation() }
-        }) {
-            if transcribing {
-                ProgressView()
-                    .controlSize(.small)
-            } else if recorder.isRecording {
-                Image(systemName: "stop.circle.fill")
-                    .iconStyle()
-                    .foregroundStyle(.red)
-                    .symbolEffect(.pulse)
-            } else {
-                Image(systemName: "microphone")
-                    .iconStyle()
+        HStack(spacing: 0) {
+            Button(action: { Task { await toggleDictation() } }) {
+                if transcribing {
+                    ProgressView().controlSize(.small)
+                } else if recorder.isRecording {
+                    Image(systemName: "stop.circle.fill")
+                        .iconStyle()
+                        .foregroundStyle(.red)
+                        .symbolEffect(.pulse)
+                } else {
+                    Image(systemName: "microphone").iconStyle()
+                }
             }
+            .buttonStyle(ChatBarButtonStyle())
+            .help(recorder.isRecording ? "Stop dictation" : "Dictate")
+            .accessibilityLabel(recorder.isRecording ? "Stop dictation" : "Dictate")
+            .uiTestID("chat.mic")
+            // The voice menu: Voice Mode, in Linda's menu style.
+            PanelMenu(edge: .above, debugName: "voice") {
+                Button("Voice Mode", systemImage: "waveform", action: onVoice)
+                    .uiTestID("chat.voiceMode.open")
+            } label: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .buttonStyle(ChatBarButtonStyle(size: 18))
+            .frame(height: ChatBarButtonStyle.size)
+            .disabled(recorder.isRecording || transcribing)
+            .help("Voice")
+            .accessibilityLabel("Voice options")
+            .uiTestID("chat.voiceMode")
         }
-        .buttonStyle(ChatBarButtonStyle())
-        .help(recorder.isRecording ? "Stop dictation" : "Dictate")
-        .accessibilityLabel(recorder.isRecording ? "Stop dictation" : "Dictate")
-    }
-
-    var voiceButton: some View {
-        Button(action: onVoice) {
-            Image(systemName: "waveform")
-                .iconStyle()
-        }
-        .buttonStyle(ChatBarButtonStyle())
-        .help("Voice mode")
-        .accessibilityLabel("Voice mode")
     }
 
     /// Messages waiting for the reply to finish, oldest first.
     private var queueList: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(chat.queueHeld ? "Queued · paused after Stop" : "Queued · sends when the reply finishes")
+                Text(queueCaption)
                     .font(.caption).foregroundStyle(Palette.secondaryText)
                 Spacer()
                 if chat.queueHeld && !chat.isStreaming {
-                    Button("Send Now") { Task { await chat.sendNextQueued() } }
+                    Button("Send Now") { Task { await chat.sendNextQueued() } }.uiTestID("chat.sendNow")
                         .font(.caption).buttonStyle(HoverButtonStyle())
                 }
             }
             ForEach(chat.queued) { item in
                 HStack(spacing: 8) {
-                    Image(systemName: "clock").font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
-                    Text(item.text).font(look.labelFont).foregroundStyle(Palette.text).lineLimit(2)
+                    Group {
+                        if item.state == .sending {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            Image(systemName: item.state == .server ? "arrow.down.to.line" : "clock")
+                        }
+                    }
+                    .font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
+                    .frame(width: 14)
+                    .tip(item.state == .server ? "The reply reads it at its next step" : "Sends when the reply finishes")
+                    Text(SkillMentions.readable(item.text, skills: app.skills)).font(look.labelFont).foregroundStyle(Palette.text).lineLimit(2)
                     if !item.attachments.isEmpty {
                         Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
                     }
                     Spacer(minLength: 4)
+                    Button { Task { await chat.sendQueuedNow(item.id) } } label: {
+                        Image(systemName: "arrow.forward").font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(HoverButtonStyle())
+                    .disabled(item.state == .sending)
+                    .tip(chat.isStreaming ? "Send now: stops the reply and sends this" : "Send now")
+                    .accessibilityLabel("Send now")
+                    .uiTestID("chat.queued.sendNow")
                     Button {
-                        // Back into the composer to change it; it leaves the queue.
-                        chat.queued.removeAll { $0.id == item.id }
-                        state.text = item.text
+                        // Back into the composer to change it; it leaves the queue (and the server's).
+                        Task { await chat.removeQueued(item) }
+                        state.load(item.text, skills: app.skills)
                         state.attachments = item.attachments
                         focused = true
-                    } label: { Image(systemName: "pencil").font(.system(size: 12)) }
-                        .buttonStyle(HoverButtonStyle()).tip("Edit")
-                    Button { chat.queued.removeAll { $0.id == item.id } } label: { Image(systemName: "xmark").font(.system(size: 11)) }
-                        .buttonStyle(HoverButtonStyle()).tip("Remove from queue")
+                    } label: { Image(systemName: "square.and.pencil").font(.system(size: 12)) }
+                        .buttonStyle(HoverButtonStyle()).tip("Edit").uiTestID("chat.queued.edit")
+                    Button { Task { await chat.removeQueued(item) } } label: { Image(systemName: "xmark").font(.system(size: 11)) }
+                        .buttonStyle(HoverButtonStyle()).tip("Remove from queue").uiTestID("chat.queued.remove")
                 }
+                .uiTestContainer("chat.queued")
                 .padding(.horizontal, 10).padding(.vertical, 7)
                 .background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
+    }
+
+    /// What the queue's heading says: where its messages wait.
+    private var queueCaption: String {
+        if chat.queued.allSatisfy({ $0.state != .local }) { return "Queued · the reply reads it at its next step" }
+        return chat.queueHeld ? "Queued · paused" : "Queued · sends when the reply finishes"
     }
 
     /// Stop while a reply streams; Send once there's text (it queues while streaming).
@@ -349,9 +496,10 @@ struct ChatBar: View {
             .buttonStyle(ChatBarButtonStyle())
             .help("Stop")
             .accessibilityLabel("Stop")
+            .uiTestID("chat.stop")
         }
 
-        if !state.text.isEmpty && !(chat.isStreaming && state.editing != nil) {
+        if (!state.text.isEmpty || !state.mentions.isEmpty) && !(chat.isStreaming && state.editing != nil) {
             Button(action: send) {
                 Image(systemName: "arrow.turn.down.left")
                     .iconStyle()
@@ -360,6 +508,7 @@ struct ChatBar: View {
             .disabled(!canSend)
             .help(chat.isStreaming ? "Queue: sends when the reply finishes" : "Send")
             .accessibilityLabel(chat.isStreaming ? "Queue" : "Send")
+            .uiTestID("chat.send")
         }
     }
 
@@ -397,16 +546,17 @@ struct ChatBar: View {
     // MARK: Actions
 
     private var canSend: Bool {
-        !state.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        state.hasContent
             && !state.model.isEmpty
-            && !state.attachments.contains { $0.status == .uploading || $0.status == .processing }
+            // A failed attachment blocks sending (it would be left out without a word): remove it to send.
+            && !state.attachments.contains { $0.status != .ready }
     }
 
     private var activeToolCount: Int {
-        (state.codeInterpreter ? 1 : 0) + (chat.webSearch ? 1 : 0) + (chat.onePassword ? 1 : 0) + (chat.machineId == nil ? 0 : 1) + chat.activeToolIds(model: state.model).count + chat.activeFilterIds(model: state.model).count
+        (state.codeInterpreter ? 1 : 0) + (chat.webSearch ? 1 : 0) + (chat.onePassword ? 1 : 0) + chat.activeToolIds(model: state.model).count + chat.activeFilterIds(model: state.model).count
     }
 
-    /// Code interpreter, web search, Open Terminal and plugins, each switched on for this chat.
+    /// Code interpreter, web search and plugins, each switched on for this chat (the machine has its own picker).
     var toolsButton: some View {
         Button(action: {
             showingTools.toggle()
@@ -418,6 +568,7 @@ struct ChatBar: View {
         .fixedSize()
         .help(activeToolCount > 0 ? "Tools (\(activeToolCount) on)" : "Tools")
         .accessibilityLabel("Tools")
+        .uiTestID("chat.tools")
         .floatingPanel(isPresented: $showingTools, edge: .above, width: 330) { toolsPanel }
         .sheet(item: $valvesTarget) { ValvesSheet(target: $0) }
         .task { if app.tools.isEmpty && app.machines.isEmpty { await app.reloadTools() } }
@@ -445,18 +596,6 @@ struct ChatBar: View {
                 Image(systemName: "key").font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
             }
 
-            if !app.machines.isEmpty {
-                PanelDivider()
-                PanelSectionLabel("Open Terminal")
-                ForEach(app.machines) { machine in
-                    PanelToggleRow(title: machine.name,
-                                   isOn: Binding(get: { chat.machineId == machine.id },
-                                                 set: { chat.machineId = $0 ? machine.id : nil })) {
-                        Image(systemName: "terminal").font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
-                    }
-                }
-            }
-
             let filters = app.models.first { $0.id == state.model }?.filters ?? []
             if !filters.isEmpty {
                 PanelDivider()
@@ -467,6 +606,7 @@ struct ChatBar: View {
                                                  set: { chat.setFilter(filter.id, on: $0) }),
                                    settings: filter.hasUserValves ? { openValves(.init(collection: "functions", id: filter.id, name: filter.name)) } : nil) {
                         pluginIcon(filter.id, fallback: "line.3.horizontal.decrease", url: filter.icon)
+                        .uiTestContainer("tools.icon.\(filter.id)")
                     }
                 }
             }
@@ -483,8 +623,8 @@ struct ChatBar: View {
                                isOn: Binding(get: { chat.activeToolIds(model: state.model).contains(tool.id) },
                                              set: { chat.setTool(tool.id, on: $0) }),
                                settings: app.userValveTools.contains(tool.id) ? { openValves(.init(collection: "tools", id: tool.id, name: tool.name)) } : nil) {
-                    pluginIcon(tool.id, fallback: "wrench.and.screwdriver",
-                               url: tool.meta?["manifest"]?["icon_url"]?.string.flatMap(URL.init(string:)))
+                    pluginIcon(tool.id, fallback: "wrench.and.screwdriver", url: app.api.flatMap(tool.iconURL))
+                        .uiTestContainer("tools.icon.\(tool.id)")
                 }
             }
 
@@ -509,29 +649,43 @@ struct ChatBar: View {
         return trimmed.count > 3 && trimmed.contains(where: \.isLetter) ? trimmed : nil
     }
 
+    /// Puts the focus back in the text field after Send, as the web app's composer keeps it (on iPhone and
+    /// iPad the field never lets it go on Return; this covers Send tapped while the field had the focus).
+    private func refocus() {
+        focused = true
+        state.isFocused = true
+        Task { @MainActor in focused = true }
+    }
+
     private func send() {
         guard canSend else { return }
+        // Typing goes on in the field after Send.
+        if focused || state.isFocused { refocus() }
         if chat.isStreaming {
             // Written while a reply is coming: wait in the queue.
             guard state.editing == nil else { return }
-            chat.enqueue(state.outgoingText, attachments: state.attachments, model: state.model, codeInterpreter: state.codeInterpreter)
+            chat.enqueue(state.outgoingText, attachments: state.attachments, model: state.model, also: state.also,
+                         codeInterpreter: state.codeInterpreter)
             state.text = ""
             state.quote = nil
+            state.mentions = []
             state.attachments = []
             return
         }
-        let text = state.editing == nil ? state.outgoingText : state.text
+        let text = state.editing == nil ? state.outgoingText : state.mentionedText
         let attachments = state.attachments
         let editing = state.editing
         state.text = ""
         state.quote = nil
+        state.mentions = []
         state.attachments = []
         state.editing = nil
         Task {
             if let editing {
-                await chat.edit(editing, newText: text, model: state.model, codeInterpreter: state.codeInterpreter)
+                await chat.edit(editing, newText: text, model: state.model, also: state.also, codeInterpreter: state.codeInterpreter)
             } else {
-                await chat.send(text, attachments: attachments, model: state.model, codeInterpreter: state.codeInterpreter)
+                await chat.send(text, attachments: attachments, model: state.model, also: state.also,
+                                codeInterpreter: state.codeInterpreter)
             }
         }
     }
@@ -579,9 +733,11 @@ struct ChatBar: View {
             transcribing = true
             defer { transcribing = false }
             do {
-                let text = try await api.transcribe(url)
+                let text = try await api.transcribe(url, language: app.userSettings.speechLanguage.isEmpty ? nil : app.userSettings.speechLanguage)
                 state.text += (state.text.isEmpty ? "" : " ") + text
                 focused = true
+                // Settings › Voice: send what was said straight away.
+                if app.userSettings.speechAutoSend, !text.isEmpty { send() }
             } catch {
                 app.lastError = error.localizedDescription
             }

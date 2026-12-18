@@ -2,14 +2,38 @@ import Foundation
 import SwiftUI
 
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case account, server, secrets, general, appearance, reader, voice, models, subagents, authoring, archived
+    case account, server, secrets, general, appearance, reader, slides, docs, personalization, voice, notifications, quickAsk, models,
+         prompts, skills, tools, functions, integrations, subagents, authoring, archived, data
     var id: Self { self }
 }
 
 /// App-wide state: the connection to Open WebUI, the signed-in user and the lists in the sidebar.
 @Observable
 final class AppModel {
-    enum Phase: Equatable { case starting, signedOut, signedIn }
+    /// `offline`: the saved session couldn't be checked (no network, server down); the token is kept and the launch can be retried.
+    enum Phase: Equatable { case starting, signedOut, signedIn, offline }
+
+    /// What a failed session check at launch means: only a 401 ends the session (and drops the token);
+    /// anything else, a 403 from a proxy in front of the server included, keeps the token to retry later.
+    static func launchFailure(status: Int?) -> (phase: Phase, deleteToken: Bool) {
+        status == 401 ? (.signedOut, true) : (.offline, false)
+    }
+
+    /// Whether the Keychain's session is another one than the one the server rejected: the sign-in is shared
+    /// with the person's other devices through iCloud Keychain, so a newer one saved there (another device
+    /// signed in again) stays, and is used, instead of being deleted with the rejected one.
+    static func storedSessionIsNewer(rejected: String?, stored: String?) -> Bool {
+        guard let stored else { return false }
+        return stored != rejected
+    }
+
+    /// Whether a delete's failure means the chat is already gone: Open WebUI answers 404 for a chat it doesn't have.
+    static func chatAlreadyGone(status: Int?) -> Bool { status == 404 }
+
+    /// A 401 from `sender` ends the session only when it came from the session in use.
+    static func unauthorizedEndsSession(sender: ObjectIdentifier?, current: ObjectIdentifier?, phase: Phase) -> Bool {
+        phase == .signedIn && sender != nil && sender == current
+    }
 
     // Connection
     var serverURLString: String {
@@ -25,12 +49,60 @@ final class AppModel {
     private(set) var models: [AIModel] = []
     private(set) var chats: [ChatSummary] = []
     private(set) var pinned: [ChatSummary] = []
+    /// Open WebUI's folders, flat; the sidebar builds the tree. Their chats aren't in `chats`.
+    private(set) var folders: [ChatFolder] = []
+    /// Whether the server lets this account use folders (Admin › Settings and the user's permissions).
+    private(set) var foldersAvailable = false
+    /// Each open folder's own chats, by folder id; a closed folder's load when it opens.
+    private(set) var folderChats: [String: [ChatSummary]] = [:]
+    /// The Chats section's list when its menu asks for archived or all chats, or by creation date;
+    /// nil when it shows `chats` (active, by last activity).
+    private(set) var customChats: [ChatSummary]?
+    /// What the sidebar's Chats section lists.
+    var sidebarChats: [ChatSummary] { customChats ?? chats }
+    /// The newest chats wherever they are (folders and Pinned included), latest first: what Search,
+    /// Quick Ask and the new chat's Recents offer. nil until loaded (or when the load failed).
+    private var loadedRecentChats: [ChatSummary]?
+    var recentChats: [ChatSummary] {
+        if let loadedRecentChats { return loadedRecentChats }
+        return Self.mergedRecents([pinned, chats] + folderChats.values.map { $0 })
+    }
+
+    /// Lists merged without repeats, latest activity first.
+    static func mergedRecents(_ lists: [[ChatSummary]]) -> [ChatSummary] {
+        var seen = Set<String>()
+        return lists.joined().filter { seen.insert($0.id).inserted }.sorted { $0.updatedAt > $1.updatedAt }
+    }
+    /// The Chats section's ⋯ menu: which chats, and by which date they're ordered and grouped.
+    var chatListStatus: ChatListStatus = ChatListStatus(rawValue: UserDefaults.standard.string(forKey: "sidebar.chats.status") ?? "") ?? .active {
+        didSet {
+            guard chatListStatus != oldValue else { return }
+            UserDefaults.standard.set(chatListStatus.rawValue, forKey: "sidebar.chats.status")
+            Task { await reloadChats() }
+        }
+    }
+    /// Reads made here that the loaded lists don't show yet (seconds), by chat id.
+    private(set) var readMarks: [String: Int] = [:]
     private(set) var knowledge: [KnowledgeBase] = []
     /// Plugins (tools, tool servers, MCP servers) and Open Terminal machines the user can turn on per chat.
     private(set) var tools: [ToolItem] = []
     private(set) var machines: [Machine] = []
+    /// Whether each machine answered when last checked, by id; the machine picker shows it.
+    private(set) var machineStatus: [String: MachineStatus] = [:]
+    @ObservationIgnored private var machinesChecked: Date?
+    /// Whether this server lets chats use machines at all (Open WebUI's tool servers switch).
+    var machinesAvailable: Bool { config?.feature("enable_tool_servers") != false }
     /// Tools with settings each person can change (UserValves), for the gear in the tools panel.
     private(set) var userValveTools: Set<String> = []
+    /// Prompts saved in Workspace › Prompts, the composer's slash commands; loaded when the picker first opens.
+    private(set) var prompts: [PromptCommand] = []
+    /// Skills from Workspace › Skills, for `$` mentions, the `/` list and the + menu; loaded with the prompts.
+    private(set) var skills: [SkillItem] = []
+    /// Whether the first load of the prompts and of the skills has ended (either way), so an empty
+    /// picker can tell "Loading…" from "nothing there".
+    private(set) var promptsReady = false
+    private(set) var skillsReady = false
+    var commandsReady: Bool { promptsReady && skillsReady }
     /// Toasts from plugins (`notification` events), newest last; each goes away by itself.
     private(set) var notices: [PluginNotice] = []
     var webSearchAvailable: Bool { config?.feature("enable_web_search") ?? false }
@@ -39,6 +111,10 @@ final class AppModel {
         didSet { if let lastError, ErrorText.isCancellation(lastError) { self.lastError = nil } }
     }
 
+    /// The documents and slide decks of every chat, for the Library page.
+    let library = LibraryStore()
+    let automations = AutomationStore()
+
     // Navigation
     var selection: SidebarItem? = .newChat {
         // A source belongs to the page it was opened from; close it when moving elsewhere.
@@ -46,7 +122,15 @@ final class AppModel {
             guard selection != oldValue else { return }
             // Search opens as a palette over the current page rather than a page of its own.
             if selection == .search { showingSearch = true; selection = oldValue; return }
-            openSource = nil; openArtifact = nil; openSubAgents = nil
+            // As the web app does, the chat being left and the one opened are both read up to now.
+            if case .chat(let left)? = oldValue { markRead(left) }
+            if case .chat(let opened)? = selection {
+                markRead(opened)
+                // Its controller is made now, so the page never makes it while it is being drawn.
+                _ = controller(for: opened)
+            }
+            openSource = nil; openArtifact = nil; openDocument = nil
+            openSubAgents = SubAgentPanelState.kept(openSubAgents, selecting: selection)
             if !movingThroughHistory, let oldValue {
                 // A new chat that just got its id replaces "New" rather than adding a step.
                 let replacesDraft = oldValue == .newChat && selection.map { if case .chat = $0 { true } else { false } } == true && draftJustSaved
@@ -54,8 +138,14 @@ final class AppModel {
                 forwardStack.removeAll()
             }
             draftJustSaved = false
+            if let savedDraftId, selection != .chat(savedDraftId) { self.savedDraftId = nil }
         }
     }
+
+    /// The new chat on screen that just got its id. On a phone the sidebar's list keeps showing it as
+    /// New Chat, so the split view doesn't push the page again mid-reply (which dropped the focus and
+    /// what was typed right after the first Send); moving to any other page ends it.
+    private(set) var savedDraftId: String?
 
     // History, as in a browser: back and forward through chats and pages.
     private(set) var backStack: [SidebarItem] = []
@@ -85,34 +175,71 @@ final class AppModel {
     }
     /// The chat shown for `.newChat`; replaced after it gets an id.
     private(set) var draft: ChatController!
+    /// The new chat beside the New chat page in split view, until its first message saves it.
+    var splitDraft: ChatController?
     private var controllers: [String: ChatController] = [:]
     /// The Settings sheet and the pane it opens on.
     var showingSettings = false
     /// The search palette over the window (⌘K, or Search in the sidebar).
     var showingSearch = false
+    /// The text in the sidebar's search field.
+    var sidebarQuery = ""
+    /// A skill or prompt editor open as a palette over the window, as Search is (the Mac; iPhone uses a sheet).
+    var workspaceEditor: WorkspaceEditor?
+    /// Opens Settings on a workspace pane (Skills or Prompts, from the composer's Manage Skills… and Add Prompts…).
+    func openWorkspace(_ filter: PluginsView.Filter) {
+        openSettings(filter.pane)
+    }
     /// Text to put in the next new chat's composer (from the palette's Compose).
     var pendingComposerText: String?
+    /// Files to put back in the new chat's composer with `pendingComposerText` (a first message not sent).
+    var pendingComposerAttachments: [Attachment] = []
     var settingsPane = SettingsPane.general
     func openSettings(_ pane: SettingsPane = .general) { settingsPane = pane; showingSettings = true }
     /// The source shown in the right-hand panel (a sheet on iPhone).
     var openSource: SourceSelection? {
-        didSet { if openSource != nil { openArtifact = nil; openSubAgents = nil; panelCollapsed = false } }
+        didSet { if openSource != nil { openArtifact = nil; openSubAgents = nil; openDocument = nil; panelCollapsed = false } }
     }
     /// An HTML or SVG artifact previewed in the same panel.
     var openArtifact: Artifact? {
-        didSet { if openArtifact != nil { openSource = nil; openSubAgents = nil; panelCollapsed = false } }
+        didSet { if openArtifact != nil { openSource = nil; openSubAgents = nil; openDocument = nil; panelCollapsed = false } }
     }
     /// Sub-agent threads in the same panel: the chat's list, or one thread to read and reply to.
     var openSubAgents: SubAgentPanelState? {
-        didSet { if openSubAgents != nil { openSource = nil; openArtifact = nil; panelCollapsed = false } }
+        didSet {
+            if openSubAgents != nil { openSource = nil; openArtifact = nil; openDocument = nil; panelCollapsed = false }
+            // The panel's chats get their controllers now, so the panel never makes them while it is being drawn.
+            if let parent = openSubAgents?.parentChatId { _ = controller(for: parent) }
+            if let thread = openSubAgents?.threadId { _ = controller(for: thread) }
+            // A chat opened beside the current one is read, as one opened in the main column is.
+            if openSubAgents?.isSplit == true, let thread = openSubAgents?.threadId, thread != oldValue?.threadId { markRead(thread) }
+            // And on leaving it, as the main column marks the chat it leaves, so updates that came while it was
+            // open (its title, follow-ups) don't bring the dot back.
+            if oldValue?.isSplit == true, let left = oldValue?.threadId, left != openSubAgents?.threadId { markRead(left) }
+            // The split's new chat goes with its pane.
+            if openSubAgents?.isNew != true {
+                // Its first message still on its way keeps getting its events until the chat has its id.
+                if let split = splitDraft, split.isStreaming { sendingDrafts.append(split) }
+                splitDraft = nil
+            }
+        }
+    }
+    /// A document or slide deck the model wrote in this chat, in the same panel.
+    var openDocument: DocumentPanelState? {
+        didSet {
+            guard openDocument != nil else { return }
+            if oldValue == nil || oldValue?.documentId != openDocument?.documentId { panelCollapsed = false }
+            openSource = nil; openArtifact = nil; openSubAgents = nil
+        }
     }
     /// The artifact or source pane is tucked away; it stays open and comes back with one click.
     var panelCollapsed = false
-    var hasPanel: Bool { openSource != nil || openArtifact != nil || openSubAgents != nil }
+    var hasPanel: Bool { openSource != nil || openArtifact != nil || openSubAgents != nil || openDocument != nil }
     var panelTitle: String {
         if let openArtifact { return openArtifact.title }
         if let openSource { return openSource.citation.title }
-        if openSubAgents != nil { return "Sub-agents" }
+        if let openSubAgents { return openSubAgents.isSplit ? (openSubAgents.threadId.flatMap { chatSummary($0)?.title } ?? "Chat") : "Sub-agents" }
+        if let openDocument { return openDocument.title }
         return ""
     }
     /// Secrets from the shared 1Password vault.
@@ -127,8 +254,11 @@ final class AppModel {
 
     // Preferences
     var selectedModelId: String {
-        didSet { UserDefaults.standard.set(selectedModelId, forKey: "defaultModel") }
+        didSet { if !standingIn { UserDefaults.standard.set(selectedModelId, forKey: "defaultModel") } }
     }
+    /// Set while a model stands in for a default the server doesn't list right now (its connection down), so
+    /// the saved default isn't replaced and comes back with it.
+    @ObservationIgnored private var standingIn = false
     var codeInterpreterDefault: Bool {
         didSet { UserDefaults.standard.set(codeInterpreterDefault, forKey: "codeInterpreterDefault") }
     }
@@ -147,11 +277,20 @@ final class AppModel {
     var appearance: String {
         didSet { UserDefaults.standard.set(appearance, forKey: "appearance") }
     }
+    /// The person's Open WebUI settings, shared with the web app.
+    let userSettings = UserSettings()
+    /// The server voice for reading aloud (Settings › Voice); empty is the server's default.
     var voice: String {
-        didSet { UserDefaults.standard.set(voice, forKey: "voice") }
+        get { userSettings.voice }
+        set { userSettings.setVoice(newValue, serverDefault: config?.audio?["tts"]?["voice"]?.string) }
     }
     var autoReadReplies: Bool {
-        didSet { UserDefaults.standard.set(autoReadReplies, forKey: "autoReadReplies") }
+        get { userSettings.responseAutoPlayback }
+        set { userSettings.responseAutoPlayback = newValue }
+    }
+    /// Memory is on when the person turned it on, or by the server's default.
+    var memoryEnabled: Bool {
+        config?.feature("enable_memories") == true && userSettings.memory(serverDefault: config?.feature("enable_memories") ?? false)
     }
 
     /// The server the sign-in screen starts with: LINDA_DEFAULT_SERVER in Config/Local.xcconfig, or empty.
@@ -164,11 +303,54 @@ final class AppModel {
         codeInterpreterDefault = d.bool(forKey: "codeInterpreterDefault")
         sendWithReturn = d.object(forKey: "sendWithReturn") as? Bool ?? true
         appearance = d.string(forKey: "appearance") ?? "system"
-        voice = d.string(forKey: "voice") ?? ""
-        autoReadReplies = d.bool(forKey: "autoReadReplies")
         draft = ChatController(app: self)
+        userSettings.syncsThemes = true
+        ReplyNotifier.shared.install()
+        AutomationWatcher.shared.install(self)
+        ReplyNotifier.shared.openChat = { [weak self] id in self?.selection = .chat(id) }
         socket.onEvent = { [weak self] event in self?.route(event) }
         socket.onCall = { [weak self] event, reply in self?.routeCall(event, reply: reply) }
+        socket.onNamed = { [weak self] name, data in self?.routeNamed(name, data) }
+        // Events sent while the socket was down are lost: catch up on the list and streaming replies.
+        socket.onReconnect = { [weak self] in self?.resyncStreams() }
+        // APIClient posts this for a 401 on a request that carried a token (expired or revoked session).
+        unauthorizedObserver = NotificationCenter.default.addObserver(forName: Notification.Name("Linda.unauthorized"), object: nil, queue: .main) { [weak self] note in
+            let sender = (note.object as AnyObject?).map(ObjectIdentifier.init)
+            MainActor.assumeIsolated { self?.sessionRejected(by: sender) }
+        }
+    }
+    @ObservationIgnored private var unauthorizedObserver: NSObjectProtocol?
+
+    private func sessionRejected(by sender: ObjectIdentifier?) {
+        guard Self.unauthorizedEndsSession(sender: sender, current: api.map(ObjectIdentifier.init), phase: phase) else { return }
+        let stored = (api?.baseURL ?? serverURL).flatMap { Keychain.load(account: $0.absoluteString) }
+        if Self.storedSessionIsNewer(rejected: api?.token, stored: stored) {
+            // Another device signed in again since: keep its session and go on with it.
+            signOutLocally(deletingSession: false)
+            phase = .starting
+            Task { await start() }
+            return
+        }
+        signOutLocally()
+        lastError = "Your session expired. Sign in again."
+    }
+
+    /// Back in the foreground: reconnect at once if the socket went quiet, and catch up on what was missed.
+    func resyncAfterResume() {
+        guard phase == .signedIn else { return }
+        socket.reconnectNow()
+        resyncStreams()
+    }
+
+    private func resyncStreams() {
+        guard phase == .signedIn else { return }
+        // Events sent while the socket was down are lost, an end among them: the next event marks it again.
+        serverActiveChats = []
+        Task { await reloadChats() }
+        let all: [ChatController] = unsavedChats + Array(controllers.values)
+        for controller in all where controller.isStreaming {
+            Task { await controller.resync() }
+        }
     }
 
     var serverURL: URL? {
@@ -195,27 +377,57 @@ final class AppModel {
 
     // MARK: Session
 
+    /// Restores the saved session. Runs only at launch or to retry an offline launch, so the window's
+    /// `.task` running again (a reopened window) leaves a working or signed-out session alone.
     func start() async {
+        guard phase == .starting || phase == .offline, !launching else { return }
+        launching = true
+        defer { launching = false }
         guard let url = serverURL else { phase = .signedOut; return }
         guard let token = Keychain.load(account: url.absoluteString) else {
             // No session: sign in with the API key from the vault, when one is set up.
-            if !secrets.openWebUIKeyRef.isEmpty, (try? await signIn(apiKey: secrets.openWebUIKeyRef)) != nil { return }
-            phase = .signedOut
+            guard !secrets.openWebUIKeyRef.isEmpty else { phase = .signedOut; return }
+            // Starting (a spinner) while it signs in, so Use Another Account can't race it.
+            phase = .starting
+            let key: String
+            do {
+                key = try await secrets.resolve(secrets.openWebUIKeyRef)
+            } catch {
+                // No vault token, op missing, the secret gone: retrying won't help, so the sign-in page says why.
+                lastError = error.localizedDescription
+                phase = .signedOut
+                return
+            }
+            let api = APIClient(baseURL: url, token: key)
+            do {
+                var user = try await api.sessionUser()
+                user.token = key
+                await signedIn(api: api, user: user)
+            } catch {
+                // As with a saved session: only a rejected key signs out; no network is Offline, to retry.
+                phase = Self.launchFailure(status: (error as? APIError)?.status).phase
+            }
             return
         }
+        phase = .starting
         let api = APIClient(baseURL: url, token: token)
         do {
             var user = try await api.sessionUser()
             user.token = token
+            lastError = nil
             await signedIn(api: api, user: user)
-        } catch let error as APIError where error.status == 401 || error.status == 403 {
-            Keychain.delete(account: url.absoluteString)
-            phase = .signedOut
         } catch {
-            // Offline: keep the token and let the person retry.
-            lastError = error.localizedDescription
-            phase = .signedOut
+            let outcome = Self.launchFailure(status: (error as? APIError)?.status)
+            if outcome.deleteToken { Keychain.delete(account: url.absoluteString) } else { lastError = error.localizedDescription }
+            phase = outcome.phase
         }
+    }
+    @ObservationIgnored private var launching = false
+
+    /// Retries an offline launch (Retry button, or coming back to the app).
+    func retryIfOffline() async {
+        guard phase == .offline else { return }
+        await start()
     }
 
     func signIn(email: String, password: String) async throws {
@@ -225,7 +437,9 @@ final class AppModel {
         if user.role == "pending" {
             throw APIError(status: 403, message: "Your account is waiting for an administrator to approve it.")
         }
-        Keychain.save(token, account: url.absoluteString)
+        if !Keychain.save(token, account: url.absoluteString) {
+            print("Linda: couldn't save the session to the Keychain; it will last until Linda quits")
+        }
         await signedIn(api: APIClient(baseURL: url, token: token), user: user)
     }
 
@@ -274,16 +488,55 @@ final class AppModel {
         #endif
     }
 
+    /// Picks up profile changes (a new name) made in Settings.
+    func reloadUser() async {
+        guard let api, var fresh = try? await api.sessionUser(), self.api === api else { return }
+        fresh.token = user?.token
+        user = fresh
+    }
+
+    /// Signs out at once: local state goes first, then the server is told without waiting for it.
     func signOut() async {
-        await api?.signOut()
-        if let url = serverURL { Keychain.delete(account: url.absoluteString) }
+        let old = api
+        signOutLocally()
+        if let old { Task { await old.signOut() } }
+    }
+
+    /// Forgets the session and everything loaded for it, without calling the server.
+    private func signOutLocally(deletingSession: Bool = true) {
+        let old = api
+        if deletingSession, let url = old?.baseURL ?? serverURL { Keychain.delete(account: url.absoluteString) }
+        // Questions the server is waiting on are declined before their chats (and the socket) go.
+        for controller in unsavedChats + Array(controllers.values) { Self.declineQuestions(of: controller) }
         socket.disconnect()
+        userSettings.reset()
+        // The last machine picked is this server's: a new chat on the next one doesn't start on it.
+        UserDefaults.standard.removeObject(forKey: ChatController.lastMachineKey)
         api = nil
         user = nil
-        chats = []; pinned = []; knowledge = []; models = []
+        config = nil
+        chats = []; pinned = []; loadedRecentChats = nil; knowledge = []; models = []
+        folders = []; foldersAvailable = false; folderChats = [:]; customChats = nil; readMarks = [:]
+        tools = []; machines = []; machineStatus = [:]; machinesChecked = nil; userValveTools = []; knownValveTools = []
+        notices = []
+        prompts = []; promptsLoaded = nil; promptsReady = false
+        skills = []; skillsLoaded = nil; skillsReady = false
+        workspaceEditor = nil
+        replyFollowUp?.cancel(); replyFollowUp = nil
+        chatListReload?.cancel(); chatListReload = nil
+        chatLoad += 1
         controllers = [:]
+        serverActiveChats = []
         draft = ChatController(app: self)
         selection = .newChat
+        backStack = []; forwardStack = []
+        openSource = nil; openArtifact = nil; openSubAgents = nil; openDocument = nil
+        automations.reset()
+        lastRefresh = nil
+        authoringChecked = false
+        documentsToolReady = false
+        themeSkillChecked = false
+        lastError = nil
         phase = .signedOut
     }
 
@@ -297,6 +550,8 @@ final class AppModel {
         guard phase == .signedIn, !isRefreshing else { return }
         if !force, let last = lastRefresh, Date().timeIntervalSince(last) < 60 { return }
         isRefreshing = true
+        // An asked-for refresh also checks again which tools have per-person settings.
+        if force { knownValveTools = [] }
         await refreshAll()
         isRefreshing = false
     }
@@ -306,20 +561,34 @@ final class AppModel {
         defer { lastRefresh = Date() }
         async let config = try? api.config()
         async let models = try? api.models()
-        self.config = await config
+        async let settings: Void = userSettings.load(api: api)
+        let loadedConfig = await config
+        await settings
+        guard self.api === api else { return }
+        self.config = loadedConfig
+        if let draft, draft.isEmpty, userSettings.webSearchByDefault, webSearchAvailable { draft.webSearch = true }
         let loaded = await models ?? []
+        guard self.api === api else { return }
         self.models = loaded.sorted { ($0.isCloudBridge ? 1 : 0, $0.name) < ($1.isCloudBridge ? 1 : 0, $1.name) }
         #if DEBUG
         if ProcessInfo.processInfo.environment["LINDA_MODELS"] != nil {
             for m in self.models { print("LINDA model \(m.id) | \(m.name) | vision=\(m.vision) explicit=\(m.visionExplicit) ctx=\(m.contextWindow.map(String.init) ?? "-")") }
         }
         #endif
-        if !self.models.contains(where: { $0.id == selectedModelId }), let first = self.models.first {
+        let saved = UserDefaults.standard.string(forKey: "defaultModel")
+        if let saved, saved != selectedModelId, self.models.contains(where: { $0.id == saved }) {
+            standingIn = true
+            selectedModelId = saved
+            standingIn = false
+        } else if !self.models.contains(where: { $0.id == selectedModelId }), let first = self.models.first {
+            standingIn = true
             selectedModelId = first.id
+            standingIn = false
         }
         await reloadChats()
         await reloadKnowledge()
         await reloadTools()
+        guard self.api === api else { return }
         // Once a launch: built-in tool, skill and model authoring off on any model that doesn't say yet.
         if !authoringChecked, user?.role == "admin", !self.models.isEmpty {
             authoringChecked = true
@@ -341,21 +610,133 @@ final class AppModel {
     }
     @ObservationIgnored private var authoringChecked = false
 
+    /// When the prompts were last asked for; nil until the slash command picker first opens.
+    @ObservationIgnored private var promptsLoaded: Date?
+
+    /// Loads the slash command prompts unless they were asked for in the last minute. A failed load
+    /// keeps what was there (nothing, the first time) and is tried again a minute later.
+    func loadPromptsIfStale() async {
+        guard let api else { return }
+        if let promptsLoaded, Date().timeIntervalSince(promptsLoaded) < 60 { return }
+        promptsLoaded = Date()
+        let loaded = try? await api.prompts()
+        guard self.api === api else { return }
+        promptsReady = true
+        guard let loaded else { return }
+        prompts = loaded.sorted { $0.command.localizedCaseInsensitiveCompare($1.command) == .orderedAscending }
+    }
+
+    /// When the skills were last asked for; nil until the picker or the + menu first needs them.
+    @ObservationIgnored private var skillsLoaded: Date?
+
+    /// Loads the skills unless they were asked for in the last minute. A server without skills (older
+    /// versions answer 404) or a failed load leaves the list as it was, with no error shown.
+    func loadSkillsIfStale() async {
+        guard let api else { return }
+        if let skillsLoaded, Date().timeIntervalSince(skillsLoaded) < 60 { return }
+        skillsLoaded = Date()
+        let loaded = try? await api.skills()
+        guard self.api === api else { return }
+        skillsReady = true
+        guard let loaded else { return }
+        skills = loaded.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Loads the skills now, after a change in Workspace › Skills, so the composer sees it at once.
+    func reloadSkills() async {
+        skillsLoaded = nil
+        await loadSkillsIfStale()
+    }
+
+    /// Loads the prompts now, after a change in Workspace › Prompts.
+    func reloadPrompts() async {
+        promptsLoaded = nil
+        await loadPromptsIfStale()
+    }
+
+    /// The `/` and `$` pickers' lists: prompts and skills, loaded side by side.
+    func loadCommandsIfStale() async {
+        async let prompts: Void = loadPromptsIfStale()
+        async let skills: Void = loadSkillsIfStale()
+        _ = await (prompts, skills)
+    }
+
+    /// Tool ids whose UserValves spec was already fetched; a spec is only fetched for tools not seen before.
+    @ObservationIgnored private var knownValveTools: Set<String> = []
+
+    /// Asks each machine whether it answers, at most every 30 seconds unless `force`d. Machines made from
+    /// a template aren't asked: they start when a chat first uses them.
+    func checkMachines(force: Bool = false) async {
+        guard let api else { return }
+        let list = machines
+        guard !list.isEmpty else { return }
+        // A machine not asked about yet (the list just loaded) is always asked.
+        let unknown = list.contains { machineStatus[$0.id] == nil }
+        if !force, !unknown, let machinesChecked, Date().timeIntervalSince(machinesChecked) < 30 { return }
+        machinesChecked = Date()
+        for machine in list where machineStatus[machine.id] == nil || machine.startsOnDemand {
+            machineStatus[machine.id] = machine.startsOnDemand ? .onDemand : .checking
+        }
+        await withTaskGroup(of: (String, Bool).self) { group in
+            for machine in list where !machine.startsOnDemand {
+                group.addTask { (machine.id, await api.machineReachable(machine.id)) }
+            }
+            for await (id, reachable) in group where self.api === api {
+                machineStatus[id] = reachable ? .online : .offline
+            }
+        }
+    }
+
+    /// The documents tool is on the server and goes with every turn.
+    private(set) var documentsToolReady = false
+    /// The Theme designer skill was checked (and installed or updated) this session.
+    private var themeSkillChecked = false
+
+    /// Reloads the person's settings for their saved themes, which the model's save_theme writes on the server.
+    func refreshThemes() async {
+        guard let api else { return }
+        await userSettings.load(api: api)
+    }
+
     func reloadTools() async {
         guard let api else { return }
-        tools = ((try? await api.tools()) ?? []).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        machines = config?.feature("enable_tool_servers") == false ? [] : ((try? await api.machines()) ?? [])
+        if DocumentTool.enabled, !documentsToolReady {
+            let ready = await DocumentTool.ensureInstalled(api)
+            guard self.api === api else { return }
+            documentsToolReady = ready
+        }
+        if DocumentTool.enabled, documentsToolReady, !themeSkillChecked {
+            themeSkillChecked = true
+            await ThemeSkill.ensureInstalled(api)
+        }
+        let loadedTools = ((try? await api.tools()) ?? []).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        guard self.api === api else { return }
+        tools = loadedTools
+        let loadedMachines = config?.feature("enable_tool_servers") == false ? [] : ((try? await api.machines()) ?? [])
+        guard self.api === api else { return }
+        machines = loadedMachines
+        machineStatus = machineStatus.filter { id, _ in loadedMachines.contains { $0.id == id } }
+        let fresh = loadedTools.map(\.id).filter { !$0.hasPrefix("server:") && !knownValveTools.contains($0) }
         var withValves: Set<String> = []
-        await withTaskGroup(of: String?.self) { group in
-            for tool in tools where !tool.id.hasPrefix("server:") {
+        var checked: Set<String> = []
+        await withTaskGroup(of: (String, Bool?).self) { group in
+            for id in fresh {
                 group.addTask {
-                    let spec: JSONValue? = try? await api.get("/api/v1/tools/id/\(tool.id)/valves/user/spec")
-                    return (spec?["properties"]?.object?.isEmpty ?? true) ? nil : tool.id
+                    // nil: the request failed, so ask again next time.
+                    guard let spec: JSONValue = try? await api.get("/api/v1/tools/id/\(id)/valves/user/spec") else { return (id, nil) }
+                    return (id, !(spec["properties"]?.object?.isEmpty ?? true))
                 }
             }
-            for await id in group { if let id { withValves.insert(id) } }
+            for await (id, has) in group {
+                guard let has else { continue }
+                checked.insert(id)
+                if has { withValves.insert(id) }
+            }
         }
-        userValveTools = withValves
+        guard self.api === api else { return }
+        let current = Set(tools.map(\.id))
+        knownValveTools = knownValveTools.union(checked).intersection(current)
+        userValveTools = userValveTools.union(withValves).intersection(knownValveTools)
     }
 
     /// Shows a plugin's toast for a few seconds.
@@ -371,20 +752,86 @@ final class AppModel {
 
     func dismiss(_ notice: PluginNotice) { notices.removeAll { $0.id == notice.id } }
 
+    /// Bumped by each chat list load; only the newest one may assign, so an older response can't land last.
+    @ObservationIgnored private var chatLoad = 0
+    /// Bumped when a folder is opened or closed here, so a list load that began before keeps that choice.
+    @ObservationIgnored private var folderToggles = 0
+    @ObservationIgnored private var chatListReload: Task<Void, Never>?
+
     func reloadChats() async {
         guard let api else { return }
-        async let all = try? api.chats()
+        chatLoad += 1
+        let mine = chatLoad
+        let toggles = folderToggles
+        let status = chatListStatus
         async let pins = try? api.pinnedChats()
-        pinned = await pins ?? pinned
-        let pinnedIds = Set(pinned.map(\.id))
-        chats = (await all ?? chats).filter { !pinnedIds.contains($0.id) }
+        async let folderList = try? api.folders()
+        // Folders first: with folders off for this account, their chats are listed with the rest.
+        let loadedFolders = await folderList
+        let foldersOn = loadedFolders != nil
+        async let all = try? api.chats(includeFolders: !foldersOn)
+        let wantsCustom = status != .active
+        async let custom = wantsCustom ? try? api.chats(includeFolders: !foldersOn || status != .active,
+                                                         status: status.rawValue) : nil
+        let open = (loadedFolders ?? folders).filter(\.isExpanded).map(\.id)
+        async let inFolders = foldersOn ? loadFolderChats(open, api: api) : [:]
+        async let recent = try? api.recentChats()
+        let (loadedAll, loadedPins, loadedCustom, loadedInFolders, loadedRecent) = await (all, pins, custom, inFolders, recent)
+        guard mine == chatLoad, self.api === api else { return }
+        let newPinned = loadedPins ?? pinned
+        let pinnedIds = Set(newPinned.map(\.id))
+        let newChats = (loadedAll ?? chats).filter { !pinnedIds.contains($0.id) }
+        pinned = newPinned
+        chats = newChats
+        customChats = wantsCustom ? (loadedCustom ?? customChats)?.filter { !pinnedIds.contains($0.id) } : nil
+        foldersAvailable = foldersOn
+        if let loadedRecent { loadedRecentChats = Self.mergedRecents([loadedRecent]) }
+        // A folder opened or closed here while this loaded keeps that state (the server's copy may predate it),
+        // and its chats as they are now.
+        let toggled = toggles == folderToggles ? [:] : Dictionary(folders.map { ($0.id, $0.isExpanded) }) { a, _ in a }
+        if var loadedFolders {
+            for i in loadedFolders.indices {
+                if let mine = toggled[loadedFolders[i].id] { loadedFolders[i].isExpanded = mine }
+            }
+            folders = loadedFolders
+        }
+        // Folders that closed keep nothing; open ones keep what they had when their load failed.
+        let openNow = toggled.isEmpty ? open : folders.filter(\.isExpanded).map(\.id)
+        folderChats = Dictionary(uniqueKeysWithValues: openNow.compactMap { id in
+            (loadedInFolders[id] ?? folderChats[id]).map { (id, $0) }
+        })
+        noteActivity(in: newPinned + newChats + (customChats ?? []) + folderChats.values.flatMap { $0 })
     }
 
-    func refreshChatList() { Task { await reloadChats() } }
+    /// Several folders' chats at once; a folder whose load failed is left out.
+    private func loadFolderChats(_ ids: [String], api: APIClient) async -> [String: [ChatSummary]] {
+        await withTaskGroup(of: (String, [ChatSummary]?).self) { group in
+            for id in ids { group.addTask { (id, try? await api.folderChats(id)) } }
+            var result: [String: [ChatSummary]] = [:]
+            for await (id, list) in group { if let list { result[id] = list } }
+            return result
+        }
+    }
+
+    /// A chat from any list the sidebar has loaded.
+    func chatSummary(_ id: String) -> ChatSummary? {
+        chats.first { $0.id == id } ?? pinned.first { $0.id == id } ?? customChats?.first { $0.id == id }
+            ?? folderChats.values.lazy.compactMap { $0.first { $0.id == id } }.first
+    }
+
+    /// Reloads the list shortly after socket events, once for a burst of them.
+    func refreshChatList() {
+        chatListReload?.cancel()
+        chatListReload = Task {
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            await reloadChats()
+        }
+    }
 
     func reloadKnowledge() async {
         guard let api else { return }
-        if let list = try? await api.knowledgeBases() { knowledge = list }
+        if let list = try? await api.knowledgeBases(), self.api === api { knowledge = list }
     }
 
     var localModels: [AIModel] { models.filter { !$0.isCloudBridge } }
@@ -397,6 +844,9 @@ final class AppModel {
 
     // MARK: Chats
 
+    /// The chat's controller if it has one, without making it (for reading during a view update).
+    func loadedController(for chatId: String) -> ChatController? { controllers[chatId] }
+
     func controller(for chatId: String) -> ChatController {
         if let existing = controllers[chatId] { return existing }
         let controller = ChatController(app: self, chatId: chatId)
@@ -406,36 +856,82 @@ final class AppModel {
 
     /// Starts a fresh chat.
     func newChat() {
+        // A first message still on its way keeps getting its events until the chat has its id.
+        if draft.isStreaming { sendingDrafts.append(draft) }
         draft = ChatController(app: self)
         selection = .newChat
+    }
+
+    /// New chats whose first message is on its way, other than `draft`: the split's, and a draft that New
+    /// Chat replaced. The server sends events for them before the POST returns their id.
+    @ObservationIgnored private var sendingDrafts: [ChatController] = []
+    private var unsavedChats: [ChatController] {
+        sendingDrafts.removeAll { $0.chatId != nil || !$0.isStreaming }
+        return [draft] + [splitDraft].compactMap { $0 } + sendingDrafts
     }
 
     /// Called once a new chat has its server id: keep it and show it in the sidebar.
     func register(_ controller: ChatController) {
         guard let id = controller.chatId else { return }
         controllers[id] = controller
+        sendingDrafts.removeAll { $0 === controller }
+        if controller === splitDraft {
+            // The split's new chat, saved: it stays beside as that chat.
+            splitDraft = nil
+            if openSubAgents?.isNew == true { openSubAgents = .split(id) }
+        }
         if controller === draft {
             draftJustSaved = selection == .newChat
-            selection = .chat(id)
+            if draftJustSaved { savedDraftId = id }
+            // Only while its page is still shown: someone who went elsewhere since sending stays there.
+            if draftJustSaved { selection = .chat(id) }
             draft = ChatController(app: self)
         }
     }
 
     func replyFinished(_ controller: ChatController) {
-        Task {
+        // A reply that finished in the open chat has been seen.
+        if let id = controller.chatId, isOpen(id) { markRead(id) }
+        if let reply = controller.path.last, !reply.isUser, reply.error == nil, !controller.stopped.contains(reply.id) {
+            ReplyNotifier.shared.replyFinished(chatId: controller.chatId, title: controller.title,
+                                               text: reply.text, settings: userSettings)
+        }
+        // The model saved or deleted a theme on the server: pick it up now, before a settings save could
+        // send the old list back.
+        if let reply = controller.path.last, reply.output.contains(where: DocumentTool.isThemeCall) {
+            Task { await refreshThemes() }
+        }
+        // The model answered a comment thread: its reply is on the server (and came by event while it streamed).
+        if let reply = controller.path.last, reply.output.contains(where: { item in
+            DocumentTool.readOperation(of: item["name"]?.string ?? "") == .replyComment
+        }) {
+            Task { await controller.documentComments.reload() }
+        }
+        // One follow-up for a burst of replies: a newer one replaces a pending one.
+        replyFollowUp?.cancel()
+        replyFollowUp = Task {
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled, let api else { return }
             await reloadChats()
             // A reply may have made or attached a tool; pick it up for the next message.
-            if let models = try? await api?.models(), !models.isEmpty {
+            if let models = try? await api.models(), !models.isEmpty, self.api === api {
                 let byId = Dictionary(models.map { ($0.id, $0.toolIds) }, uniquingKeysWith: { a, _ in a })
                 for i in self.models.indices { self.models[i].toolIds = byId[self.models[i].id] ?? self.models[i].toolIds }
             }
+            guard !Task.isCancelled else { return }
             await reloadTools()
         }
     }
+    @ObservationIgnored private var replyFollowUp: Task<Void, Never>?
 
     /// Server questions that wait for an answer go to the chat that owns the message.
     private func routeCall(_ event: JSONValue, reply: @escaping (JSONValue) -> Void) {
-        let owner = ([draft] + Array(controllers.values)).first { $0.owns(event) }
+        if event["data"]?["type"]?.string == "canvas:screenshot" {
+            // Linda has no canvases: the server draws its own picture of the saved canvas.
+            reply(.null)
+            return
+        }
+        let owner = (unsavedChats + Array(controllers.values)).first { $0.owns(event) }
         guard let owner, owner.ask(event, reply: reply) else {
             reply(["error": "Linda can't answer this request."])
             return
@@ -454,10 +950,77 @@ final class AppModel {
     var toolAutoReviewEnabled: Bool { config?.features?["enable_tool_permissions_auto"]?.bool == true }
 
     private func route(_ event: JSONValue) {
-        draft.handle(event)
+        for unsaved in unsavedChats { unsaved.handle(event) }
         for controller in controllers.values { controller.handle(event) }
+        trackActivity(event)
         if event["data"]?["type"]?.string == "chat:title" || event["data"]?["type"]?.string == "chat:list" {
             refreshChatList()
+        }
+    }
+
+    // MARK: Working chats
+
+    /// Chats the server says are replying or running tools, from socket events: replies started on
+    /// another device or by the server, which no open controller here is streaming.
+    private(set) var serverActiveChats: Set<String> = []
+
+    /// Whether a chat is working now: a reply streaming here (tool calls included) or one the server reports.
+    func isWorking(_ chatId: String) -> Bool {
+        controllers[chatId]?.isStreaming == true || serverActiveChats.contains(chatId)
+    }
+
+    private func trackActivity(_ envelope: JSONValue) {
+        guard let chatId = envelope["chat_id"]?.string, let event = envelope["data"],
+              let type = event["type"]?.string else { return }
+        let change = Self.activityChange(type: type, data: event["data"] ?? .null)
+        // Only write on a change, so each streamed token doesn't redraw the sidebar.
+        switch change {
+        case .started? where !serverActiveChats.contains(chatId): serverActiveChats.insert(chatId)
+        case .ended? where serverActiveChats.contains(chatId):
+            serverActiveChats.remove(chatId)
+            // A reply that ended while its chat was open has been seen.
+            if isOpen(chatId) { markRead(chatId) }
+        default: break
+        }
+    }
+
+    /// Takes the server's `active` flags from freshly loaded lists, so a reply running when the app
+    /// starts (or one whose end the socket missed) shows right.
+    private func noteActivity(in list: [ChatSummary]) {
+        for chat in list {
+            guard let active = chat.active, active != serverActiveChats.contains(chat.id) else { continue }
+            if active { serverActiveChats.insert(chat.id) } else { serverActiveChats.remove(chat.id) }
+        }
+    }
+
+    /// Socket events sent under their own name: an automation's run ended.
+    private func routeNamed(_ name: String, _ data: JSONValue) {
+        guard name == "automation:result", let id = data["automation_id"]?.string else { return }
+        Task {
+            await automations.runEnded(id, api: api)
+            await AutomationWatcher.shared.check()
+        }
+        // The chat it answered in is new or changed: the sidebar shows it.
+        refreshChatList()
+    }
+
+    enum ActivityChange: Equatable { case started, ended }
+
+    /// What a socket event says about whether its chat is working: `chat:active` says so outright,
+    /// a finished completion or an error ends it, and streamed content or progress means it runs.
+    static func activityChange(type: String, data: JSONValue) -> ActivityChange? {
+        switch type {
+        case "chat:active":
+            return data["active"]?.bool == true ? .started : data["active"]?.bool == false ? .ended : nil
+        case "chat:completion":
+            return data["done"]?.bool == true || (data["error"].map { !$0.isNull } ?? false) ? .ended : .started
+        case "chat:message:error":
+            return .ended
+        case "message", "chat:message:delta", "response:completion", "status":
+            if type == "status", data["done"]?.bool == true { return nil }
+            return .started
+        default:
+            return nil
         }
     }
 
@@ -519,11 +1082,138 @@ final class AppModel {
     }
 
     func delete(_ chatId: String) async {
-        await perform { try await api?.deleteChat(chatId) }
+        guard let api else { return }
+        do {
+            try await api.deleteChat(chatId)
+        } catch let error as APIError where Self.chatAlreadyGone(status: error.status) {
+            // Already deleted (on another device, or by a delete still on its way): it goes from the list here too.
+        } catch {
+            // Not deleted: keep the chat open and say why.
+            lastError = error.localizedDescription
+            return
+        }
+        if let controller = controllers[chatId] { Self.declineQuestions(of: controller) }
         controllers[chatId] = nil
         if selection == .chat(chatId) { selection = .newChat }
+        // Nor does it stay beside, or a step back or forward, to be opened again.
+        if openSubAgents?.threadId == chatId || openSubAgents?.parentChatId == chatId { openSubAgents = nil }
+        backStack.removeAll { $0 == .chat(chatId) }
+        forwardStack.removeAll { $0 == .chat(chatId) }
         await reloadChats()
     }
 
+    /// Answers "no" to every question a chat is still waiting on, so a dropped chat doesn't leave
+    /// the server waiting for a reply that can't come.
+    private static func declineQuestions(of controller: ChatController) {
+        controller.cancelQuestions { _ in true }
+    }
+
     func isPinned(_ chatId: String) -> Bool { pinned.contains { $0.id == chatId } }
+
+    #if DEBUG
+    /// Tests: a server to talk to, without signing in.
+    func useForTesting(api: APIClient) { self.api = api }
+
+    /// Tests: one of the person's folders shown as shared with them, until the list next loads.
+    func showFolderAsSharedForTesting(_ id: String, owner: String, writeAccess: Bool) {
+        guard let i = folders.firstIndex(where: { $0.id == id }) else { return }
+        folders[i].ownerName = owner
+        folders[i].writeAccess = writeAccess
+    }
+
+    #endif
+
+    // MARK: Read state
+
+    /// Whether a chat shows the unread dot: changed since it was last read, and not open or replying now.
+    /// Whether a chat is on screen: the one selected, or the one open beside it in split view.
+    func isOpen(_ chatId: String) -> Bool {
+        selection == .chat(chatId) || (openSubAgents?.isSplit == true && openSubAgents?.threadId == chatId)
+    }
+
+    func isUnread(_ chat: ChatSummary) -> Bool {
+        SidebarOrganization.isUnread(chat, isOpen: isOpen(chat.id), isWorking: isWorking(chat.id),
+                                     localReadAt: readMarks[chat.id])
+    }
+
+    /// Marks a chat read up to now, here at once and on the server over the socket.
+    func markRead(_ chatId: String) {
+        readMarks[chatId] = Int(Date().timeIntervalSince1970)
+        socket.markChatRead(chatId)
+    }
+
+    func markUnread(_ chatId: String) async {
+        await perform { try await api?.markChatUnread(chatId) }
+        readMarks[chatId] = nil
+        await reloadChats()
+    }
+
+    /// The Chats menu's Mark all as read.
+    func markAllRead() async {
+        await perform { try await api?.markAllChatsRead() }
+        let now = Int(Date().timeIntervalSince1970)
+        for chat in pinned + chats + (customChats ?? []) { readMarks[chat.id] = now }
+        await reloadChats()
+    }
+
+    // MARK: Folders
+
+    /// Opens or closes a folder in the sidebar; the server keeps it, as the web app's sidebar does.
+    func setFolderExpanded(_ folderId: String, _ expanded: Bool) {
+        guard let index = folders.firstIndex(where: { $0.id == folderId }), folders[index].isExpanded != expanded else { return }
+        folders[index].isExpanded = expanded
+        folderToggles += 1
+        if !expanded { folderChats[folderId] = nil }
+        guard let api else { return }
+        Task {
+            try? await api.setFolderExpanded(folderId, expanded)
+            guard expanded, let list = try? await api.folderChats(folderId), self.api === api,
+                  folders.first(where: { $0.id == folderId })?.isExpanded == true else { return }
+            folderChats[folderId] = list
+            noteActivity(in: list)
+        }
+    }
+
+    func createFolder(name: String, parentId: String?) async {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        await perform { try await api?.createFolder(name: name, parentId: parentId) }
+        if let parentId { setFolderExpanded(parentId, true) }
+        await reloadChats()
+    }
+
+    func renameFolder(_ folderId: String, to name: String) async {
+        let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return }
+        await perform { try await api?.renameFolder(folderId, name: name) }
+        await reloadChats()
+    }
+
+    /// Deletes a folder and its subfolders; their chats move out to the chat list, not deleted.
+    func deleteFolder(_ folderId: String) async {
+        await perform { try await api?.deleteFolder(folderId, deleteContents: false) }
+        await reloadChats()
+    }
+
+    func markFolderRead(_ folderId: String) async {
+        await perform { try await api?.markFolderRead(folderId) }
+        await reloadChats()
+    }
+
+    /// Moves a chat into a folder, or back to the chat list with nil.
+    func moveChat(_ chatId: String, toFolder folderId: String?) async {
+        await perform { try await api?.moveChat(chatId, toFolder: folderId) }
+        await reloadChats()
+    }
+
+    /// A chat that isn't in any list loaded outside folders is in a folder whose chats aren't loaded (a closed one).
+    func isProbablyInFolder(_ chatId: String) -> Bool {
+        foldersAvailable && folderId(ofChat: chatId) == nil && !isPinned(chatId)
+            && !chats.contains { $0.id == chatId } && !(customChats?.contains { $0.id == chatId } ?? false)
+    }
+
+    /// The folder a loaded chat is in, if any.
+    func folderId(ofChat chatId: String) -> String? {
+        folderChats.first { $0.value.contains { $0.id == chatId } }?.key
+    }
 }

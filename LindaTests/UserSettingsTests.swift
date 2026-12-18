@@ -1,0 +1,172 @@
+import Foundation
+import Testing
+@testable import Linda
+
+/// Open WebUI's per-person settings as Linda reads and writes them (the `ui` object the web app shares).
+@MainActor
+struct UserSettingsTests {
+    @Test func defaultsMatchTheWebApp() {
+        let s = UserSettings()
+        #expect(s.titleAuto && s.autoTags && s.autoFollowUps)
+        #expect(!s.webSearchByDefault && !s.responseAutoCopy && !s.speechAutoSend)
+        #expect(s.playbackRate == 1 && s.voice.isEmpty && s.systemPrompt.isEmpty)
+        #expect(s.memory(serverDefault: true) && !s.memory(serverDefault: false))
+    }
+
+    @Test func keysUseTheWebAppsShapes() {
+        let s = UserSettings()
+        s.titleAuto = false
+        s.webSearchByDefault = true
+        s.playbackRate = 1.5
+        s.speechLanguage = "de"
+        s.setVoice("nova", serverDefault: "alloy")
+        #expect(s.ui["title"]?["auto"]?.bool == false)
+        #expect(s.ui["webSearch"]?.string == "always")
+        #expect(s.ui["audio"]?["tts"]?["playbackRate"]?.double == 1.5)
+        #expect(s.ui["audio"]?["tts"]?["voice"]?.string == "nova")
+        #expect(s.ui["audio"]?["tts"]?["defaultVoice"]?.string == "alloy")
+        #expect(s.ui["audio"]?["stt"]?["language"]?.string == "de")
+        s.webSearchByDefault = false
+        #expect(s.ui["webSearch"] == nil)
+    }
+
+    @Test func requestParamsLeaveLindasOwnControlsAlone() {
+        let s = UserSettings()
+        s.setParam("temperature", .number(0.3))
+        s.setParam("stream_response", .bool(false))
+        s.setParam("tool_approval_mode", .string("ask"))
+        s.setParam("custom_params", ["repetition_penalty": .number(1.1)])
+        let p = s.requestParams
+        #expect(p["temperature"]?.double == 0.3)
+        #expect(p["repetition_penalty"]?.double == 1.1)
+        #expect(p["stream_response"] == nil && p["tool_approval_mode"] == nil && p["custom_params"] == nil)
+        s.setParam("temperature", nil)
+        #expect(s.requestParams["temperature"] == nil)
+    }
+
+    @Test func payloadIsTheChangedKeysWithRemovedOnesAsNull() {
+        let ui: [String: JSONValue] = ["autoTags": false, "system": "Be brief", "params": ["temperature": .number(0.2)],
+                                       ThemeLibrary.key: ["slides": []]]
+        let body = UserSettings.payload(ui: ui, changed: ["webSearch", "system", "autoTags"])
+        #expect(body["autoTags"]?.bool == false)
+        #expect(body["system"]?.string == "Be brief")
+        #expect(body["webSearch"]?.isNull == true)
+        #expect(body.count == 3)
+        #expect(body["params"] == nil && body[ThemeLibrary.key] == nil)
+        #expect(UserSettings.payload(ui: ui, changed: []).isEmpty)
+    }
+
+    /// Open WebUI 0.14.1 merges `ui` key by key, so a save sends only what Linda changed: the themes the model's
+    /// save_theme wrote on the server meanwhile are never sent back in their old state.
+    @Test func aSettingsSaveNeverSendsThemesItDidntChange() {
+        let s = UserSettings()
+        s.autoTags = false
+        s.playbackRate = 1.5
+        #expect(s.unsavedKeys == ["autoTags", "audio"])
+        #expect(!s.unsavedKeys.contains(ThemeLibrary.key))
+        s.updateThemes { $0.setDefaultDocTheme("report") }
+        #expect(s.unsavedKeys.contains(ThemeLibrary.key))
+    }
+
+    @Test func theServersAnswerIsTakenForKeysNotBeingChanged() {
+        let local: [String: JSONValue] = ["system": "mine", "autoTags": false]
+        let server: [String: JSONValue] = ["system": "theirs", "autoTags": true, ThemeLibrary.key: ["docs": []]]
+        let merged = UserSettings.merged(local: local, server: server, keeping: ["system"])
+        #expect(merged["system"]?.string == "mine")
+        #expect(merged["autoTags"]?.bool == true)
+        #expect(merged[ThemeLibrary.key] != nil)
+        #expect(UserSettings.merged(local: [:], server: server, keeping: ["system"])["system"] == nil)
+        // A server that replaced `ui` with what was sent lacks the keys that weren't.
+        #expect(UserSettings.replacedWhole(local: local, server: ["system": "mine"], sent: ["system"]))
+        #expect(!UserSettings.replacedWhole(local: local, server: server, sent: ["system"]))
+    }
+
+    @Test func nestedSettersKeepSiblingKeys() {
+        let s = UserSettings()
+        s.titleAuto = false
+        s.playbackRate = 1.5
+        s.speechLanguage = "de"
+        s.setVoice("nova", serverDefault: nil)
+        s.setParam("temperature", .number(0.3))
+        s.setParam("top_p", .number(0.9))
+        s.autoTags = false
+        #expect(s.ui["audio"]?["tts"]?["playbackRate"]?.double == 1.5)
+        #expect(s.ui["audio"]?["tts"]?["voice"]?.string == "nova")
+        #expect(s.ui["audio"]?["stt"]?["language"]?.string == "de")
+        #expect(s.params["temperature"]?.double == 0.3 && s.params["top_p"]?.double == 0.9)
+        #expect(s.ui["title"]?["auto"]?.bool == false)
+        let body = UserSettings.payload(ui: s.ui, changed: s.unsavedKeys)
+        #expect(body.keys.sorted() == ["audio", "autoTags", "params", "title"])
+    }
+
+    /// A save against a stub of Open WebUI 0.14.1: only the changed key goes, and the server's merged answer
+    /// (with a document theme the model saved meanwhile) is taken.
+    @Test func aSaveSendsOnlyTheChangeAndTakesTheMergedAnswer() async throws {
+        URLProtocol.registerClass(SettingsStubServer.self)
+        defer { URLProtocol.unregisterClass(SettingsStubServer.self) }
+        SettingsStubServer.posted = []
+        SettingsStubServer.settings = #"{"ui":{"system":"Be brief","linda_themes":{"docs":[]}}}"#
+        SettingsStubServer.answer = #"{"ui":{"system":"Be brief","autoTags":false,"linda_themes":{"docs":[{"id":"acme","name":"Acme","tokens":{"base":"report"}}]}}}"#
+        let api = APIClient(baseURL: URL(string: "https://settings.linda.test")!, token: "t")
+        let s = UserSettings()
+        await s.load(api: api)
+        s.autoTags = false
+        for _ in 0..<300 where s.themes.docs.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let sent = try #require(SettingsStubServer.posted.first)
+        #expect(sent["ui"]?.object?.keys.sorted() == ["autoTags"])
+        #expect(s.themes.docs.map(\.id) == ["acme"])
+        #expect(s.ui["system"]?.string == "Be brief" && s.autoTags == false)
+        s.reset()
+    }
+
+    @Test func nothingChangesOrSavesBeforeTheSettingsLoad() async {
+        let s = UserSettings()
+        // Nothing listens on port 9, so the load fails and the settings stay unloaded.
+        await s.load(api: APIClient(baseURL: URL(string: "http://127.0.0.1:9")!, token: nil))
+        #expect(!s.isLoaded)
+        s.titleAuto = false
+        #expect(s.lastError == UserSettings.notLoadedMessage)
+        #expect(s.ui.isEmpty)
+        s.reset()
+    }
+}
+
+/// Open WebUI's settings on settings.linda.test: GET answers `settings`, a POST to update is recorded and
+/// answered with `answer`.
+final class SettingsStubServer: URLProtocol {
+    nonisolated(unsafe) static var settings = "{}"
+    nonisolated(unsafe) static var answer = "{}"
+    nonisolated(unsafe) static var posted: [JSONValue] = []
+
+    override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "settings.linda.test" }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        var body = "{}"
+        var status = 404
+        if request.url?.path == "/api/v1/users/user/settings" { body = Self.settings; status = 200 }
+        if request.url?.path == "/api/v1/users/user/settings/update" {
+            var data = request.httpBody ?? Data()
+            if data.isEmpty, let stream = request.httpBodyStream {
+                stream.open()
+                var buffer = [UInt8](repeating: 0, count: 4096)
+                while stream.hasBytesAvailable {
+                    let n = stream.read(&buffer, maxLength: buffer.count)
+                    if n <= 0 { break }
+                    data.append(buffer, count: n)
+                }
+                stream.close()
+            }
+            if let json = try? JSONDecoder().decode(JSONValue.self, from: data) { Self.posted.append(json) }
+            body = Self.answer
+            status = 200
+        }
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"]) else { return }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}

@@ -105,8 +105,20 @@ struct SubAgentCallView: View {
         return result.hasPrefix("Error") || SubAgent.json(.string(result))?["error"] != nil
     }
 
-    /// The sub-agent's own chat, once Open WebUI has made it (native sub-agents only).
-    private var chatId: String? { source == .native ? result.flatMap(SubAgent.chatId) : nil }
+    /// The chat the call is in.
+    private var parent: ChatController? { app.currentChatId.flatMap { app.loadedController(for: $0) } }
+
+    /// The sub-agent's own chat (native sub-agents only): named in the result, or while it works,
+    /// the chat's sub-agent thread with its title, so it opens as soon as it starts.
+    private var chatId: String? {
+        guard source == .native else { return nil }
+        return parent?.subAgentChatId(for: item, result: result) ?? result.flatMap(SubAgent.chatId)
+    }
+
+    /// It asked the person something in its thread and waits for the answer.
+    private var waiting: Bool {
+        running && chatId.map { id in parent?.children.contains { $0.id == id && $0.status == "waiting" } == true } == true
+    }
 
     private var modelId: String? { SubAgent.json(item["arguments"])?["model_id"]?.string }
     private var modelLabel: String {
@@ -120,6 +132,7 @@ struct SubAgentCallView: View {
     }
 
     private var status: String {
+        if waiting { return "Waiting for you" }
         if running { return "Working" }
         if failed { return "Failed" }
         if background { return "Running in background" }
@@ -143,7 +156,7 @@ struct SubAgentCallView: View {
                     if let chatId { app.openSubAgentThread(chatId) } else { toggle() }
                 } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: tasks.count > 1 ? "person.2" : "person.crop.circle.badge.checkmark")
+                        Image(systemName: "text.append")
                             .font(.system(size: 14, weight: .light))
                             .foregroundStyle(Palette.secondaryText)
                             .frame(width: 20)
@@ -162,6 +175,7 @@ struct SubAgentCallView: View {
                 }
                 .buttonStyle(HoverButtonStyle(inset: 0, cornerRadius: 10))
                 .tip(chatId != nil ? "Open thread" : expanded ? "Hide details" : "Show task and report")
+                .uiTestID("subagent.call.\(item["call_id"]?.string ?? item["id"]?.string ?? "")")
                 if chatId != nil {
                     Button { toggle() } label: { chevron.frame(width: 16, height: 16) }
                         .buttonStyle(IconButtonStyle())

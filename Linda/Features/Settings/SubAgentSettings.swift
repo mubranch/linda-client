@@ -31,7 +31,7 @@ struct SubAgentSettings: View {
             SettingsGroup("Sub-agents") {
                 SettingRow("Sub-agents",
                            detail: "Lets models hand focused work to a sub-agent that runs with the same tools, in its own chat, and reports back.") {
-                    Toggle("Sub-agents", isOn: $form.enabled).labelsHidden().toggleStyle(.accentSwitch)
+                    Toggle("Sub-agents", isOn: $form.enabled).labelsHidden().toggleStyle(.switch)
                 }
                 if form.enabled {
                     SettingRow("Models",

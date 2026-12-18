@@ -18,9 +18,12 @@ final class APIClient: Sendable {
 
     func withToken(_ token: String?) -> APIClient { APIClient(baseURL: baseURL, token: token) }
 
+    /// Posted (with this client as `object`) when a request that carried a token gets 401: the session expired or was revoked.
+    static let unauthorizedNotification = Notification.Name("Linda.unauthorized")
+
     // MARK: Plumbing
 
-    private func request(_ method: String, _ path: String, query: [String: String] = [:]) -> URLRequest {
+    fileprivate func request(_ method: String, _ path: String, query: [String: String] = [:]) -> URLRequest {
         var components = URLComponents(url: baseURL.appending(path: path), resolvingAgainstBaseURL: false)!
         if !query.isEmpty {
             components.queryItems = query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
@@ -32,10 +35,16 @@ final class APIClient: Sendable {
         return req
     }
 
-    private func send(_ req: URLRequest) async throws -> Data {
+    /// `reportsUnauthorized` false keeps a 401 from ending the session: Open WebUI also answers 401 when
+    /// the account lacks a permission, as the workspace routes do.
+    fileprivate func send(_ req: URLRequest, reportsUnauthorized: Bool = true) async throws -> Data {
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
+            if status == 401, reportsUnauthorized, req.value(forHTTPHeaderField: "Authorization") != nil,
+               await sessionIsRejected() {
+                NotificationCenter.default.post(name: Self.unauthorizedNotification, object: self)
+            }
             var message = HTTPURLResponse.localizedString(forStatusCode: status).capitalized
             if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
                 message = json["detail"]?.string ?? json["detail"]?[0]?["msg"]?.string ?? json["message"]?.string ?? message
@@ -45,13 +54,39 @@ final class APIClient: Sendable {
         return data
     }
 
-    func get<T: Decodable>(_ path: String, query: [String: String] = [:], as: T.Type = T.self) async throws -> T {
-        try JSONDecoder().decode(T.self, from: try await send(request("GET", path, query: query)))
+    /// Whether the server rejects the session itself. Open WebUI also answers 401 for a route the account
+    /// may not use or a chat that's gone (deleting without chat.delete, pinning a deleted chat), so a 401
+    /// ends the session only when the session check answers 401 too; no answer keeps it.
+    private func sessionIsRejected() async -> Bool {
+        do {
+            _ = try await send(request("GET", "/api/v1/auths/"), reportsUnauthorized: false)
+            return false
+        } catch let error as APIError {
+            return error.status == 401
+        } catch {
+            return false
+        }
+    }
+
+    func get<T: Decodable>(_ path: String, query: [String: String] = [:], as: T.Type = T.self,
+                           reportsUnauthorized: Bool = true) async throws -> T {
+        try await decode(T.self, from: try await send(request("GET", path, query: query), reportsUnauthorized: reportsUnauthorized))
     }
 
     @discardableResult
     func post<T: Decodable>(_ path: String, body: JSONValue? = nil, as: T.Type = T.self) async throws -> T {
-        try JSONDecoder().decode(T.self, from: try await postRaw(path, body: body))
+        try await decode(T.self, from: try await postRaw(path, body: body))
+    }
+
+    /// JSONValue responses (most of them, including the largest) are parsed off the main actor. Other types
+    /// have main-actor Decodable conformances, so they are decoded here as before.
+    private func decode<T: Decodable>(_ type: T.Type, from data: Data) async throws -> T {
+        if T.self == JSONValue.self, let value = try await Self.parseJSON(data) as? T { return value }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    @concurrent nonisolated static func parseJSON(_ data: Data) async throws -> JSONValue {
+        try JSONValue.parse(data)
     }
 
     private func postRaw(_ path: String, body: JSONValue?) async throws -> Data {
@@ -71,22 +106,28 @@ final class APIClient: Sendable {
         var req = request("POST", path, query: query)
         let boundary = "linda-\(UUID().uuidString)"
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try await Self.multipartBody(fileURL: fileURL, mimeType: Self.mimeType(for: fileURL),
+                                                    fields: fields, boundary: boundary)
+        req.timeoutInterval = 600
+        return try await send(req)
+    }
+
+    /// Reads the file and builds the body off the main actor: a large file would otherwise freeze the UI.
+    @concurrent nonisolated static func multipartBody(fileURL: URL, mimeType: String, fields: [String: String], boundary: String) async throws -> Data {
         var body = Data()
         for (key, value) in fields {
             body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(key)\"\r\n\r\n\(value)\r\n")
         }
         let name = fileURL.lastPathComponent.replacingOccurrences(of: "\"", with: "")
         body.append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(name)\"\r\n")
-        body.append("Content-Type: \(Self.mimeType(for: fileURL))\r\n\r\n")
+        body.append("Content-Type: \(mimeType)\r\n\r\n")
         body.append(try Data(contentsOf: fileURL))
         body.append("\r\n--\(boundary)--\r\n")
-        req.httpBody = body
-        req.timeoutInterval = 600
-        return try await send(req)
+        return body
     }
 
     static func isImage(_ url: URL) -> Bool {
-        ["png", "jpg", "jpeg", "heic", "gif", "webp", "tiff", "bmp"].contains(url.pathExtension.lowercased())
+        ["png", "jpg", "jpeg", "heic", "gif", "webp", "tiff", "tif", "bmp"].contains(url.pathExtension.lowercased())
     }
 
     static func mimeType(for url: URL) -> String {
@@ -98,6 +139,8 @@ final class APIClient: Sendable {
         case "heic": "image/heic"
         case "gif": "image/gif"
         case "webp": "image/webp"
+        case "tiff", "tif": "image/tiff"
+        case "bmp": "image/bmp"
         case "m4a": "audio/mp4"
         case "wav": "audio/wav"
         case "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -111,13 +154,120 @@ final class APIClient: Sendable {
     func tools() async throws -> [ToolItem] { try await get("/api/v1/tools/") }
     func machines() async throws -> [Machine] { try await get("/api/v1/machines/") }
 
+    /// Whether a machine answers through Open WebUI's proxy: its working directory, a cheap read every
+    /// Open Terminal serves. A 401 here is the machine's, not the session's, so it doesn't sign out.
+    func machineReachable(_ id: String) async -> Bool {
+        let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) ?? id
+        // Escaped here, once: `request` escapes its path again, which would turn "%" into "%25".
+        var req = request("GET", "/api/v1/machines")
+        req.url = req.url.flatMap { URL(string: $0.absoluteString + "/\(escaped)/files/cwd") }
+        req.timeoutInterval = 6
+        return (try? await send(req, reportsUnauthorized: false)) != nil
+    }
+
+    /// Saves the chat's machine on the server, where Open WebUI's web app keeps it (`chat.machine_id`).
+    func setChatMachine(_ chatId: String, machineId: String?) async throws {
+        let _: JSONValue = try await post("/api/v1/chats/\(chatId)",
+                                          body: ["chat": ["machine_id": machineId.map { .string($0) } ?? .null]])
+    }
+    /// The person's saved prompts (Workspace › Prompts), for slash commands.
+    func prompts() async throws -> [PromptCommand] { PromptCommand.list(from: try await get("/api/v1/prompts/")) }
+    /// The person's skills (Workspace › Skills), for `$` mentions, the `/` list and the + menu's Skills.
+    func skills() async throws -> [SkillItem] { SkillItem.list(from: try await get("/api/v1/skills/")) }
+
+    // MARK: Workspace (skills and prompts)
+
+    /// A change in Workspace › Skills or Prompts. Open WebUI answers 401 both for a missing permission
+    /// (`workspace.skills`, `workspace.prompts`) and for someone else's item, so 401 and 403 become `denied`
+    /// instead of ending the session.
+    private func workspace(_ method: String, _ path: String, body: JSONValue? = nil, denied: String) async throws -> JSONValue {
+        var req = request(method, path)
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONEncoder().encode(body)
+        }
+        do {
+            return try await Self.parseJSON(try await send(req, reportsUnauthorized: false))
+        } catch let error as APIError where error.status == 401 || error.status == 403 {
+            throw APIError(status: error.status, message: denied)
+        }
+    }
+
+    /// Every skill the person can see, switched-off ones included (without their instructions).
+    func workspaceSkills() async throws -> [WorkspaceSkill] { WorkspaceSkill.list(from: try await get("/api/v1/skills/")) }
+
+    /// One skill with its SKILL.md instructions.
+    func workspaceSkill(_ id: String) async throws -> WorkspaceSkill {
+        let json = try await workspace("GET", "/api/v1/skills/id/\(id)", denied: "Your account can't open this skill.")
+        guard let skill = WorkspaceSkill(json: json) else { throw APIError(status: 0, message: "The server didn't return the skill.") }
+        return skill
+    }
+
+    func createSkill(_ body: JSONValue) async throws {
+        _ = try await workspace("POST", "/api/v1/skills/create", body: body, denied: "Your account can't create skills on this server.")
+    }
+
+    func updateSkill(_ id: String, body: JSONValue) async throws {
+        _ = try await workspace("POST", "/api/v1/skills/id/\(id)/update", body: body, denied: "Your account can't change this skill.")
+    }
+
+    func toggleSkill(_ id: String) async throws {
+        _ = try await workspace("POST", "/api/v1/skills/id/\(id)/toggle", denied: "Your account can't change this skill.")
+    }
+
+    func deleteSkill(_ id: String) async throws {
+        _ = try await workspace("DELETE", "/api/v1/skills/id/\(id)/delete", denied: "Your account can't delete this skill.")
+    }
+
+    /// A workspace tool with its source, or nil when the server has none by that id.
+    func tool(_ id: String) async throws -> JSONValue? {
+        do {
+            return try await workspace("GET", "/api/v1/tools/id/\(id)", denied: "Your account can't open this tool.")
+        } catch let error as APIError where error.status == 404 || error.status == 400 {
+            return nil
+        }
+    }
+
+    func createTool(_ body: JSONValue) async throws {
+        _ = try await workspace("POST", "/api/v1/tools/create", body: body, denied: "Your account can't create tools on this server.")
+    }
+
+    func updateTool(_ id: String, body: JSONValue) async throws {
+        _ = try await workspace("POST", "/api/v1/tools/id/\(id)/update", body: body, denied: "Your account can't change this tool.")
+    }
+
+    /// The person's prompts for Workspace › Prompts, with the server's ids.
+    func workspacePrompts() async throws -> [WorkspacePrompt] { WorkspacePrompt.list(from: try await get("/api/v1/prompts/")) }
+
+    func createPrompt(_ body: JSONValue) async throws {
+        _ = try await workspace("POST", "/api/v1/prompts/create", body: body, denied: "Your account can't create prompts on this server.")
+    }
+
+    /// Open WebUI 0.7 and later address a prompt by id; older servers by its command.
+    func updatePrompt(_ prompt: WorkspacePrompt, body: JSONValue) async throws {
+        let path = prompt.hasServerID ? "/api/v1/prompts/id/\(prompt.id)/update" : "/api/v1/prompts/command/\(prompt.command)/update"
+        _ = try await workspace("POST", path, body: body, denied: "Your account can't change this prompt.")
+    }
+
+    func deletePrompt(_ prompt: WorkspacePrompt) async throws {
+        let path = prompt.hasServerID ? "/api/v1/prompts/id/\(prompt.id)/delete" : "/api/v1/prompts/command/\(prompt.command)/delete"
+        _ = try await workspace("DELETE", path, denied: "Your account can't delete this prompt.")
+    }
+
     func signIn(email: String, password: String) async throws -> SessionUser {
         try await post("/api/v1/auths/signin", body: ["email": .string(email), "password": .string(password)])
     }
 
     func sessionUser() async throws -> SessionUser { try await get("/api/v1/auths/") }
 
-    func signOut() async { _ = try? await send(request("POST", "/api/v1/auths/signout")) }
+    func signOut() async {
+        do {
+            _ = try await send(request("POST", "/api/v1/auths/signout"))
+        } catch let error as APIError where error.status == 405 {
+            // Open WebUI up to v0.8.12 signs out with GET.
+            _ = try? await send(request("GET", "/api/v1/auths/signout"))
+        } catch {}
+    }
 
     // MARK: Models
 
@@ -188,23 +338,85 @@ final class APIClient: Sendable {
 
     // MARK: Chats
 
-    func chats(page: Int = 1) async throws -> [ChatSummary] {
-        // Chats Open WebUI keeps in folders are listed with the rest.
-        try await get("/api/v1/chats/", query: ["page": "\(page)", "include_folders": "true"])
+    /// Every chat, page by page (the server sends at most 60 a page).
+    /// The chat list as Open WebUI's sidebar asks for it. Pinned chats are left out (they have their own
+    /// list), and so are chats in folders unless `includeFolders`: they show inside their folders.
+    func chats(includeFolders: Bool = false, sortBy: String = "updated_at", status: String = "active") async throws -> [ChatSummary] {
+        try await Self.collectPages(pageSize: 60, id: \.id) {
+            try await self.get("/api/v1/chats/", query: [
+                "page": "\($0)", "include_folders": "\(includeFolders)", "sort_by": sortBy, "status": status
+            ])
+        }
     }
+
+    /// The newest chats of every kind (in folders and pinned ones included), one page of 60, as Open WebUI's
+    /// search lists them before anything is typed.
+    func recentChats() async throws -> [ChatSummary] {
+        try await get("/api/v1/chats/", query: ["page": "1", "include_folders": "true", "include_pinned": "true"])
+    }
+
+    // MARK: Folders
+
+    func folders() async throws -> [ChatFolder] { try await get("/api/v1/folders/") }
+    /// A folder's own chats (not its subfolders'), unread first, ten a page.
+    func folderChats(_ folderId: String) async throws -> [ChatSummary] {
+        try await Self.collectPages(pageSize: 10, id: \.id) {
+            try await self.get("/api/v1/chats/folder/\(folderId)/list", query: ["page": "\($0)"])
+        }
+    }
+    func createFolder(name: String, parentId: String?) async throws {
+        var body: [String: JSONValue] = ["name": .string(name)]
+        if let parentId { body["parent_id"] = .string(parentId) }
+        let _: JSONValue = try await post("/api/v1/folders/", body: .object(body))
+    }
+    func renameFolder(_ id: String, name: String) async throws {
+        let _: JSONValue = try await post("/api/v1/folders/\(id)/update", body: ["name": .string(name)])
+    }
+    func setFolderExpanded(_ id: String, _ expanded: Bool) async throws {
+        let _: JSONValue = try await post("/api/v1/folders/\(id)/update/expanded", body: ["is_expanded": .bool(expanded)])
+    }
+    /// Deletes a folder and its subfolders. With `deleteContents` false their chats move out to the chat list.
+    func deleteFolder(_ id: String, deleteContents: Bool) async throws {
+        _ = try await send(request("DELETE", "/api/v1/folders/\(id)", query: ["delete_contents": "\(deleteContents)"]))
+    }
+    func markFolderRead(_ id: String) async throws { let _: JSONValue = try await post("/api/v1/folders/\(id)/read") }
+    /// Moves a chat into a folder, or out of any folder with nil.
+    func moveChat(_ id: String, toFolder folderId: String?) async throws {
+        let _: JSONValue = try await post("/api/v1/chats/\(id)/folder", body: ["folder_id": folderId.map { .string($0) } ?? .null])
+    }
+    /// Sets top-level fields of a chat's stored data; the server keeps the rest.
+    func updateChatFields(_ id: String, _ fields: [String: JSONValue]) async throws {
+        let _: JSONValue = try await post("/api/v1/chats/\(id)", body: ["chat": .object(fields)])
+    }
+    func markAllChatsRead() async throws { let _: JSONValue = try await post("/api/v1/chats/read") }
+    func markChatUnread(_ id: String) async throws { let _: JSONValue = try await post("/api/v1/chats/\(id)/unread") }
     func pinnedChats() async throws -> [ChatSummary] { try await get("/api/v1/chats/pinned") }
-    func archivedChats() async throws -> [ChatSummary] { try await get("/api/v1/chats/archived") }
+    func archivedChats() async throws -> [ChatSummary] {
+        try await Self.collectPages(pageSize: 60, id: \.id) {
+            try await self.get("/api/v1/chats/archived", query: ["page": "\($0)"])
+        }
+    }
     func searchChats(_ text: String) async throws -> [ChatSummary] {
         try await get("/api/v1/chats/search", query: ["text": text])
     }
-    func chat(_ id: String) async throws -> ChatRecord { try await get("/api/v1/chats/\(id)") }
+    /// Open WebUI answers 401 for a chat that's gone or not this account's ("not found"), so that 401
+    /// doesn't end the session: a thread or chat deleted elsewhere while open here only fails to load.
+    func chat(_ id: String) async throws -> ChatRecord {
+        try ChatRecord(json: try await get("/api/v1/chats/\(id)", reportsUnauthorized: false))
+    }
 
     func renameChat(_ id: String, title: String) async throws {
         let _: JSONValue = try await post("/api/v1/chats/\(id)", body: ["chat": ["title": .string(title)]])
     }
     func resolveToolCall(_ callId: String, message messageId: String, chat id: String, approve: Bool) async throws {
-        let _: JSONValue = try await post("/api/v1/chats/\(id)/messages/\(messageId)/resolve",
-                                          body: ["call_id": .string(callId), "action": .string(approve ? "approve" : "reject")])
+        try await resolveToolCall(callId, message: messageId, chat: id, action: approve ? "approve" : "reject")
+    }
+    /// Resolves a saved tool call: approve, reject, or answer (an `ask_user` call, with `answers`).
+    func resolveToolCall(_ callId: String, message messageId: String, chat id: String, action: String,
+                         extra: [String: JSONValue] = [:]) async throws {
+        var body: [String: JSONValue] = ["call_id": .string(callId), "action": .string(action)]
+        body.merge(extra) { _, new in new }
+        let _: JSONValue = try await post("/api/v1/chats/\(id)/messages/\(messageId)/resolve", body: .object(body))
     }
     func deleteMessage(_ messageId: String, inChat id: String) async throws {
         try await delete("/api/v1/chats/\(id)/messages/\(messageId)")
@@ -225,9 +437,11 @@ final class APIClient: Sendable {
 
     /// Saves a new chat from a chat JSON (history, models, title) and returns it.
     func createChat(_ chat: JSONValue) async throws -> ChatRecord {
-        try await post("/api/v1/chats/new", body: ["chat": chat])
+        try ChatRecord(json: try await post("/api/v1/chats/new", body: ["chat": chat]))
     }
     func deleteChat(_ id: String) async throws { try await delete("/api/v1/chats/\(id)") }
+    /// A chat's threads (`GET /api/v1/chats/{id}/children`): its sub-agents, background commands and timers.
+    func chatChildren(_ id: String) async throws -> [ChatChild] { try await get("/api/v1/chats/\(id)/children", reportsUnauthorized: false) }
     func cancelRuns(chatId: String) async throws {
         let _: JSONValue = try await post("/api/v1/chats/\(chatId)/runs/cancel", body: [:])
     }
@@ -238,6 +452,18 @@ final class APIClient: Sendable {
     }
 
     /// Replaces a saved message's text, as Open WebUI does with what an action returns.
+    /// Saves messages into a chat's history, as the web app's updateChat does: the server merges them by
+    /// id with what it has (each one sent replaces the stored copy) and rebuilds the tree from parent ids.
+    func saveHistory(_ id: String, messages: [String: JSONValue], currentId: String?) async throws {
+        var history: [String: JSONValue] = ["messages": .object(messages)]
+        if let currentId { history["currentId"] = .string(currentId) }
+        let _: JSONValue = try await post("/api/v1/chats/\(id)", body: ["chat": ["history": .object(history)]])
+    }
+    /// A rating's feedback for Admin › Evaluations: a new one, or an update of the one saved before.
+    func saveFeedback(_ feedback: JSONValue, id: String?) async throws -> JSONValue {
+        if let id { return try await post("/api/v1/evaluations/feedback/\(id)", body: feedback) }
+        return try await post("/api/v1/evaluations/feedback", body: feedback)
+    }
     func updateMessageContent(_ messageId: String, inChat id: String, content: String) async throws {
         let _: JSONValue = try await post("/api/v1/chats/\(id)/messages/\(messageId)", body: ["content": .string(content)])
     }
@@ -248,8 +474,10 @@ final class APIClient: Sendable {
     func valves(_ collection: String, id: String, user: Bool) async throws -> (spec: JSONValue?, values: JSONValue?) {
         let base = "/api/v1/\(collection)/id/\(id)/valves" + (user ? "/user" : "")
         let spec: JSONValue = try await get(base + "/spec")
-        let values: JSONValue? = try? await get(base)
-        return (spec.isNull ? nil : spec, values)
+        // The server answers null when nothing is saved, so a thrown error is a real failure: saving over
+        // values that couldn't be read would erase them.
+        let values: JSONValue = try await get(base)
+        return (spec.isNull ? nil : spec, values.isNull ? nil : values)
     }
 
     func updateValves(_ collection: String, id: String, user: Bool, values: JSONValue) async throws -> JSONValue {
@@ -280,14 +508,49 @@ final class APIClient: Sendable {
     func file(_ id: String) async throws -> UploadedFile { try await get("/api/v1/files/\(id)") }
     /// Waits until the server has extracted and embedded an uploaded file.
     func waitUntilProcessed(_ id: String) async throws {
+        var failures = 0
         for _ in 0..<240 {
-            let status: JSONValue = try await get("/api/v1/files/\(id)/process/status")
+            try Task.checkCancellation()
+            let status: JSONValue
+            do {
+                status = try await get("/api/v1/files/\(id)/process/status")
+                failures = 0
+            } catch {
+                // A few dropped polls are tolerated; a run of them is a real failure.
+                try Task.checkCancellation()
+                failures += 1
+                if failures >= 3 { throw error }
+                try await Task.sleep(for: .milliseconds(750))
+                continue
+            }
             switch status["status"]?.string {
             case "completed": return
             case "failed": throw APIError(status: 422, message: status["error"]?.string ?? "Processing failed")
             default: try await Task.sleep(for: .milliseconds(750))
             }
         }
+        throw APIError(status: 408, message: "The server is still processing the file. Try again in a moment.")
+    }
+
+    /// An image a reply links to: a data: URL's bytes, a path or link on this server fetched with the session,
+    /// or a link elsewhere fetched without it (the token never leaves this server).
+    func markdownImage(_ link: String) async throws -> Data {
+        if link.hasPrefix("data:"), let comma = link.firstIndex(of: ",") {
+            let header = link[..<comma], payload = String(link[link.index(after: comma)...])
+            let data = header.hasSuffix(";base64") ? Data(base64Encoded: payload) : payload.removingPercentEncoding?.data(using: .utf8)
+            guard let data else { throw APIError(status: 0, message: "Couldn't read the image") }
+            return data
+        }
+        guard let url = URL(string: link, relativeTo: baseURL)?.absoluteURL, let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http" else { throw APIError(status: 0, message: "Couldn't open the image") }
+        var req = URLRequest(url: url)
+        req.setValue("image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        if url.scheme == baseURL.scheme, url.host == baseURL.host, url.port == baseURL.port, let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw APIError(status: (response as? HTTPURLResponse)?.statusCode ?? 0, message: "Couldn't load the image")
+        }
+        return data
     }
 
     /// Downloads an uploaded file's bytes, with the file name the server reports.
@@ -313,9 +576,11 @@ final class APIClient: Sendable {
 
     // MARK: Audio
 
-    func transcribe(_ fileURL: URL) async throws -> String {
-        let data = try await multipart("/api/v1/audio/transcriptions", fileURL: fileURL)
-        return (try JSONDecoder().decode(JSONValue.self, from: data))["text"]?.string ?? ""
+    /// `language` is an ISO code such as "en"; nil lets the server detect it.
+    func transcribe(_ fileURL: URL, language: String? = nil) async throws -> String {
+        let fields = language.map { ["language": $0] } ?? [:]
+        let data = try await multipart("/api/v1/audio/transcriptions", fileURL: fileURL, fields: fields)
+        return (try await Self.parseJSON(data))["text"]?.string ?? ""
     }
 
     func speech(_ text: String, voice: String?) async throws -> Data {
@@ -325,6 +590,185 @@ final class APIClient: Sendable {
     }
 }
 
+// MARK: Account, memory and data
+
+struct Memory: Decodable, Identifiable, Hashable, Sendable {
+    var id: String
+    var content: String
+    var updatedAt: Int
+    enum CodingKeys: String, CodingKey { case id, content; case updatedAt = "updated_at" }
+}
+
+struct SharedChat: Decodable, Identifiable, Hashable, Sendable {
+    var id: String
+    var title: String
+    var shareId: String?
+    var updatedAt: Int
+    enum CodingKeys: String, CodingKey { case id, title; case shareId = "share_id"; case updatedAt = "updated_at" }
+}
+
+struct ServerFile: Decodable, Identifiable, Hashable, Sendable {
+    var id: String
+    var userId: String
+    var filename: String
+    var createdAt: Int
+    var size: Int?
+    enum CodingKeys: String, CodingKey { case id, filename, meta; case userId = "user_id"; case createdAt = "created_at" }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        userId = try c.decode(String.self, forKey: .userId)
+        filename = try c.decode(String.self, forKey: .filename)
+        createdAt = try c.decode(Int.self, forKey: .createdAt)
+        size = (try? c.decode(JSONValue.self, forKey: .meta))?["size"]?.int
+    }
+}
+
+extension APIClient {
+    /// The signed-in person with their profile (bio, gender, birth date, picture).
+    func profile() async throws -> JSONValue { try await get("/api/v1/auths/") }
+
+    func updateProfile(_ fields: JSONValue) async throws {
+        let _: JSONValue = try await post("/api/v1/auths/update/profile", body: fields)
+    }
+
+    func updatePassword(current: String, new: String) async throws {
+        let _: JSONValue = try await post("/api/v1/auths/update/password",
+                                          body: ["password": .string(current), "new_password": .string(new)])
+    }
+
+    /// The API key's hint (it isn't shown again after it's made), or nil when there's none.
+    func apiKeyHint() async throws -> String? {
+        do { return (try await get("/api/v1/auths/api_key") as JSONValue)["api_key"]?.string }
+        catch let error as APIError where error.status == 404 { return nil }
+    }
+    func createAPIKey() async throws -> String {
+        let result: JSONValue = try await post("/api/v1/auths/api_key")
+        guard let key = result["api_key"]?.string else { throw APIError(status: 0, message: "The server didn't return a key.") }
+        return key
+    }
+    func deleteAPIKey() async throws { try await delete("/api/v1/auths/api_key") }
+
+    func memories() async throws -> [Memory] { try await get("/api/v1/memories/") }
+    func addMemory(_ content: String) async throws {
+        let _: JSONValue = try await post("/api/v1/memories/add", body: ["content": .string(content)])
+    }
+    func updateMemory(_ id: String, content: String) async throws {
+        let _: JSONValue = try await post("/api/v1/memories/\(id)/update", body: ["content": .string(content)])
+    }
+    func deleteMemory(_ id: String) async throws { try await delete("/api/v1/memories/\(id)") }
+    func deleteAllMemories() async throws { try await delete("/api/v1/memories/delete/user") }
+
+    /// Voices the server's text-to-speech offers.
+    func voices() async throws -> [(id: String, name: String)] {
+        let result: JSONValue = try await get("/api/v1/audio/voices")
+        return (result["voices"]?.array ?? []).compactMap { v in
+            guard let id = v["id"]?.string else { return nil }
+            return (id, v["name"]?.string ?? id)
+        }
+    }
+
+    /// Every chat with its messages, as Open WebUI's Export Chats writes them.
+    func exportChats() async throws -> Data {
+        try await Self.normalizedChatExportOffMain(try await send(request("GET", "/api/v1/chats/all")))
+    }
+    @concurrent nonisolated private static func normalizedChatExportOffMain(_ data: Data) async throws -> Data {
+        try normalizedChatExport(data)
+    }
+
+    /// A chat export as a JSON array. Current servers stream NDJSON (one chat per line); older ones send an array.
+    nonisolated static func normalizedChatExport(_ data: Data) throws -> Data {
+        if let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]), json is [Any] {
+            return data
+        }
+        var items: [Any] = []
+        for line in data.split(separator: UInt8(ascii: "\n")) {
+            let trimmed = String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            guard let item = try? JSONSerialization.jsonObject(with: Data(trimmed.utf8), options: [.fragmentsAllowed]) else {
+                throw APIError(status: 0, message: "That file isn't an Open WebUI chat export.")
+            }
+            if let list = item as? [Any] { items += list } else { items.append(item) }
+        }
+        return try JSONSerialization.data(withJSONObject: items)
+    }
+    func importChats(_ chats: [JSONValue]) async throws {
+        let _: JSONValue = try await post("/api/v1/chats/import", body: ["chats": .array(chats)])
+    }
+    func archiveAllChats() async throws { let _: JSONValue = try await post("/api/v1/chats/archive/all") }
+    func unarchiveAllChats() async throws { let _: JSONValue = try await post("/api/v1/chats/unarchive/all") }
+    func deleteAllChats() async throws { try await delete("/api/v1/chats/") }
+
+    func sharedChats() async throws -> [SharedChat] {
+        try await Self.collectPages(pageSize: 60, id: \.id) {
+            try await self.get("/api/v1/chats/shared", query: ["page": "\($0)"])
+        }
+    }
+    func unshareChat(_ id: String) async throws { try await delete("/api/v1/chats/\(id)/share") }
+
+    /// Every file, page by page. The page size depends on the server, so this stops at an empty page or one with nothing new.
+    func files() async throws -> [ServerFile] {
+        try await Self.collectPages(pageSize: nil, id: \.id) { try await self.files(page: $0) }
+    }
+    func files(page: Int) async throws -> [ServerFile] {
+        try await get("/api/v1/files/", query: ["page": String(page), "content": "false"], as: ItemsOrArray<ServerFile>.self).items
+    }
+
+    /// Reads pages 1, 2, … until one is empty, shorter than `pageSize`, or adds nothing new (a server that
+    /// ignores `page` sends the same list again), and never more than `maxPages`. Items are kept once, by id.
+    static func collectPages<T: Sendable, ID: Hashable>(
+        pageSize: Int?, maxPages: Int = 50, id: (T) -> ID, fetch: (Int) async throws -> [T]
+    ) async throws -> [T] {
+        var all: [T] = []
+        var seen = Set<ID>()
+        for page in 1...maxPages {
+            let items = try await fetch(page)
+            var added = 0
+            for item in items where seen.insert(id(item)).inserted {
+                all.append(item)
+                added += 1
+            }
+            if items.isEmpty || added == 0 { break }
+            if let pageSize, items.count < pageSize { break }
+        }
+        return all
+    }
+    func deleteFile(_ id: String) async throws { try await delete("/api/v1/files/\(id)") }
+}
+
 private extension Data {
-    mutating func append(_ string: String) { append(Data(string.utf8)) }
+    nonisolated mutating func append(_ string: String) { append(Data(string.utf8)) }
+}
+
+extension ChatRecord {
+    /// A chat parsed as JSONValue (off the main actor), read with the same rules as its Decodable conformance.
+    init(json: JSONValue) throws {
+        func fail(_ key: String) -> DecodingError {
+            .dataCorrupted(.init(codingPath: [], debugDescription: "Chat field \(key) is missing or has the wrong type."))
+        }
+        func optional<V>(_ key: String, _ read: (JSONValue) -> V?) throws -> V? {
+            guard let value = json[key], !value.isNull else { return nil }
+            guard let read = read(value) else { throw fail(key) }
+            return read
+        }
+        guard json.object != nil else { throw fail("chat") }
+        guard let id = json["id"]?.stringValue else { throw fail("id") }
+        guard let title = json["title"]?.stringValue else { throw fail("title") }
+        guard let chat = json["chat"] else { throw fail("chat") }
+        guard let archived = json["archived"]?.bool else { throw fail("archived") }
+        let pinned = try optional("pinned") { $0.bool }
+        let runIds = try optional("run_ids") { value -> [String]? in
+            guard let list = value.array else { return nil }
+            let strings = list.compactMap(\.stringValue)
+            return strings.count == list.count ? strings : nil
+        }
+        let sequences = json["stream_sequences"]?.object?.compactMapValues(\.int)
+        self.init(id: id, title: title, chat: chat, pinned: pinned, archived: archived, runIds: runIds,
+                  streamSequences: sequences?.isEmpty == false ? sequences : nil)
+    }
+}
+
+private extension JSONValue {
+    /// Only a JSON string (`string` also renders numbers).
+    var stringValue: String? { if case .string(let s) = self { return s }; return nil }
 }

@@ -22,7 +22,7 @@ struct AuthoringSettings: View {
                     SettingRow(kind.title, detail: kind.detail + " " + summary(kind)) {
                         Toggle(kind.title, isOn: Binding(get: { loaded && states.allSatisfy { $0.isOn(kind) } },
                                                          set: { on in Task { await setAll(kind, on: on) } }))
-                            .labelsHidden().toggleStyle(.accentSwitch).disabled(!loaded || working)
+                            .labelsHidden().toggleStyle(.switch).disabled(!loaded || working)
                     }
                 }
                 SettingRow("Re-apply", detail: "Turn them all off on any model that doesn't have them set yet. Linda also does this on every launch.") {
@@ -54,7 +54,7 @@ struct AuthoringSettings: View {
                                 HStack(spacing: 8) {
                                     Toggle(kind.title, isOn: Binding(get: { state.isOn(kind) },
                                                                      set: { on in Task { await set(kind, on: on, model: state.id) } }))
-                                        .labelsHidden().toggleStyle(.accentSwitch).controlSize(.mini).disabled(working)
+                                        .labelsHidden().toggleStyle(.switch).controlSize(.mini).disabled(working)
                                     Text(kind.title).font(look.captionFont)
                                         .foregroundStyle(state.isOn(kind) ? Palette.text : Palette.secondaryText)
                                 }

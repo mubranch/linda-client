@@ -65,7 +65,6 @@ struct FloatingPanelModifier<Panel: View>: ViewModifier {
             .environment(\.closePanel, { isPresented = false })
             .environment(app)
             .environment(look)
-            .tint(look.accent)
             .font(look.uiFont)
             .foregroundStyle(Palette.text)
     }
@@ -135,8 +134,11 @@ final class PanelController {
     private var edge: PanelEdge = .below
     private var monitor: Any?
     private var resignObserver: Any?
+    /// Set by `show`, cleared by `close`: a retry scheduled before a close must not open the panel.
+    private var wantsShown = false
 
     func show(_ root: AnyView, from anchor: NSView, edge: PanelEdge) {
+        wantsShown = true
         self.anchor = anchor
         self.edge = edge
         if let hosting {
@@ -147,7 +149,7 @@ final class PanelController {
         guard let window = anchor.window else {
             // Not on screen yet (opened during launch): try again once it is.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self, weak anchor] in
-                if let self, let anchor, self.panel == nil { self.show(root, from: anchor, edge: edge) }
+                if let self, let anchor, self.wantsShown, self.panel == nil { self.show(root, from: anchor, edge: edge) }
             }
             return
         }
@@ -169,6 +171,7 @@ final class PanelController {
     }
 
     func close() {
+        wantsShown = false
         guard let panel else { return }
         panel.parent?.removeChildWindow(panel)
         panel.orderOut(nil)
@@ -318,7 +321,7 @@ struct PanelToggleStyle: ToggleStyle {
         HStack(spacing: 10) {
             configuration.label.labelStyle(PanelRowLabelStyle())
             Spacer(minLength: 16)
-            Toggle("", isOn: configuration.$isOn).labelsHidden().toggleStyle(.accentSwitch).controlSize(.small)
+            Toggle("", isOn: configuration.$isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
         }
         .padding(.horizontal, 10).padding(.vertical, 6)
         .contentShape(Rectangle())
@@ -357,7 +360,7 @@ struct PanelToggleRow<Icon: View>: View {
                 .tip("Your settings for \(title)")
                 .accessibilityLabel("Settings for \(title)")
             }
-            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.accentSwitch).controlSize(.small)
+            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
         .background(hovering && enabled ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
