@@ -71,6 +71,10 @@ struct SidebarChatRow: View {
             status(isWorking: isWorking, age: age)
             #endif
         }
+        // A row's title, dot and status change at once, never animated: a section folding or opening animates the
+        // list, and a row view the list hands to another chat (or a chat renamed or set working) during it faded
+        // the old title, dot and age into the new title and spinner, and could stay drawn half one, half the other.
+        .transaction { $0.animation = nil }
         .tag(SidebarItem.chat(chat.id))
         .uiTestID("sidebar.chat.\(chat.id)")
         .contextMenu {
@@ -174,6 +178,8 @@ struct SidebarFolderRow: View {
                 #endif
             }
             .contentShape(Rectangle())
+            // As a chat row: its name and badge change at once, never faded into each other while the list animates.
+            .transaction { $0.animation = nil }
             .contextMenu { FolderActions(folder: node.folder) }
             .uiTestID("sidebar.folderRow.\(node.id)")
             #if os(macOS)

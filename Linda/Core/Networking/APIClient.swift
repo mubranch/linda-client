@@ -311,6 +311,7 @@ final class APIClient: Sendable {
                 toolIds: (item["info"]?["meta"]?["toolIds"]?.array ?? []).compactMap(\.string),
                 vision: item["info"]?["meta"]?["capabilities"]?["vision"]?.bool ?? true,
                 visionExplicit: item["info"]?["meta"]?["capabilities"]?["vision"]?.bool != nil,
+                imageGeneration: item["info"]?["meta"]?["capabilities"]?["image_generation"]?.bool ?? true,
                 efforts: Effort.sorted((item["reasoning"]?["supported_efforts"]?.array ?? item["openai"]?["reasoning"]?["supported_efforts"]?.array ?? []).compactMap(\.string)),
                 contextWindow: Self.contextWindow(item)
             )

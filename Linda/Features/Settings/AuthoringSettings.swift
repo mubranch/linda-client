@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Admin: Open WebUI's built-in tool, skill and model authoring, per model and for all models.
+/// Admin: Open WebUI's built-in tool, skill and model authoring, canvases and web artifacts, per model and for all models.
 /// Everything shown is read back from the server after each change.
 struct AuthoringSettings: View {
     @Environment(AppModel.self) private var app
@@ -15,7 +15,7 @@ struct AuthoringSettings: View {
         SettingsPage {
             if let error { Text(error).font(look.labelFont).foregroundStyle(.red) }
             SettingsGroup("All models") {
-                Text("Open WebUI gives models built-in functions that write to the server. Linda keeps them off for every model, including new ones, and turns one on only when you do here.")
+                Text("Open WebUI gives models built-in functions that write to the server or make canvases and web artifacts Linda can't open. Linda keeps them off for every model, including new ones, and turns one on only when you do here.")
                     .font(look.captionFont).foregroundStyle(Palette.secondaryText)
                     .padding(.vertical, 10)
                 ForEach(AuthoringKind.allCases) { kind in
@@ -49,7 +49,7 @@ struct AuthoringSettings: View {
                                 Label("All off", systemImage: "checkmark.shield").font(look.captionFont).foregroundStyle(Palette.secondaryText)
                             }
                         }
-                        HStack(spacing: 18) {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 18, alignment: .leading)], alignment: .leading, spacing: 8) {
                             ForEach(AuthoringKind.allCases) { kind in
                                 HStack(spacing: 8) {
                                     Toggle(kind.title, isOn: Binding(get: { state.isOn(kind) },

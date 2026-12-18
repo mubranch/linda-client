@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// Per-model settings kept in Linda: for now, the context window the chat bar's ring measures against.
+/// Per-model settings: the context window the chat bar's ring measures against (kept in Linda) and, for
+/// admins, the model's name and Image Generation capability (saved on the server).
 struct ModelSettings: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
@@ -8,6 +9,9 @@ struct ModelSettings: View {
     @State private var renaming: AIModel?
     @State private var newName = ""
     @State private var renameError: String?
+    /// Image Generation switches saved but not yet read back from the server.
+    @State private var imagesPending: [String: Bool] = [:]
+    @State private var capabilityError: String?
 
     private var isAdmin: Bool { app.user?.role == "admin" }
 
@@ -20,7 +24,7 @@ struct ModelSettings: View {
         SettingsPage {
             ParameterSettings()
             SettingsGroup("Models") {
-                Text("The field is how many tokens each model can hold: the ring under the chat bar fills against it. Leave it empty to use what the server reports, or the token-usage plugin's figure." + (isAdmin ? " Rename changes the name everyone on the server sees." : ""))
+                Text("The field is how many tokens each model can hold: the ring under the chat bar fills against it. Leave it empty to use what the server reports, or the token-usage plugin's figure." + (isAdmin ? " Rename changes the name everyone on the server sees, and Images turns Open WebUI's Image Generation capability on or off for everyone." : ""))
                     .font(look.captionFont).foregroundStyle(Palette.secondaryText)
                     .padding(.vertical, 10)
                 TextField("Filter models", text: $filter).textFieldStyle(SoftTextFieldStyle())
@@ -29,6 +33,9 @@ struct ModelSettings: View {
                     SettingRow(model.name, detail: detail(model)) {
                         HStack(spacing: 8) {
                             if isAdmin {
+                                ImagesToggle(isOn: Binding(
+                                    get: { imagesPending[model.id] ?? model.imageGeneration },
+                                    set: { on in Task { await setImages(model, on: on) } }))
                                 Button("Rename") { newName = model.name; renaming = model }
                                     .buttonStyle(SettingButtonStyle())
                             }
@@ -50,6 +57,23 @@ struct ModelSettings: View {
         } message: {
             Text(renameError ?? "")
         }
+        .alert("Couldn't change image generation", isPresented: Binding(get: { capabilityError != nil }, set: { if !$0 { capabilityError = nil } })) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(capabilityError ?? "")
+        }
+    }
+
+    private func setImages(_ model: AIModel, on: Bool) async {
+        guard let api = app.api else { return }
+        imagesPending[model.id] = on
+        do {
+            try await Authoring.setCapability("image_generation", on: on, model: model, api: api)
+            await app.refresh()
+        } catch {
+            capabilityError = error.localizedDescription
+        }
+        imagesPending[model.id] = nil
     }
 
     private func rename(_ model: AIModel) async {
@@ -84,6 +108,20 @@ struct ModelSettings: View {
             return Int(exactly: (d * factor).rounded())
         }
         return Int(t)
+    }
+}
+
+/// The model's Image Generation capability: whether Open WebUI offers image generation in its chats.
+private struct ImagesToggle: View {
+    @Environment(Look.self) private var look
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Toggle("Images", isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.mini)
+            Text("Images").font(look.captionFont).foregroundStyle(isOn ? Palette.text : Palette.secondaryText)
+        }
+        .help("Image Generation: lets chats with this model generate images (Open WebUI › Capabilities)")
     }
 }
 

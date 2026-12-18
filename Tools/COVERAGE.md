@@ -19,6 +19,7 @@ work from "Not yet covered" rather than repeating covered scenarios.
 | Sidebar as a standard list: Folders section with + and ⋯, date sections Today first, no sort choices, list options in the date headers' menu | test_sidebar_folders_chats_dates | pass (2026-12-17) |
 | Sidebar spinner while replying on the right, unread dot before the title, cleared on open | test_sidebar_unread_dot_on_the_right | pass (2026-12-17) |
 | Sidebar rows and headers never overlap and each header shows once while chats are saved, renamed, deleted and a folder made | test_sidebar_rows_stay_apart_while_chats_change | pass (2026-12-17) |
+| Sidebar rows keep one row view each while sections fold and open as chats are saved and renamed | test_sidebar_rows_stay_apart_while_sections_fold | pass (2026-12-18) |
 | Sidebar search field (`.searchable`) shows matching chats in place of the sections | test_sidebar_search_field | pass (2026-12-17) |
 | Plugins in Settings: Prompts, Skills, Tools; for admins Functions and Integrations; no Plugins row in the sidebar | test_settings_has_the_plugins_panes | pass (2026-12-17) |
 | Chats in folders in Recents and Search | test_folder_chats_in_recents_and_search | pass (2026-12-17) |

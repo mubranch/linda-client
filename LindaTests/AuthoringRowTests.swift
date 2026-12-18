@@ -39,3 +39,34 @@ struct AuthoringRowTests {
         #expect(body["meta"]?["builtinTools"]?["tools"]?.bool == true)
     }
 }
+
+/// The Image Generation switch in Models settings writes Open WebUI's capability and keeps the others.
+@MainActor
+struct ModelCapabilityTests {
+    @Test func setsTheCapabilityAndKeepsTheRest() {
+        let meta: [String: JSONValue] = ["description": "Fast", "capabilities": ["vision": false, "web_search": true]]
+        let updated = Authoring.withCapability(meta, "image_generation", on: false)
+        #expect(updated["capabilities"]?["image_generation"]?.bool == false)
+        #expect(updated["capabilities"]?["vision"]?.bool == false)
+        #expect(updated["capabilities"]?["web_search"]?.bool == true)
+        #expect(updated["description"]?.string == "Fast")
+    }
+
+    @Test func addsCapabilitiesWhenThereAreNone() {
+        let updated = Authoring.withCapability([:], "image_generation", on: true)
+        #expect(updated["capabilities"]?["image_generation"]?.bool == true)
+    }
+}
+
+/// Linda keeps Open WebUI's canvas and artifact built-ins off with the authoring ones: it can't open what they make.
+@MainActor
+struct BuiltinCategoryTests {
+    @Test func canvasAndArtifactsAreSwitchedOffWithTheRest() {
+        let keys = Set(AuthoringKind.allCases.map(\.rawValue))
+        // Open WebUI's meta.builtinTools categories for search_canvases/manage_canvas and search_artifacts/manage_artifact.
+        #expect(keys.isSuperset(of: ["canvas", "artifacts", "tools", "skills", "models", "notes"]))
+        let state = AuthoringState(id: "m", name: "M", flags: ["tools": false, "skills": false, "models": false, "notes": false])
+        #expect(state.isOn(.canvas))  // a row saved before has no canvas key yet, so the launch check turns it off
+        #expect(!state.allOff)
+    }
+}

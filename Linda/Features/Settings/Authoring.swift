@@ -1,7 +1,9 @@
 import Foundation
 
-/// Open WebUI's built-in authoring functions, switched per model with `meta.builtinTools[category]`.
-/// A missing key means on, so Linda writes false for every model unless the person turns one on.
+/// Open WebUI's built-in authoring functions, switched per model with `meta.builtinTools[category]`, and the
+/// built-in canvas and artifact functions, which make things Linda doesn't show (its own artifacts are the
+/// documents and slide decks of Linda Artifacts). A missing key means on, so Linda writes false for every
+/// model unless the person turns one on.
 enum AuthoringKind: String, CaseIterable, Identifiable {
     /// manage_tool: creating or revising a tool runs its Python on the server.
     case tools
@@ -11,6 +13,10 @@ enum AuthoringKind: String, CaseIterable, Identifiable {
     case models
     /// search_notes, manage_note: models reading and writing Notes on their own.
     case notes
+    /// search_canvases, manage_canvas: Open WebUI's canvases, which Linda doesn't open.
+    case canvas
+    /// search_artifacts, manage_artifact: Open WebUI's saved pages and apps, which Linda doesn't open.
+    case artifacts
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -18,6 +24,8 @@ enum AuthoringKind: String, CaseIterable, Identifiable {
         case .skills: "Skill authoring"
         case .models: "Model editing"
         case .notes: "Notes"
+        case .canvas: "Canvases"
+        case .artifacts: "Web artifacts"
         }
     }
     var detail: String {
@@ -26,6 +34,8 @@ enum AuthoringKind: String, CaseIterable, Identifiable {
         case .skills: "create_skill and update_skill_files."
         case .models: "manage_model. Can change any model's tools, prompts and these switches."
         case .notes: "search_notes and manage_note. Lets the model read and write your notes."
+        case .canvas: "search_canvases and manage_canvas. Canvases only open in Open WebUI on the web, not in Linda."
+        case .artifacts: "search_artifacts and manage_artifact: Open WebUI's saved pages and apps, which only open on the web. Linda's documents and slides don't need it."
         }
     }
 }
@@ -111,6 +121,38 @@ enum Authoring {
             "params": .object([:]),
             "commit_message": .string("Linda: renamed"),
         ]))
+    }
+
+    /// Sets one of Open WebUI's model capabilities (model editor › Capabilities, such as `image_generation`)
+    /// for everyone on the server, as Open WebUI's model editor does: the saved row keeps everything else;
+    /// a connection model without one gets an override carrying the capability, with every authoring switch off.
+    static func setCapability(_ key: String, on: Bool, model: AIModel, api: APIClient) async throws {
+        let rows = try await api.modelRows()
+        backup(rows)
+        let commit = "Linda: \(key) \(on ? "on" : "off")"
+        if let row = rows.first(where: { $0["id"]?.string == model.id }) {
+            guard let meta = (row["meta"] ?? .object([:])).object else { return }
+            try await api.updateModelRow(updatedRow(row, meta: withCapability(meta, key, on: on), commit: commit))
+            return
+        }
+        let off = Dictionary(uniqueKeysWithValues: AuthoringKind.allCases.map { ($0.rawValue, JSONValue.bool(false)) })
+        try await api.createModelRow(.object([
+            "id": .string(model.id),
+            "base_model_id": .string(model.id),
+            "name": .string(model.name),
+            "meta": .object(withCapability(["builtinTools": .object(off)], key, on: on)),
+            "params": .object([:]),
+            "commit_message": .string(commit),
+        ]))
+    }
+
+    /// The meta with one capability set, keeping the model's other capabilities.
+    static func withCapability(_ meta: [String: JSONValue], _ key: String, on: Bool) -> [String: JSONValue] {
+        var meta = meta
+        var capabilities = meta["capabilities"]?.object ?? [:]
+        capabilities[key] = .bool(on)
+        meta["capabilities"] = .object(capabilities)
+        return meta
     }
 
     /// The update body for a saved row: the whole row as the server has it (`is_active`, `access_grants`,

@@ -267,6 +267,24 @@ enum Automation {
             // Opens every folded sidebar section (Folders, Pinned), as remembered in sidebar.collapsed.
             UserDefaults.standard.set("", forKey: "sidebar.collapsed")
             return [:]
+        case "setSidebarCollapsed":
+            // Folds the sidebar sections named in `keys` ("pinned", "folders", "date.Today"…) and opens the rest.
+            let keys = (r["keys"] as? [String] ?? []).sorted()
+            UserDefaults.standard.set(keys.joined(separator: ","), forKey: "sidebar.collapsed")
+            return [:]
+        case "sidebarRowViews":
+            // The sidebar outline's row views as AppKit holds them: a shown view that belongs to no row (row -1) or two
+            // views for one row are rows drawn over each other, which uiTestID markers don't show.
+            guard let outline = mainWindow?.contentView.flatMap({ Self.firstOutline(in: $0) }) else { throw Failure("no sidebar outline") }
+            let views: [[String: Any]] = outline.subviews.compactMap { $0 as? NSTableRowView }.filter { !$0.isHidden && $0.alphaValue > 0 }.map {
+                ["row": outline.row(for: $0), "frame": [Int($0.frame.minX), Int($0.frame.minY), Int($0.frame.width), Int($0.frame.height)]]
+            }
+            var result: [String: Any] = ["rows": outline.numberOfRows, "views": views]
+            if r["png"] as? Bool == true, let rep = outline.bitmapImageRepForCachingDisplay(in: outline.visibleRect) {
+                outline.cacheDisplay(in: outline.visibleRect, to: rep)
+                result["png"] = rep.representation(using: .png, properties: [:])?.base64EncodedString()
+            }
+            return result
         case "transcript":
             // The conversation's scroll view: where it is in the window (top-left points), how far it's scrolled,
             // and every message row laid out in it, with whether it shows in the visible part.
@@ -724,6 +742,12 @@ enum Automation {
             if app.workspaceEditor != nil { open.append("editor palette") }
         }
         return open
+    }
+
+    private static func firstOutline(in view: NSView) -> NSOutlineView? {
+        if let outline = view as? NSOutlineView { return outline }
+        for sub in view.subviews { if let found = firstOutline(in: sub) { return found } }
+        return nil
     }
 
     private static var mainWindow: NSWindow? {

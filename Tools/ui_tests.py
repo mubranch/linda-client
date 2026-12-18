@@ -902,6 +902,45 @@ def test_sidebar_rows_stay_apart_while_chats_change(s):
             s.ui.delete_chat(cid)
 
 
+def sidebar_row_view_problems(ui):
+    """Row views AppKit still draws in the sidebar that belong to no row, or two for one row or one place."""
+    views = ui.call("sidebarRowViews")["views"]
+    problems = [f"a row view at {v['frame']} belongs to no row" for v in views if v["row"] < 0]
+    for key, what in ((lambda v: v["row"], "row"), (lambda v: v["frame"][1], "y")):
+        seen = {}
+        for v in views:
+            if v["row"] >= 0 and seen.setdefault(key(v), v) is not v:
+                problems.append(f"two row views at {what} {key(v)}")
+    return problems
+
+
+def test_sidebar_rows_stay_apart_while_sections_fold(s):
+    """Sections folded and opened while chats are saved, renamed and moved to the top leave one row view for each
+    row, each in its own place (a chat was drawn twice, the upper copy half its old title and half its new)."""
+    made = []
+    try:
+        for n in range(3):
+            s.ui.call("createChat", question=f"UITest fold {n}", title=f"UITest fold {n}")
+            for keys in (["date.Today"], ["folders", "pinned"]):
+                s.ui.call("setSidebarCollapsed", keys=keys)
+                time.sleep(0.1)
+                s.ui.call("setSidebarCollapsed", keys=[])
+            if made:
+                s.ui.rename_chat(made[0], f"UITest fold renamed {n}")
+            made.append(s.ui.wait(lambda u: u.call("createChat", poll=True).get("id"), timeout=20, what="the new chat"))
+        s.ui.wait(lambda u: any(c["title"] == "UITest fold renamed 2" for c in u.state()["sidebarChats"]),
+                  timeout=20, what="the sidebar to catch up")
+        time.sleep(1)
+        problems = sidebar_layout_problems(s.ui) + sidebar_row_view_problems(s.ui)
+        if problems:
+            s.ui.snapshot(ARTIFACTS / "sidebar-fold-overlap.png")
+        check(not problems, "; ".join(problems[:6]))
+    finally:
+        s.ui.call("setSidebarCollapsed", keys=[])
+        for cid in made:
+            s.ui.delete_chat(cid)
+
+
 def clear_sidebar_search(s):
     """Empties the sidebar's search field through its own editor. Never a Delete key: with the focus on the list
     instead, Delete asks to delete the selected chat."""
@@ -1743,7 +1782,8 @@ UI_GROUPS = {
     "library": ["test_library_row_opens_the_library"],
     "sidebar-search": ["test_sidebar_search_field", "test_folder_chats_in_recents_and_search"],
     "sidebar-rows": ["test_sidebar_folders_chats_dates", "test_sidebar_unread_dot_on_the_right",
-                     "test_sidebar_rows_stay_apart_while_chats_change", "test_pin_and_unpin"],
+                     "test_sidebar_rows_stay_apart_while_chats_change",
+                     "test_sidebar_rows_stay_apart_while_sections_fold", "test_pin_and_unpin"],
     "folders": ["test_folders_create_move_rename_delete", "test_folder_chats_in_recents_and_search",
                 "test_read_only_shared_folder_menu"],
     "settings": ["test_settings_has_the_plugins_panes"],
@@ -1777,6 +1817,7 @@ TESTS = [
     test_sidebar_folders_chats_dates,
     test_sidebar_unread_dot_on_the_right,
     test_sidebar_rows_stay_apart_while_chats_change,
+    test_sidebar_rows_stay_apart_while_sections_fold,
     test_sidebar_search_field,
     test_settings_has_the_plugins_panes,
     test_folder_chats_in_recents_and_search,
