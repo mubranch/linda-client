@@ -251,6 +251,8 @@ struct PanelMenu<Content: View, Label: View>: View {
     var width: CGFloat? = nil
     /// Screenshot hook: opens at launch when LINDA_MENU names this menu.
     var debugName: String? = nil
+    /// Told when the panel opens and closes, so a trigger shown only on hover can stay while its panel is open.
+    var onOpenChange: (Bool) -> Void = { _ in }
     @ViewBuilder var content: () -> Content
     @ViewBuilder var label: () -> Label
     @State private var shown = false
@@ -265,6 +267,7 @@ struct PanelMenu<Content: View, Label: View>: View {
             }
             #endif
             .floatingPanel(isPresented: $shown, edge: edge, width: width, content)
+            .onChange(of: shown) { _, open in onOpenChange(open) }
     }
 }
 

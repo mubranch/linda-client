@@ -37,7 +37,9 @@ struct SidebarChatRow: View {
     @Environment(\.sidebarActions) private var actions
     let chat: ChatSummary
     var now: Date = .now
-    @State private var hovering = false
+    #if os(macOS)
+    @State private var hover = SidebarRowHover()
+    #endif
 
     private var dot: SidebarChatDot.Kind? {
         if chat.pendingApproval == true { return .approval }
@@ -59,8 +61,8 @@ struct SidebarChatRow: View {
                 .lineLimit(1)
             Spacer(minLength: 4)
             #if os(macOS)
-            if hovering {
-                SidebarMenuButton(title: "More", debugName: "chat") {
+            if hover.showsMenuButton {
+                SidebarMenuButton(title: "More", debugName: "chat", onOpenChange: { hover.menuOpen = $0 }) {
                     ChatActions(chatId: chat.id, title: chat.title, onRename: { actions.renameChat(chat) })
                 }
                 .frame(height: 14)
@@ -81,7 +83,7 @@ struct SidebarChatRow: View {
             ChatActions(chatId: chat.id, title: chat.title, onRename: { actions.renameChat(chat) })
         }
         #if os(macOS)
-        .onHover { hovering = $0 }
+        .sidebarRowHover($hover)
         .draggable(SidebarDrag.payload(chat.id)) {
             Label(title, systemImage: "bubble.left")
                 .padding(.horizontal, 10).padding(.vertical, 6)
@@ -145,7 +147,9 @@ struct SidebarFolderRow: View {
     @Environment(AppModel.self) private var app
     let node: FolderNode
     var now: Date = .now
-    @State private var hovering = false
+    #if os(macOS)
+    @State private var hover = SidebarRowHover()
+    #endif
 
     private var isExpanded: Binding<Bool> {
         Binding(get: { node.folder.isExpanded }, set: { app.setFolderExpanded(node.id, $0) })
@@ -171,8 +175,10 @@ struct SidebarFolderRow: View {
                     SidebarUnreadBadge(count: node.folder.unreadCount)
                 }
                 #if os(macOS)
-                if hovering {
-                    SidebarMenuButton(title: "Folder actions") { FolderActions(folder: node.folder) }
+                if hover.showsMenuButton {
+                    SidebarMenuButton(title: "Folder actions", onOpenChange: { hover.menuOpen = $0 }) {
+                        FolderActions(folder: node.folder)
+                    }
                         .frame(height: 14)
                 }
                 #endif
@@ -183,7 +189,7 @@ struct SidebarFolderRow: View {
             .contextMenu { FolderActions(folder: node.folder) }
             .uiTestID("sidebar.folderRow.\(node.id)")
             #if os(macOS)
-            .onHover { hovering = $0 }
+            .sidebarRowHover($hover)
             .dropDestination(for: String.self) { items, _ in drop(items) }
             #endif
         }

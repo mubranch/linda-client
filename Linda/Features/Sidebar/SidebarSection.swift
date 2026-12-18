@@ -34,10 +34,11 @@ struct SidebarMenuButton<Content: View>: View {
     let title: String
     var systemImage = "ellipsis"
     var debugName: String? = nil
+    var onOpenChange: (Bool) -> Void = { _ in }
     @ViewBuilder var content: () -> Content
 
     var body: some View {
-        PanelMenu(debugName: debugName) {
+        PanelMenu(debugName: debugName, onOpenChange: onOpenChange) {
             content()
         } label: {
             Image(systemName: systemImage)
@@ -50,3 +51,53 @@ struct SidebarMenuButton<Content: View>: View {
         .accessibilityLabel(title)
     }
 }
+
+#if os(macOS)
+/// Hover for a row that shows a ⋯ menu button only under the pointer: it goes on at once and off a moment after the
+/// pointer leaves, so the pointer can reach the button (and the menu below it) without the button vanishing on the way,
+/// and it stays on while that menu is open, since taking the button away closes its menu.
+struct SidebarRowHover {
+    static let lingerDelay: Duration = .milliseconds(400)
+
+    private(set) var pointerInside = false
+    var menuOpen = false
+    private(set) var lingering = false
+
+    var showsMenuButton: Bool { pointerInside || lingering || menuOpen }
+
+    /// The pointer entered or left; returns true when the caller should start the linger delay.
+    mutating func pointer(inside: Bool) -> Bool {
+        pointerInside = inside
+        if inside { lingering = false; return false }
+        lingering = true
+        return true
+    }
+
+    /// The linger delay ran out without the pointer coming back.
+    mutating func lingerEnded() { if !pointerInside { lingering = false } }
+}
+
+extension View {
+    /// Tracks `hover` for a row with a ⋯ button (see `SidebarRowHover`).
+    func sidebarRowHover(_ hover: Binding<SidebarRowHover>) -> some View {
+        modifier(SidebarRowHoverModifier(hover: hover))
+    }
+}
+
+private struct SidebarRowHoverModifier: ViewModifier {
+    @Binding var hover: SidebarRowHover
+    @State private var linger: Task<Void, Never>?
+
+    func body(content: Content) -> some View {
+        content.onHover { inside in
+            linger?.cancel()
+            guard hover.pointer(inside: inside) else { return }
+            linger = Task { @MainActor in
+                try? await Task.sleep(for: SidebarRowHover.lingerDelay)
+                guard !Task.isCancelled else { return }
+                hover.lingerEnded()
+            }
+        }
+    }
+}
+#endif
