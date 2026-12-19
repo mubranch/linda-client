@@ -33,6 +33,7 @@ groups[sidebar-search]="SidebarOrganizationTests"
 groups[sidebar-rows]="SidebarOrganizationTests SidebarRowHoverTests WorkingChatTests"
 groups[folders]="SidebarOrganizationTests"
 groups[settings]="UserSettingsTests"
+groups[themes]="AppThemeTests"                         # the app's color themes (Settings › Appearance)
 groups[plugins]="PluginEventTests PluginModelTests ValveFieldTests ScriptRunnerTests PluginStabilityTests SkillTests SecretsProcessTests"
 groups[workspace]="WorkspaceTests SkillTests"
 groups[sign-in-session]="SessionTests"
@@ -42,6 +43,7 @@ groups[long]=""  # UI only: the long-thread test, opt-in
 # Source file → its groups (a file in no group runs only the smoke test).
 group_for() {
   case "$1" in
+    *AppTheme*|*DesignSystem/Theme.swift) echo themes ;;
     *Features/Library/*) echo library ;;
     *Features/Documents/DocumentComment*) echo comments documents ;;
     *Features/Documents/*|*Slide*) echo documents ;;

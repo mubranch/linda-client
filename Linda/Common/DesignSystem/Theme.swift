@@ -84,6 +84,13 @@ final class Look {
     ]
 
     var accentHex: String { didSet { save(accentHex, "look.accent") } }
+    /// The color theme's id (`AppTheme.all`); "" is the system look. A theme sets the accent and light or dark itself.
+    var themeID: String {
+        didSet {
+            save(themeID, "look.theme")
+            if persists { ThemeStore.shared.set(AppTheme.named(themeID)) }
+        }
+    }
     var replyFont: FontStyle { didSet { save(replyFont.rawValue, "look.replyFont") } }
     var headingFont: FontStyle { didSet { save(headingFont.rawValue, "look.headingFont") } }
     var textScale: Double { didSet { save(textScale, "look.textScale") } }
@@ -111,6 +118,10 @@ final class Look {
             d.set(4, forKey: "look.version")
         }
         accentHex = d.string(forKey: "look.accent") ?? ""
+        let savedTheme = d.string(forKey: "look.theme") ?? ""
+        themeID = savedTheme
+        // The saved theme, which is the one already in use unless this is the app's first look.
+        ThemeStore.shared.set(AppTheme.named(savedTheme))
         replyFont = FontStyle(rawValue: d.string(forKey: "look.replyFont") ?? "") ?? .sans
         headingFont = FontStyle(rawValue: d.string(forKey: "look.headingFont") ?? "") ?? .sans
         textScale = d.object(forKey: "look.textScale") as? Double ?? 1
@@ -124,6 +135,7 @@ final class Look {
 
     func reset() {
         accentHex = ""
+        themeID = ""
         replyFont = .sans
         headingFont = .sans
         textScale = 1
@@ -149,6 +161,7 @@ final class Look {
         let copy = Look()
         copy.persists = false
         copy.accentHex = accentHex
+        copy.themeID = themeID
         copy.replyFont = replyFont
         copy.headingFont = headingFont
         copy.textScale = textScale
@@ -165,9 +178,15 @@ final class Look {
 
     // MARK: Derived styles
 
-    var accent: Color { Color(hex: accentHex) ?? Color("AccentColor") }
-    /// Background for your messages and code: the default bubble color, or a wash of a custom accent.
-    var tint: Color { Color(hex: accentHex).map { $0.opacity(0.14) } ?? Palette.userBubble }
+    /// The theme this look draws with; nil is the system look.
+    var theme: AppTheme? { AppTheme.named(themeID) }
+    /// A theme's own accent; otherwise the chosen swatch, or the built-in accent.
+    var accent: Color { theme?.accent ?? Color(hex: accentHex) ?? Color("AccentColor") }
+    /// Background for your messages and code: the theme's or the default bubble color, or a wash of a custom accent.
+    var tint: Color {
+        if let theme { return theme.userBubble }
+        return Color(hex: accentHex).map { $0.opacity(0.14) } ?? Palette.userBubble
+    }
 
     #if os(macOS)
     private static let baseSize: CGFloat = 14.5
@@ -307,20 +326,45 @@ extension Color {
     }
 }
 
+/// The app's colors: the theme's when one is chosen (`ThemeStore`), otherwise the asset colors, which follow
+/// light and dark mode. Read while a view draws, so a change of theme redraws it.
 enum Palette {
-    static let sidebar = Color("SidebarBackground")
-    static let selection = Color("SidebarSelection")
-    static let hover = Color.primary.opacity(0.09)
-    static let pressed = Color.primary.opacity(0.14)
-    static let canvas = Color("CanvasBackground")
-    static let userBubble = Color("UserBubble")
-    static let composerBorder = Color("ComposerBorder")
+    private static var theme: AppTheme? { ThemeStore.shared.theme }
+
+    static var sidebar: Color { theme?.sidebar ?? Color("SidebarBackground") }
+    static var selection: Color { theme?.selection ?? Color("SidebarSelection") }
+    static var hover: Color { theme?.hover ?? Color.primary.opacity(0.09) }
+    static var pressed: Color { theme?.pressed ?? Color.primary.opacity(0.14) }
+    static var canvas: Color { theme?.canvas ?? Color("CanvasBackground") }
+    static var userBubble: Color { theme?.userBubble ?? Color("UserBubble") }
+    static var composerBorder: Color { theme?.border ?? Color("ComposerBorder") }
     /// The composer card: white in light mode, a step above the canvas in dark mode.
-    static let composerFill = Color("ComposerFill")
-    static let text = Color("TextPrimary")
-    static let citationHighlight = Color("CitationHighlight")
-    static let secondaryText = Color("TextSecondary")
-    static let hairline = Color.primary.opacity(0.1)
+    static var composerFill: Color { theme?.surface ?? Color("ComposerFill") }
+    static var text: Color { theme?.text ?? Color("TextPrimary") }
+    static var citationHighlight: Color { theme?.citationHighlight ?? Color("CitationHighlight") }
+    static var secondaryText: Color { theme?.secondaryText ?? Color("TextSecondary") }
+    static var hairline: Color { theme?.hairline ?? Color.primary.opacity(0.1) }
+
+    // The system's own styles where no theme is chosen, so the system look is unchanged; the theme's colors otherwise.
+
+    /// The label color.
+    static var primary: Color { theme?.text ?? Color.primary }
+    static var primaryStyle: AnyShapeStyle { theme.map { AnyShapeStyle($0.text) } ?? AnyShapeStyle(.primary) }
+    static var secondaryStyle: AnyShapeStyle { theme.map { AnyShapeStyle($0.secondaryText) } ?? AnyShapeStyle(.secondary) }
+    static var tertiaryStyle: AnyShapeStyle { theme.map { AnyShapeStyle($0.secondaryText.opacity(0.75)) } ?? AnyShapeStyle(.tertiary) }
+    static var separator: AnyShapeStyle { theme.map { AnyShapeStyle($0.text.opacity(0.16)) } ?? AnyShapeStyle(.separator) }
+    /// A small filled chip, such as a citation's.
+    static var chipFill: Color { theme.map { $0.text.opacity(0.12) } ?? Color(.secondarySystemFill) }
+    /// A floating panel's background: a material, or the theme's surface.
+    static var panel: AnyShapeStyle { theme.map { AnyShapeStyle($0.surface) } ?? AnyShapeStyle(.regularMaterial) }
+    /// The window's background style, as in a symbol knocked out of a filled circle.
+    static var canvasStyle: AnyShapeStyle { theme.map { AnyShapeStyle($0.canvas) } ?? AnyShapeStyle(.background) }
+    /// A soft fill behind a chip or an attachment.
+    static var softFill: AnyShapeStyle { theme.map { AnyShapeStyle($0.text.opacity(0.07)) } ?? AnyShapeStyle(.quaternary.opacity(0.5)) }
+    /// The chat bar's 1 pt edge.
+    static var chatBarBorder: Color { theme?.border ?? Color.primary.opacity(0.15) }
+    /// A code block's background.
+    static var codeBackground: Color { theme?.codeBackground ?? text.opacity(0.04) }
 }
 
 /// Sidebar and menu labels with plain black (or white) line symbols, never accent-tinted.

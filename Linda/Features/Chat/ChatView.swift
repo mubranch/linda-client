@@ -226,7 +226,7 @@ struct ChatView: View {
     private var greeting: some View {
         let size: CGFloat = compact ? 30 : 40
         let logo = look.showGreetingIcon
-            ? Image("Logo").resizable().scaledToFit().frame(width: size * 1.1, height: size * 1.1).foregroundStyle(.primary)
+            ? Image("Logo").resizable().scaledToFit().frame(width: size * 1.1, height: size * 1.1).foregroundStyle(Palette.primaryStyle)
                 .accessibilityHidden(true)
             : nil
         return ViewThatFits(in: .horizontal) {
@@ -429,7 +429,7 @@ struct PillButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .font(.callout)
-                .foregroundStyle(.primary)
+                .foregroundStyle(Palette.primaryStyle)
                 .padding(.horizontal, compact ? 0 : 14).padding(.vertical, compact ? 0 : 7)
                 .background(configuration.isPressed ? Palette.pressed : hovering ? Palette.hover : .clear, in: Capsule())
                 .overlay(Capsule().strokeBorder(Palette.composerBorder))

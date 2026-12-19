@@ -258,6 +258,27 @@ enum Automation {
             guard let window = target, let view = window.contentView?.superview ?? window.contentView,
                   let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure("no window") }
             view.cacheDisplay(in: view.bounds, to: rep)
+            // `real=true`: the window server's picture of this window (an app may capture its own windows), with glass.
+            if r["real"] as? Bool == true, let image = Self.windowServerImage(window) {
+                let real = NSBitmapImageRep(cgImage: image)
+                guard let png = real.representation(using: .png, properties: [:]) else { throw Failure("no image") }
+                return ["png": png.base64EncodedString()]
+            }
+            // `sidebar=true`: the glass sidebar column comes out blank in cacheDisplay, so draw its widest
+            // container narrower than the window on top, where it sits.
+            if r["sidebar"] as? Bool == true, let outline = window.contentView.flatMap({ Self.firstOutline(in: $0) }) {
+                var column: NSView = outline
+                while let parent = column.superview, parent.frame.width < view.bounds.width - 1 { column = parent }
+                if let part = column.bitmapImageRepForCachingDisplay(in: column.bounds) {
+                    column.cacheDisplay(in: column.bounds, to: part)
+                    let frame = column.convert(column.bounds, to: view)
+                    NSGraphicsContext.saveGraphicsState()
+                    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+                    let flipped = view.isFlipped ? NSRect(x: frame.minX, y: view.bounds.height - frame.maxY, width: frame.width, height: frame.height) : frame
+                    part.draw(in: flipped)
+                    NSGraphicsContext.restoreGraphicsState()
+                }
+            }
             guard let png = rep.representation(using: .png, properties: [:]) else { throw Failure("no image") }
             return ["png": png.base64EncodedString()]
         case "newChat":
@@ -431,6 +452,15 @@ enum Automation {
             guard let id = r["id"] as? String else { throw Failure("missing id") }
             app?.selection = .chat(id)
             return [:]
+        case "setTheme":
+            // Picks the color theme by `id` (`AppTheme.all`); "" or no id is the system look.
+            guard let app else { throw Failure("no app") }
+            let id = r["id"] as? String ?? ""
+            guard id.isEmpty || AppTheme.named(id) != nil else {
+                throw Failure("no theme \(id): one of \(AppTheme.all.map(\.id).joined(separator: ", "))")
+            }
+            app.look.themeID = id
+            return ["theme": id]
         case "setText":
             guard let chat = currentChat else { throw Failure("no chat on screen") }
             chat.composer.text = r["text"] as? String ?? ""
@@ -742,6 +772,15 @@ enum Automation {
             if app.workspaceEditor != nil { open.append("editor palette") }
         }
         return open
+    }
+
+    /// CGWindowListCreateImage is unavailable in the macOS 15 SDK but still exported; looked up at run time.
+    static func windowServerImage(_ window: NSWindow) -> CGImage? {
+        typealias Fn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage") else { return nil }
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        // .null rect, optionIncludingWindow (8), boundsIgnoreFraming (1)
+        return fn(.null, 8, UInt32(window.windowNumber), 1)?.takeRetainedValue()
     }
 
     private static func firstOutline(in view: NSView) -> NSOutlineView? {

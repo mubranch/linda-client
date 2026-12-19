@@ -5,12 +5,16 @@ import WebKit
 // On OS 26 and later each helper calls the real API, so the look there is unchanged.
 
 extension View {
-    /// Liquid Glass in a rounded rectangle; a regular material before OS 26.
+    /// Liquid Glass in a rounded rectangle; a regular material before OS 26. A theme's surface color
+    /// when a theme is chosen, as glass would wash its color out.
     @ViewBuilder func glassPanel(cornerRadius: CGFloat) -> some View {
         #if os(visionOS)
         glassBackgroundEffect(in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         #else
-        if #available(macOS 26, iOS 26, *) {
+        if let theme = ThemeStore.shared.theme {
+            background(theme.surface, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .shadow(color: .black.opacity(0.18), radius: 8, y: 2)
+        } else if #available(macOS 26, iOS 26, *) {
             glassEffect(.regular, in: .rect(cornerRadius: cornerRadius))
         } else {
             background(.regularMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))

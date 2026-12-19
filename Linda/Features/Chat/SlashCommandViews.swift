@@ -370,13 +370,13 @@ struct SkillMentionChips: View {
                             mentions.removeAll { $0.id == mention.id }
                         } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(HoverButtonStyle(inset: 2))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Palette.secondaryStyle)
                             .accessibilityLabel("Remove \(mention.name)")
                             .tip("Remove")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Palette.softFill, in: RoundedRectangle(cornerRadius: 10))
                 }
             }
         }

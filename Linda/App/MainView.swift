@@ -19,6 +19,7 @@ struct MainView: View {
             NavigationStack {
                 detail
                     .background(Palette.canvas)
+                    .themedToolbar()
                     #if os(macOS)
                     // Pages that name themselves override this; otherwise the app's name would sit under the side pane's title.
                     .navigationTitle("")

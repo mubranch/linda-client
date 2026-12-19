@@ -8,7 +8,7 @@ extension View {
     /// The palette's card: material over the canvas, 18 pt corners, a hairline edge and a deep shadow.
     func commandPaletteCard() -> some View {
         self
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .background(Palette.canvas.opacity(0.6), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Palette.hairline))
             .shadow(color: .black.opacity(0.35), radius: 30, y: 12)

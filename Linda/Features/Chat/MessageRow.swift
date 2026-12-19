@@ -146,8 +146,8 @@ struct MessageRow: View {
                       systemImage: file["type"]?.string == "collection" ? "book" : "doc")
                     .font(look.labelFont)
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(.background, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
+                    .background(Palette.canvasStyle, in: RoundedRectangle(cornerRadius: 10))
+                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.separator))
             }
             if isEditing { editor } else {
             SelectableText(text: userText, hugsWidth: true)
@@ -657,7 +657,7 @@ struct MessageRow: View {
                     .uiTestID("edit.save")
                     .disabled(editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && editMentions.isEmpty)
                 Button("Send") { saveEdit() }
-                    .buttonStyle(.borderedProminent)
+                    .prominentButton()
                     .uiTestID("edit.send")
                     .disabled((editText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && editMentions.isEmpty)
                               || chat.isStreaming)
@@ -760,7 +760,7 @@ struct MessageRow: View {
                     let text = replyEditText
                     Task { await chat.saveReply(message, newText: text) }
                 }
-                .buttonStyle(.borderedProminent)
+                .prominentButton()
                 .uiTestID("replyEdit.save")
             }
             .controlSize(.regular)
@@ -969,7 +969,7 @@ struct ApprovalCard: View {
                     Button("Allow for this chat") { sent = true; allowForChat() }
                 }
                 Button(allowForChat == nil ? "Allow" : "Allow once") { sent = true; decide(true) }
-                    .buttonStyle(.borderedProminent)
+                    .prominentButton()
             }
             .controlSize(.regular)
             .disabled(sent)
@@ -1030,7 +1030,7 @@ struct QuestionCard: View {
                     Spacer()
                     // No Escape shortcut: the card stays in the transcript, so Escape pressed for something else would answer it.
                     Button("Cancel") { answer(.bool(false)) }
-                    Button("Submit") { answer(.string(text)) }.buttonStyle(.borderedProminent)
+                    Button("Submit") { answer(.string(text)) }.prominentButton()
                 }
             }
             .padding(14)
@@ -1181,7 +1181,7 @@ struct RatingForm: View {
                 } label: {
                     Text("Save").font(look.uiFont).padding(.horizontal, 12).padding(.vertical, 5)
                 }
-                .buttonStyle(.borderedProminent)
+                .prominentButton()
                 .controlSize(.small)
                 .disabled(saving)
                 .uiTestID("rating.save")

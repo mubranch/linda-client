@@ -33,7 +33,7 @@ Each group is one feature with a few unit suites (`groups[...]` in `Tools/test-g
 | comments | select a paragraph's text, comment on it from the margin button, resolve it from its card (asks the model for a document) |
 | long | the long-thread test, only when named |
 
-Unit-only groups: machines, reply-content, plugins, workspace, sign-in-session, network.
+Unit-only groups: machines, reply-content, plugins, workspace, sign-in-session, network, themes (the app's color themes).
 
 `group_for` in the script maps a changed source file to its groups (for example MessageRow → ratings and edit,
 ChatController → chat-turns and stop, ModelPicker/MultiReplyView → multi-model, Sidebar/SidebarView → sidebar-search

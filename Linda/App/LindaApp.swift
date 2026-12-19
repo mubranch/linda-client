@@ -23,7 +23,12 @@ struct LindaApp: App {
             RootView()
                 .environment(app)
                 .environment(app.look)
-                .preferredColorScheme(app.colorScheme)
+                // A theme's accent for every control; without one the accent stays as it was (nil leaves it alone).
+                .tint(app.look.theme?.accent)
+                .preferredColorScheme(app.effectiveColorScheme)
+                #if os(macOS)
+                .background(ThemedWindow(theme: app.look.theme))
+                #endif
                 .task { await app.start() }
                 #if os(macOS)
                 .onAppear {
@@ -114,7 +119,7 @@ private struct OfflineView: View {
             Text(app.lastError ?? "Check your connection and try again.")
         } actions: {
             Button("Retry") { Task { await app.retryIfOffline() } }
-                .buttonStyle(.borderedProminent)
+                .prominentButton()
                 .keyboardShortcut(.defaultAction)
             Button("Use Another Account") { Task { await app.signOut() } }
         }

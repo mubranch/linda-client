@@ -22,7 +22,7 @@ struct VoiceModeView: View {
     var body: some View {
         VStack(spacing: 28) {
             HStack {
-                Text(app.modelName(model)).font(.callout).foregroundStyle(.secondary)
+                Text(app.modelName(model)).font(.callout).foregroundStyle(Palette.secondaryStyle)
                 Spacer()
                 Button("Done") { finish() }.keyboardShortcut(.cancelAction)
             }
@@ -44,7 +44,7 @@ struct VoiceModeView: View {
             .accessibilityHidden(true)
             Text(statusText).font(look.display(24)).multilineTextAlignment(.center)
             if !heard.isEmpty {
-                Text(heard).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center).lineLimit(4)
+                Text(heard).font(.callout).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center).lineLimit(4)
             }
             Spacer()
             HStack(spacing: 16) {

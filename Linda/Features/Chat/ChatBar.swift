@@ -129,7 +129,7 @@ struct ChatBar: View {
             .padding(8)
             .glassPanel(cornerRadius: 15)
             // A visible 1 pt edge, as in the reference app.
-            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
+            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.chatBarBorder, lineWidth: 1) }
             .slashCommandMenu(slashMenu, text: $state.text, mentions: $state.mentions, focus: Binding(get: { focused }, set: { focused = $0 }))
 
             // The row under the box: the chat's machine on the left, the model on the right, as in the reference.
@@ -180,7 +180,7 @@ struct ChatBar: View {
             HStack {
                 Label("Editing your message", systemImage: "square.and.pencil")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.secondaryStyle)
                 Spacer()
                 Button("Cancel") {
                     state.editing = nil
@@ -215,17 +215,17 @@ struct ChatBar: View {
         HStack(alignment: .top, spacing: 8) {
             Image(systemName: "quote.opening")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Palette.secondaryStyle)
                 .padding(.top, 2)
             Text(quote)
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Palette.secondaryStyle)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Remove Quote", systemImage: "xmark") { state.quote = nil }
                 .labelStyle(.iconOnly)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(Palette.secondaryStyle)
                 .buttonStyle(HoverButtonStyle())
                 .help("Remove Quote")
         }
@@ -246,7 +246,7 @@ struct ChatBar: View {
                 if state.text.isEmpty {
                     Text(placeholder)
                         .font(.system(size: look.bodySize))
-                        .foregroundStyle(Color(uiColor: .placeholderText))
+                        .foregroundStyle(ThemeStore.shared.theme.map { $0.secondaryText.opacity(0.8) } ?? Color(uiColor: .placeholderText))
                         .lineLimit(1)
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
@@ -262,6 +262,7 @@ struct ChatBar: View {
             .textFieldStyle(.plain)
             // A standard system font: its line height is measured right, so one line isn't clipped.
             .font(.system(size: look.bodySize))
+            .foregroundStyle(Palette.primaryStyle)
             .padding(.horizontal, 7)
             .frame(maxWidth: .infinity, minHeight: ChatBarButtonStyle.size, alignment: .leading)
             .focused($focused)
@@ -521,8 +522,8 @@ struct ChatBar: View {
                         VStack(alignment: .leading, spacing: 0) {
                             Text(attachment.name).lineLimit(1).font(.callout)
                             switch attachment.status {
-                            case .uploading: Text("Uploading…").font(.caption2).foregroundStyle(.secondary)
-                            case .processing: Text("Processing…").font(.caption2).foregroundStyle(.secondary)
+                            case .uploading: Text("Uploading…").font(.caption2).foregroundStyle(Palette.secondaryStyle)
+                            case .processing: Text("Processing…").font(.caption2).foregroundStyle(Palette.secondaryStyle)
                             case .failed(let message): Text(message).font(.caption2).foregroundStyle(.red).lineLimit(1)
                             case .ready: EmptyView()
                             }
@@ -531,13 +532,13 @@ struct ChatBar: View {
                             state.attachments.removeAll { $0.id == attachment.id }
                         } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(HoverButtonStyle(inset: 2))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Palette.secondaryStyle)
                             .accessibilityLabel("Remove \(attachment.name)")
                             .tip("Remove")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+                    .background(Palette.softFill, in: RoundedRectangle(cornerRadius: 10))
                 }
             }
         }

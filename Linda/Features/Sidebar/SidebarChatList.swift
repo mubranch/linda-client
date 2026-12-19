@@ -78,6 +78,7 @@ struct SidebarChatRow: View {
         // the old title, dot and age into the new title and spinner, and could stay drawn half one, half the other.
         .transaction { $0.animation = nil }
         .tag(SidebarItem.chat(chat.id))
+        .themedSidebarRow(.chat(chat.id))
         .uiTestID("sidebar.chat.\(chat.id)")
         .contextMenu {
             ChatActions(chatId: chat.id, title: chat.title, onRename: { actions.renameChat(chat) })
@@ -87,7 +88,7 @@ struct SidebarChatRow: View {
         .draggable(SidebarDrag.payload(chat.id)) {
             Label(title, systemImage: "bubble.left")
                 .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                .background(Palette.panel, in: RoundedRectangle(cornerRadius: 8))
         }
         .help(title)
         #else
@@ -168,7 +169,7 @@ struct SidebarFolderRow: View {
                     Text(node.folder.name).lineLimit(1)
                 } icon: {
                     // The label colour, set on the icon: the sidebar list tints row icons with the accent.
-                    Image(systemName: node.folder.symbol).foregroundStyle(Color.primary)
+                    Image(systemName: node.folder.symbol).foregroundStyle(Palette.primary)
                 }
                 Spacer(minLength: 4)
                 if node.folder.unreadCount > 0 {

@@ -402,6 +402,9 @@ final class AppModel {
         }
     }
 
+    /// Light or dark as the theme has it; with no theme, as Settings' Mode does.
+    var effectiveColorScheme: ColorScheme? { look.theme?.scheme ?? colorScheme }
+
     var greeting: String {
         let hour = Calendar.current.component(.hour, from: .now)
         let part = hour < 5 ? "Good evening" : hour < 12 ? "Good morning" : hour < 18 ? "Good afternoon" : "Good evening"

@@ -80,7 +80,7 @@ struct MarkdownText: View {
             // The quote's own Markdown, so a quote inside it (>>), a list or code shows as such, as in the web app.
             MarkdownText(text, quoted: true)
                 .padding(.leading, 12)
-                .overlay(alignment: .leading) { Rectangle().fill(.separator).frame(width: 3) }
+                .overlay(alignment: .leading) { Rectangle().fill(Palette.separator).frame(width: 3) }
         case .code(let code, let language):
             if language?.lowercased() == "mermaid" {
                 WebSnippetView(kind: .mermaid(code))
@@ -110,7 +110,7 @@ struct MarkdownText: View {
         let out = NSMutableAttributedString()
         let spacing = look.density.blockSpacing
         let bodyFont = builder.font(look.bodySize, weight: Look.textWeight, design: look.replyFont.design, family: look.family)
-        let textColor = RichTextBuilder.color(quoted ? "TextSecondary" : "TextPrimary")
+        let textColor = quoted ? RichTextBuilder.secondaryTextColor : RichTextBuilder.textColor
         for index in range {
             let first = index == range.lowerBound
             let before: CGFloat = first ? 0 : (isListContinuation(index) ? 3 : spacing)
@@ -170,7 +170,7 @@ struct MarkdownText: View {
                 pill.link = link
                 pill.font = .system(size: (size * 0.78).rounded())
                 pill.foregroundColor = Palette.secondaryText
-                pill.backgroundColor = Color(.secondarySystemFill)
+                pill.backgroundColor = Palette.chipFill
                 result.replaceSubrange(run.range, with: AttributedString(" ") + pill)
                 continue
             }
@@ -236,7 +236,7 @@ struct CodeBlock: View {
                     .padding(.trailing, 10).padding(.top, 9)
             }
         }
-        .background(Palette.text.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Palette.codeBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.text.opacity(0.08)))
         .fullScreenArtifactSheet(isPresented: $fullScreen, title: hasLanguage ? (language ?? "").lowercased() : "Code") {
             ScrollView([.vertical, .horizontal]) {

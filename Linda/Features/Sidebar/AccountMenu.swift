@@ -47,9 +47,9 @@ struct AccountButton: View {
         HStack(spacing: 10) {
             Text(String(app.user?.name.prefix(1) ?? "?"))
                 .font(.callout.weight(.medium))
-                .foregroundStyle(.background)
+                .foregroundStyle(Palette.canvasStyle)
                 .frame(width: 28, height: 28)
-                .background(.primary.opacity(0.75), in: Circle())
+                .background(Palette.primary.opacity(0.75), in: Circle())
             Text(app.user?.name ?? "")
                 .lineLimit(1)
             Spacer(minLength: 0)

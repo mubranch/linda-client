@@ -209,11 +209,11 @@ struct PluginsView: View {
         #if os(iOS)
         .sheet(item: $editingSkill) { request in
             SkillEditor(request: request, onSaved: { await library.skillsChanged(app) }, close: { editingSkill = nil })
-                .presentationBackground(.regularMaterial)
+                .presentationBackground(Palette.panel)
         }
         .sheet(item: $editingPrompt) { request in
             PromptEditor(request: request, onSaved: { await library.promptsChanged(app) }, close: { editingPrompt = nil })
-                .presentationBackground(.regularMaterial)
+                .presentationBackground(Palette.panel)
         }
         #endif
         .confirmationDialog("Delete \(deletingSkill?.name ?? "skill")?", isPresented: Binding(get: { deletingSkill != nil }, set: { if !$0 { deletingSkill = nil } }), presenting: deletingSkill) { skill in

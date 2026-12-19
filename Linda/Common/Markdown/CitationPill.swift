@@ -60,11 +60,14 @@ enum CitationPill {
         let total = CGSize(width: pill.width + leadingGap, height: height)
 
         let attachment = NSTextAttachment()
+        // A theme's pill is drawn in its colors; the text is styled again when the theme changes.
+        let theme = ThemeStore.shared.theme
         #if os(macOS)
         // Drawn when shown, so the colors follow light and dark mode.
         attachment.image = NSImage(size: total, flipped: false) { _ in
             draw(title, font: labelFont, textSize: textSize, pill: pill,
-                 fill: .secondarySystemFill, text: .secondaryLabelColor)
+                 fill: theme.map { NSColor($0.text).withAlphaComponent(0.12) } ?? .secondarySystemFill,
+                 text: theme.map { NSColor($0.secondaryText) } ?? .secondaryLabelColor)
             return true
         }
         #else
@@ -75,7 +78,8 @@ enum CitationPill {
             return renderer.image { _ in
                 traits.performAsCurrent {
                     draw(title, font: labelFont, textSize: textSize, pill: pill,
-                         fill: .secondarySystemFill, text: .secondaryLabel)
+                         fill: theme.map { UIColor($0.text).withAlphaComponent(0.12) } ?? .secondarySystemFill,
+                         text: theme.map { UIColor($0.secondaryText) } ?? .secondaryLabel)
                 }
             }
         }

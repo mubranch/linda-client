@@ -81,7 +81,7 @@ struct SelectionPill: View {
         .labelStyle(.titleAndIcon)
         .font(.system(size: 13, weight: .medium))
         .padding(4)
-        .background(.regularMaterial, in: Capsule())
+        .background(Palette.panel, in: Capsule())
         .overlay(Capsule().strokeBorder(Palette.hairline))
         .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
         .fixedSize()

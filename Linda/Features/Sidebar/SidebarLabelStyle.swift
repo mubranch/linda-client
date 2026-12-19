@@ -25,7 +25,7 @@ struct SidebarAgeText: View {
         Text(text)
             .font(.caption2)
             .monospacedDigit()
-            .foregroundStyle(.tertiary)
+            .foregroundStyle(Palette.tertiaryStyle)
             .lineLimit(1)
             .fixedSize()
             .accessibilityHidden(true)

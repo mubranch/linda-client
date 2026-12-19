@@ -6,8 +6,8 @@ import SwiftUI
 enum PageMetrics {
     static let maxWidth: CGFloat = 960
     static let horizontalInset: CGFloat = 48
-    static let cardFill = Color.primary.opacity(0.04)
-    static let cardHover = Color.primary.opacity(0.07)
+    static var cardFill: Color { Palette.primary.opacity(0.04) }
+    static var cardHover: Color { Palette.primary.opacity(0.07) }
 }
 
 extension Date {

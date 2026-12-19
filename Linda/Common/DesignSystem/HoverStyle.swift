@@ -34,7 +34,7 @@ struct HoverStyle: ViewModifier {
         content
             .background {
                 if isHovered {
-                    Color(.secondarySystemFill)
+                    Palette.chipFill
                         .opacity(0.5)
                 }
             }
@@ -57,7 +57,7 @@ struct ChatBarButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(isOn ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
+            .foregroundStyle(isOn ? AnyShapeStyle(.tint) : Palette.primaryStyle)
             .frame(width: size, height: size)
             .contentShape(Rectangle())
             .hoverEffect()

@@ -125,6 +125,7 @@ struct SidebarView: View {
             sections(now: now)
         }
         .listStyle(.sidebar)
+        .themedSidebar()
         .searchable(text: Binding(get: { app.sidebarQuery }, set: { app.sidebarQuery = $0 }), placement: .sidebar, prompt: "Search")
         .task(id: app.sidebarQuery) {
             let text = app.sidebarQuery.trimmingCharacters(in: .whitespaces)
@@ -172,9 +173,10 @@ struct SidebarView: View {
                 Label {
                     Text(displayName)
                 } icon: {
-                    Image(systemName: symbol).foregroundStyle(Color.primary)
+                    Image(systemName: symbol).foregroundStyle(Palette.primary)
                 }
                 .tag(item)
+                .themedSidebarRow(item)
                     .uiTestID("sidebar.\(item)")
             }
         }
@@ -188,7 +190,7 @@ struct SidebarView: View {
                 ForEach(results) { SidebarChatRow(chat: $0, now: now).environment(\.uiTestScope, "sidebar.results") }
                 if results.isEmpty {
                     Text(found == nil ? "Searching…" : "No chats found")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Palette.secondaryStyle)
                         .uiTestID("sidebar.noResults")
                 }
             }
@@ -248,7 +250,7 @@ struct SidebarView: View {
         if groups.isEmpty, app.chatListStatus != .active {
             Section {
                 Text(app.chatListStatus == .archived ? "No archived chats" : "No chats")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Palette.secondaryStyle)
                     // The way back to the active chats when no date section shows.
                     .contextMenu { chatsMenu }
             }

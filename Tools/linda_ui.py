@@ -191,6 +191,7 @@ class Linda:
         import base64
         args = {"window": window} if window else {}
         if sheet: args["sheet"] = True
+        if os.environ.get("LINDA_SNAP_REAL"): args["real"] = True
         Path(path).write_bytes(base64.b64decode(self.call("snapshot", **args)["png"]))
         return path
 

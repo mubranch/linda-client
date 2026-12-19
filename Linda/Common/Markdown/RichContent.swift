@@ -188,7 +188,7 @@ enum SyntaxHighlighter {
         "yield", "lambda", "in", "is", "as", "not", "and", "or", "with", "pass", "guard", "where", "self", "Self",
         "this", "super", "true", "false", "True", "False", "nil", "null", "None", "undefined", "void", "mut",
         "pub", "match", "loop", "go", "defer", "chan", "select", "map", "of", "extends", "implements", "override",
-        "init", "deinit", "some", "any", "inout", "then", "fi", "esac", "done", "echo", "local", "end", "begin",
+        "init", "deinit", "some", "any", "inout", "actor", "nonisolated", "mutating", "lazy", "weak", "unowned", "then", "fi", "esac", "done", "echo", "local", "end", "begin",
         "SELECT", "FROM", "WHERE", "INSERT", "INTO", "VALUES", "UPDATE", "SET", "DELETE", "CREATE", "TABLE",
         "JOIN", "LEFT", "RIGHT", "INNER", "ON", "GROUP", "BY", "ORDER", "LIMIT", "AND", "OR", "NOT", "AS",
     ]
@@ -203,17 +203,53 @@ enum SyntaxHighlighter {
     /// written stays plain, so the block is painted again once per line instead of on every frame.
     static func highlight(_ code: String, language: String?, live: Bool = false) -> AttributedString {
         let lang = (language ?? "").lowercased()
-        guard code.utf16.count < 60_000, !["text", "txt", "plain", "plaintext"].contains(lang) else { return AttributedString(code) }
+        // Read here, while the code block draws, so a change of theme colors the code again.
+        let theme = ThemeStore.shared.theme
+        func plain(_ text: String) -> AttributedString {
+            var out = AttributedString(text)
+            if let theme { out.foregroundColor = theme.syntax.plain }
+            return out
+        }
+        guard code.utf16.count < 60_000, !["text", "txt", "plain", "plaintext"].contains(lang) else { return plain(code) }
+        let key = (theme?.id ?? "") + "\u{0}" + lang + "\u{0}"
         if live, let newline = code.lastIndex(of: "\n") {
             let cut = code.index(after: newline)
             if cut < code.endIndex {
                 let head = String(code[..<cut])
-                var result = memo.value(lang + "\u{0}" + head) { paint(head, lang) }
-                result.append(AttributedString(String(code[cut...])))
+                var result = memo.value(key + head) { paint(head, lang, theme) }
+                result.append(plain(String(code[cut...])))
                 return result
             }
         }
-        return memo.value(lang + "\u{0}" + code) { paint(code, lang) }
+        return memo.value(key + code) { paint(code, lang, theme) }
+    }
+
+    /// What each kind of code is colored. The system look has no color for calls and properties.
+    struct Colors {
+        var plain: Color?
+        var comment = Color.secondary
+        var string = Color.green
+        var number = Color.orange
+        var keyword = Color.purple
+        var type = Color.teal
+        var tag = Color.blue
+        var decorator = Color.teal
+        var call: Color?
+        var property: Color?
+
+        init() {}
+        init(_ syntax: AppTheme.Syntax) {
+            plain = syntax.plain
+            comment = syntax.comment
+            string = syntax.string
+            number = syntax.number
+            keyword = syntax.keyword
+            type = syntax.type
+            tag = syntax.tag
+            decorator = syntax.preprocessing
+            call = syntax.call
+            property = syntax.property
+        }
     }
 
     private static let memo = StringMemo<AttributedString>(limit: 4 << 20)
@@ -242,10 +278,15 @@ enum SyntaxHighlighter {
         static let number = regex(#"\b0x[0-9a-fA-F]+\b|\b\d+(?:\.\d+)?\b"#)
         static let word = regex(#"(?<![\w.])[A-Za-z_]\w*(?!\w)"#)
         static let typeName = regex(#"\b[A-Z][a-z]\w*\b"#)
+        static let call = regex(#"(?<![\w.])[A-Za-z_]\w*(?=\()"#)
+        static let member = regex(#"(?<=[\w)\]?!]\.)[A-Za-z_]\w*"#)
+        static let preprocessor = regex(#"(?m)^[ \t]*#[ \t]*(?:include|import|define|undef|ifdef|ifndef|if|elif|else|endif|pragma|error|warning|available)\b"#)
     }
 
-    private static func paint(_ code: String, _ lang: String) -> AttributedString {
+    private static func paint(_ code: String, _ lang: String, _ theme: AppTheme?) -> AttributedString {
+        let colors = theme.map { Colors($0.syntax) } ?? Colors()
         var result = AttributedString(code)
+        if let plain = colors.plain { result.foregroundColor = plain }
         let ns = code as NSString
         let whole = NSRange(location: 0, length: ns.length)
         var painted = IndexSet()
@@ -265,18 +306,18 @@ enum SyntaxHighlighter {
             }
         }
 
-        let comment = Color.secondary
-        let string = Color.green
-        let number = Color.orange
-        let keyword = Color.purple
-        let type = Color.teal
-        let tag = Color.blue
+        let comment = colors.comment
+        let string = colors.string
+        let number = colors.number
+        let keyword = colors.keyword
+        let type = colors.type
+        let tag = colors.tag
 
         if markup.contains(lang) {
             paint(Patterns.markupComment, comment)
             paint(Patterns.quoted, string)
             paint(Patterns.tag, tag)
-            paint(Patterns.attribute, keyword, group: 1)
+            paint(Patterns.attribute, colors.property ?? keyword, group: 1)
             return result
         }
         if lang == "json" {
@@ -289,7 +330,7 @@ enum SyntaxHighlighter {
         if lang == "css" || lang == "scss" {
             paint(Patterns.blockComment, comment)
             paint(Patterns.quoted, string)
-            paint(Patterns.cssProperty, keyword)
+            paint(Patterns.cssProperty, colors.property ?? keyword)
             paint(Patterns.cssNumber, number)
             paint(Patterns.cssSelector, tag)
             return result
@@ -297,14 +338,20 @@ enum SyntaxHighlighter {
         let python = lang == "python" || lang == "py"
         // Comments first so keywords inside them stay gray.
         if hashComments.contains(lang) { paint(Patterns.hashComment, comment) }
-        else { paint(Patterns.lineComment, comment); paint(Patterns.blockComment, comment) }
+        else {
+            paint(Patterns.lineComment, comment); paint(Patterns.blockComment, comment)
+            // A theme colors C-style directives (#include, #if); the system look leaves them plain.
+            if theme != nil { paint(Patterns.preprocessor, colors.decorator) }
+        }
         if lang == "sql" { paint(Patterns.sqlComment, comment) }
         if python { paint(Patterns.docString, string) }
         paint(Patterns.string, string)
-        paint(Patterns.decorator, type)
+        paint(Patterns.decorator, colors.decorator)
         paint(Patterns.number, number)
         paint(Patterns.word, keyword, only: keywords)
         paint(Patterns.typeName, type)
+        if let call = colors.call { paint(Patterns.call, call) }
+        if let property = colors.property { paint(Patterns.member, property) }
         return result
     }
 }

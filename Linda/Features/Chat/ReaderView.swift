@@ -90,12 +90,12 @@ struct ReaderView: View {
         .onChange(of: zoom) { updateLook() }
         .onChange(of: font) { updateLook() }
         // The page's theme sets light or dark text for everything in the sheet.
-        .environment(\.colorScheme, theme.colorScheme)
+        .environment(\.colorScheme, pageScheme)
         #if os(macOS)
-        .background(WindowAppearance(scheme: theme.colorScheme))
+        .background(WindowAppearance(scheme: pageScheme))
         .frame(width: sheetSize.width, height: sheetSize.height)
         #else
-        .preferredColorScheme(theme.colorScheme)
+        .preferredColorScheme(pageScheme)
         #endif
     }
 
@@ -172,11 +172,14 @@ struct ReaderView: View {
     /// The page: a lighter sheet of paper on the dimmed window, as in Safari.
     private var card: some View {
         UnevenRoundedRectangle(topLeadingRadius: 4, topTrailingRadius: 4)
-            .fill(theme.page)
-            .shadow(color: .black.opacity(theme.isDark ? 0.35 : 0.08), radius: 10, y: 2)
+            .fill(appTheme?.surface ?? theme.page)
+            .shadow(color: .black.opacity(pageScheme == .dark ? 0.35 : 0.08), radius: 10, y: 2)
     }
 
-    private var backdrop: Color { theme.backdrop }
+    /// An app theme colors the reader too (its text is the theme's), in place of the reader's own page colors.
+    private var appTheme: AppTheme? { ThemeStore.shared.theme }
+    private var pageScheme: ColorScheme { appTheme?.scheme ?? theme.colorScheme }
+    private var backdrop: Color { appTheme?.sidebar ?? theme.backdrop }
 
     // MARK: Summary
 
@@ -286,7 +289,7 @@ struct ReaderView: View {
         .buttonStyle(.bordered)
         .buttonBorderShape(.circle)
         .controlSize(.extraLarge)
-        .tint(.primary)
+        .tint(Palette.primary)
         .foregroundStyle(Palette.text)
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(14)

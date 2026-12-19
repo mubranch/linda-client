@@ -60,7 +60,7 @@ extension SettingsPane {
         case .server: "server address url open webui version connection live updates admin"
         case .secrets: "secrets 1password vault service account token api key op password"
         case .general: "general default model send return code interpreter title tags follow-up suggestions web search copy clipboard"
-        case .appearance: "appearance theme dark light mode accent color font serif text size width spacing bubbles greeting"
+        case .appearance: "appearance theme themes colors dark light mode accent color font serif text size width spacing bubbles greeting dusk neon caduceus workbench ember tide phosphor parchment"
         case .reader: "reader view theme sepia font zoom text size summarize article"
         case .slides: "slides slide deck presentation themes theme default colors fonts brand palette"
         case .docs: "docs documents document report page themes theme default colors fonts house style"
@@ -463,14 +463,19 @@ private struct AppearanceSettings: View {
         SettingsPage {
             SettingsGroup("Preview") { AppearancePreview() }
             SettingsGroup("Theme") {
-                SettingRow("Mode", detail: "Follow the system, or always light or dark.") {
+                AppThemePicker()
+                // A theme is light or dark by itself, and has its own accent.
+                SettingRow("Mode", detail: look.theme.map { "\($0.name) is a \($0.scheme == .dark ? "dark" : "light") theme. Choose System to pick a mode." }
+                           ?? "Follow the system, or always light or dark.") {
                     Picker("Mode", selection: $app.appearance) {
                         Text("System").tag("system")
                         Text("Light").tag("light")
                         Text("Dark").tag("dark")
                     }
                     .pickerStyle(.segmented).labelsHidden().fixedSize()
+                    .disabled(look.theme != nil)
                 }
+                if look.theme == nil {
                 SettingRow("Accent color", detail: "Buttons, links and citation markers.") {
                     HStack(spacing: 8) {
                         ForEach(Look.swatches) { swatch in
@@ -495,6 +500,7 @@ private struct AppearanceSettings: View {
                         .tip("Custom color")
                     }
                 }
+                }
             }
             SettingsGroup("Text") {
                 SettingRow("Reply font", detail: "The typeface for replies.") {
@@ -511,9 +517,9 @@ private struct AppearanceSettings: View {
                 }
                 SettingRow("Text size", detail: "Scales chat text.") {
                     HStack {
-                        Image(systemName: "textformat.size.smaller").foregroundStyle(.secondary)
+                        Image(systemName: "textformat.size.smaller").foregroundStyle(Palette.secondaryStyle)
                         Slider(value: $look.textScale, in: 0.85...1.4, step: 0.05).frame(width: 160)
-                        Image(systemName: "textformat.size.larger").foregroundStyle(.secondary)
+                        Image(systemName: "textformat.size.larger").foregroundStyle(Palette.secondaryStyle)
                     }
                 }
             }

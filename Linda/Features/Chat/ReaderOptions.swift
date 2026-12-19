@@ -172,7 +172,7 @@ private struct SwatchCircle: View {
         Circle()
             .fill(theme.page)
             .frame(width: 40, height: 40)
-            .overlay(Circle().strokeBorder(Color.primary.opacity(hovering ? 0.45 : 0.18), lineWidth: hovering ? 2 : 1))
+            .overlay(Circle().strokeBorder(Palette.primary.opacity(hovering ? 0.45 : 0.18), lineWidth: hovering ? 2 : 1))
             .overlay {
                 if selected {
                     Image(systemName: "checkmark")

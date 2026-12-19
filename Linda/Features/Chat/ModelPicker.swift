@@ -92,7 +92,7 @@ struct ModelPicker: View {
             }
             .uiTestID("model.picker")
             .buttonStyle(HoverButtonStyle(inset: 6))
-            .foregroundStyle(.primary)
+            .foregroundStyle(Palette.primaryStyle)
             .font(look.labelFont)
             .fixedSize()
             .hoverHighlight(padding: EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8))

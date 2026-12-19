@@ -29,7 +29,7 @@ struct SSOSignInSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Sign in with \(provider.name)").font(.headline)
                     // Which site is asking, since a web view has no address bar.
-                    Text(host).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    Text(host).font(.caption).foregroundStyle(Palette.secondaryStyle).lineLimit(1)
                         .accessibilityIdentifier("sso.host")
                 }
                 Spacer()

@@ -183,7 +183,8 @@ struct SelectableText: View {
             view.isHorizontallyResizable = false
             view.isRichText = true
             view.linkTextAttributes = [.cursor: NSCursor.pointingHand]
-            view.selectedTextAttributes = [.backgroundColor: NSColor.selectedTextBackgroundColor]
+            view.selectedTextAttributes = [.backgroundColor: RichTextBuilder.selectionColor]
+            context.coordinator.themeID = ThemeStore.shared.theme?.id
             view.delegate = context.coordinator
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             controller.view = view
@@ -197,6 +198,13 @@ struct SelectableText: View {
             context.coordinator.openURL = openURL
             context.coordinator.actions = actions
             context.coordinator.onSelect = onSelect
+            // A new theme: its selection color, and the text drawn again (inline code's fill is drawn, not an attribute).
+            let themeID = ThemeStore.shared.theme?.id
+            if themeID != context.coordinator.themeID {
+                context.coordinator.themeID = themeID
+                view.selectedTextAttributes = [.backgroundColor: RichTextBuilder.selectionColor]
+                view.needsDisplay = true
+            }
             // Rows re-render on every streamed delta; the same text object needs no look at all.
             guard text !== context.coordinator.shown, let storage = view.textStorage else { return }
             let previous = context.coordinator.shown
@@ -222,6 +230,8 @@ struct SelectableText: View {
         func makeCoordinator() -> Coordinator { Coordinator(openURL: openURL, actions: actions, onSelect: onSelect) }
 
         final class Coordinator: NSObject, NSTextViewDelegate {
+            /// The theme the view was last set up for.
+            var themeID: String?
             var openURL: OpenURLAction
             var actions: SelectionActions?
             var onSelect: (TextSelection?) -> Void
@@ -342,7 +352,7 @@ struct SelectableText: View {
         }
 
         /// Palette.hover: the primary color at 9%.
-        static let hoverFill = NSColor.labelColor.withAlphaComponent(0.09)
+        static var hoverFill: NSColor { RichTextBuilder.labelColor.withAlphaComponent(0.09) }
     }
     /// A menu item that runs a closure.
     final class MenuAction: NSObject {
@@ -387,12 +397,23 @@ struct SelectableText: View {
             view.delegate = context.coordinator
             view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             controller.view = view
+            applyTheme(view, context.coordinator)
             return view
+        }
+
+        /// The theme's accent for the selection and its handles; the system's when no theme is chosen.
+        private func applyTheme(_ view: UITextView, _ coordinator: Coordinator) {
+            let theme = ThemeStore.shared.theme
+            guard coordinator.themeID != theme?.id else { return }
+            coordinator.themeID = theme?.id
+            view.tintColor = theme.map { UIColor($0.accent) }
+            view.setNeedsDisplay()
         }
 
         func updateUIView(_ view: UITextView, context: Context) {
             context.coordinator.openURL = openURL
             context.coordinator.actions = actions
+            applyTheme(view, context.coordinator)
             // Rows re-render on every streamed delta; the same text object needs no look at all.
             guard text !== context.coordinator.shown else { return }
             let previous = context.coordinator.shown
@@ -413,6 +434,8 @@ struct SelectableText: View {
         func makeCoordinator() -> Coordinator { Coordinator(openURL: openURL) }
 
         final class Coordinator: NSObject, UITextViewDelegate {
+            /// The theme the view was last set up for; "-" before the first.
+            var themeID: String? = "-"
             var openURL: OpenURLAction
             var actions: SelectionActions?
             var storage: NSTextStorage?
@@ -510,6 +533,33 @@ struct RichTextBuilder {
         #endif
     }
 
+    // The theme's colors for AppKit and UIKit text, or the system's (which follow light and dark mode) with no theme.
+
+    static var textColor: PlatformColorType {
+        ThemeStore.shared.theme.map { PlatformColorType($0.text) } ?? color("TextPrimary")
+    }
+
+    static var secondaryTextColor: PlatformColorType {
+        ThemeStore.shared.theme.map { PlatformColorType($0.secondaryText) } ?? color("TextSecondary")
+    }
+
+    /// The system label color, or the theme's text: the base of hover and inline code fills.
+    static var labelColor: PlatformColorType {
+        if let theme = ThemeStore.shared.theme { return PlatformColorType(theme.text) }
+        #if os(macOS)
+        return .labelColor
+        #else
+        return .label
+        #endif
+    }
+
+    #if os(macOS)
+    /// Selected text's background: the system's, or a wash of the theme's accent.
+    static var selectionColor: NSColor {
+        ThemeStore.shared.theme.map { NSColor($0.accent).withAlphaComponent(0.3) } ?? .selectedTextBackgroundColor
+    }
+    #endif
+
     func paragraphStyle(lineHeight: CGFloat, spacingBefore: CGFloat, indent: CGFloat = 0, firstIndent: CGFloat? = nil, tab: CGFloat? = nil) -> NSParagraphStyle {
         let style = NSMutableParagraphStyle()
         style.minimumLineHeight = lineHeight
@@ -527,7 +577,7 @@ struct RichTextBuilder {
     func inline(_ markdown: String, size: CGFloat? = nil, weight: CGFloat = Look.textWeight, color: PlatformColorType? = nil,
                 plain: Bool = false) -> NSMutableAttributedString {
         let size = size ?? bodySize
-        let key = "\(size)|\(weight)|\(plain)|\(look.replyFont.rawValue)|\(look.family ?? "")|\(look.accentHex)|\(color.map { "\($0)" } ?? "")|\(citationScheme)|\(citationsPending)|\(labelsKey)\u{0}" + markdown
+        let key = "\(size)|\(weight)|\(plain)|\(look.replyFont.rawValue)|\(look.family ?? "")|\(look.accentHex)|\(ThemeStore.shared.theme?.id ?? "")|\(color.map { "\($0)" } ?? "")|\(citationScheme)|\(citationsPending)|\(labelsKey)\u{0}" + markdown
         let made = Self.memo.value(key) { styled(markdown, size: size, weight: weight, color: color, plain: plain) }
         return made.mutableCopy() as! NSMutableAttributedString
     }
@@ -541,7 +591,7 @@ struct RichTextBuilder {
     private func styled(_ markdown: String, size: CGFloat, weight: CGFloat, color: PlatformColorType?, plain: Bool) -> NSAttributedString {
         let design = plain ? Font.Design.default : look.replyFont.design
         let family = plain ? nil : look.family
-        let textColor = color ?? Self.color("TextPrimary")
+        let textColor = color ?? Self.textColor
         let parsed = plain ? AttributedString(markdown)
             : Markdown.inline(markdown, known: citationsPending ? nil : Set(citationLabels.keys))
         let out = NSMutableAttributedString()
@@ -613,6 +663,7 @@ final class InlineCodeLayoutManager: NSLayoutManager {
         super.drawBackground(forGlyphRange: glyphsToShow, at: origin)
         guard let storage = textStorage, let container = textContainers.first else { return }
         let chars = characterRange(forGlyphRange: glyphsToShow, actualGlyphRange: nil)
+        let fill = RichTextBuilder.labelColor.withAlphaComponent(0.08)
         storage.enumerateAttribute(.inlineCode, in: chars) { value, range, _ in
             guard value != nil else { return }
             let font = storage.attribute(.font, at: range.location, effectiveRange: nil) as? PlatformFont
@@ -624,11 +675,10 @@ final class InlineCodeLayoutManager: NSLayoutManager {
                 let bounds = self.boundingRect(forGlyphRange: piece, in: container)
                 let rect = CGRect(x: bounds.minX - 3 + origin.x, y: used.midY - height / 2 + origin.y,
                                   width: bounds.width + 1, height: height)
+                fill.setFill()
                 #if os(macOS)
-                NSColor.labelColor.withAlphaComponent(0.08).setFill()
                 NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
                 #else
-                UIColor.label.withAlphaComponent(0.08).setFill()
                 UIBezierPath(roundedRect: rect, cornerRadius: 4).fill()
                 #endif
             }

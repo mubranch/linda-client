@@ -104,7 +104,7 @@ final class QuickAsk {
             .environment(app)
             .environment(app.look)
             .tint(app.look.accent)
-            .preferredColorScheme(app.colorScheme)
+            .preferredColorScheme(app.effectiveColorScheme)
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = [.intrinsicContentSize]
         panel.contentView = hosting
@@ -461,7 +461,7 @@ private struct AskBar: View {
             .padding(8)
             .frame(width: 760)
             .glassPanel(cornerRadius: 15)
-            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(.primary.opacity(0.15), lineWidth: 1) }
+            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.chatBarBorder, lineWidth: 1) }
             .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
             .slashCommandMenu(slashMenu, text: $state.text, mentions: $state.mentions,
                               focus: Binding(get: { focused }, set: { focused = $0 }), showsList: false)

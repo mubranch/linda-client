@@ -24,7 +24,7 @@ struct SignInView: View {
     var body: some View {
         VStack(spacing: 24) {
             Image("Logo").resizable().scaledToFit().frame(width: 56, height: 56)
-                .foregroundStyle(.primary).accessibilityHidden(true)
+                .foregroundStyle(Palette.primaryStyle).accessibilityHidden(true)
             Text("Welcome to Linda")
                 .font(Theme.display(34))
             if let challenge {
@@ -97,7 +97,7 @@ struct SignInView: View {
                 Button(action: signIn) {
                     if working { ProgressView().controlSize(.small) } else { Text(ldap ? "Sign In with LDAP" : "Sign In").frame(maxWidth: 200) }
                 }
-                .buttonStyle(.borderedProminent)
+                .prominentButton()
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
                 .disabled(email.isEmpty || password.isEmpty || working)
@@ -184,19 +184,19 @@ private struct MFAStepView: View {
             if let saved {
                 Text("Save your recovery codes").font(.headline)
                 Text("Each code signs you in once if you lose your authenticator. They aren't shown again.")
-                    .font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    .font(.callout).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center)
                 Text(saved.codes.joined(separator: "\n"))
                     .font(.system(.body, design: .monospaced)).textSelection(.enabled)
                     .accessibilityIdentifier("mfa.recoveryCodes")
                 HStack {
                     Button("Copy") { Pasteboard.copy(saved.codes.joined(separator: "\n")) }
                     Button("Continue") { finish(saved.session) }
-                        .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                        .prominentButton().keyboardShortcut(.defaultAction)
                 }
                 .controlSize(.large)
             } else {
                 Text(title).font(.headline)
-                Text(hint).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Text(hint).font(.callout).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center)
                 if challenge.kind == .enroll {
                     if let setupKey {
                         if let image = QRCode.image(MFASetup.uri(key: setupKey, account: account, issuer: issuer)) {
@@ -230,7 +230,7 @@ private struct MFAStepView: View {
                     Button(action: submit) {
                         if working { ProgressView().controlSize(.small) } else { Text(challenge.kind == .recover ? "Continue" : "Verify") }
                     }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .prominentButton().keyboardShortcut(.defaultAction)
                     .disabled(working || code.trimmingCharacters(in: .whitespaces).isEmpty || (challenge.kind == .enroll && setupKey == nil))
                     .accessibilityIdentifier("mfa.submit")
                 }

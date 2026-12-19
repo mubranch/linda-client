@@ -51,6 +51,14 @@ struct ComposerTextView: UIViewRepresentable {
     func updateUIView(_ view: KeyTextView, context: Context) {
         context.coordinator.parent = self
         view.onKey = onKey
+        // The theme's text color and accent (caret, selection); the system's with no theme.
+        let theme = ThemeStore.shared.theme
+        let color = theme.map { UIColor($0.text) } ?? .label
+        if view.textColor != color { view.textColor = color }
+        if context.coordinator.themeID != theme?.id {
+            context.coordinator.themeID = theme?.id
+            view.tintColor = theme.map { UIColor($0.accent) }
+        }
         if view.font?.pointSize != fontSize { view.font = .systemFont(ofSize: fontSize) }
         // Typing changes `text` through the delegate; only a change from elsewhere (Send, a quote, dictation)
         // is written back, and never over marked text the input method is still composing.
@@ -77,6 +85,8 @@ struct ComposerTextView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: ComposerTextView
+        /// The theme whose accent the view has.
+        var themeID: String?
 
         init(parent: ComposerTextView) { self.parent = parent }
 
