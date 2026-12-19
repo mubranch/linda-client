@@ -221,8 +221,10 @@ struct ParameterSettings: View {
     /// `.null` for an empty field (use the model's default), nil for text that isn't a
     /// finite number, otherwise the number. A decimal comma ("0,7") is accepted.
     static func value(_ text: String, integer: Bool) -> JSONValue? {
-        let t = text.trimmingCharacters(in: .whitespaces)
+        var t = text.trimmingCharacters(in: .whitespaces)
         guard !t.isEmpty else { return .null }
+        // A whole number's commas and spaces group thousands ("4,096"); elsewhere a comma is a decimal point.
+        if integer { t = t.replacingOccurrences(of: ",", with: "").replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\u{00A0}", with: "") }
         guard let d = Double(t.replacingOccurrences(of: ",", with: ".")), d.isFinite else { return nil }
         return .number(integer ? d.rounded() : d)
     }

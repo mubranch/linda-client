@@ -268,6 +268,20 @@ struct ChatControllerTests {
         #expect(chat.pendingQuestion == nil)
     }
 
+    /// After Stop, what the server still sends about the chat (its title, the reply's follow-ups) is taken, as in the
+    /// web app; only the reply's own text and steps are ignored.
+    @Test func titleAndFollowUpsAfterStopAreKept() async {
+        let (chat, _) = chat()
+        let replyId = chat.showTurn(user: message("u2", "r1"), isNewUserMessage: true, model: "m")
+        await chat.stop()
+        chat.handle(event("chat:completion", ["content": "late text"], message: replyId))
+        chat.handle(event("chat:title", "Trip plan", message: replyId))
+        chat.handle(event("chat:message:follow_ups", ["follow_ups": ["More?"]], message: replyId))
+        #expect(chat.title == "Trip plan")
+        #expect(chat.messages[replyId]?.followUps == ["More?"])
+        #expect(chat.messages[replyId]?.content != "late text")
+    }
+
     /// A new chat's first message getting its id after you've gone elsewhere doesn't take you back to it.
     @Test func aNewChatSavedAfterYouLeftDoesntPullYouBack() {
         let app = AppModel()
@@ -358,5 +372,84 @@ struct ChatControllerTests {
         let opened = app.readMarks["beside"]
         app.openSubAgents = nil
         #expect(app.readMarks["beside"] != nil && app.readMarks["beside"]! >= opened!)
+    }
+
+    /// A turn asked of several models sends every model's own tools and default filters, as Chat.svelte merges
+    /// them across the selected models; only the first model's went.
+    @Test func everyAskedModelsToolsAndFiltersGo() {
+        let app = AppModel()
+        var a = AIModel(id: "a", name: "A")
+        a.toolIds = ["calc"]
+        var b = AIModel(id: "b", name: "B")
+        b.toolIds = ["weather"]
+        b.filters = [ModelFilter(id: "clean", name: "Clean", description: "", hasUserValves: false)]
+        b.defaultFilterIds = ["clean"]
+        app.setModelsForTesting([a, b])
+        let chat = ChatController(app: app)
+        #expect(chat.activeToolIds(models: ["a", "b"]).isSuperset(of: ["calc", "weather"]))
+        #expect(chat.activeFilterIds(models: ["a", "b"]) == ["clean"])
+    }
+
+    /// A model's Default Features (web search, image generation, code interpreter) start on in a new chat with it,
+    /// when every picked model has them, as Chat.svelte's defaultFeature.
+    @Test func aModelsDefaultFeaturesStartOn() {
+        var a = AIModel(id: "a", name: "A")
+        a.defaultFeatureIds = ["web_search", "code_interpreter"]
+        var b = AIModel(id: "b", name: "B")
+        b.defaultFeatureIds = ["web_search"]
+        #expect(ChatController.defaultFeatures([a]) == ["web_search", "code_interpreter"])
+        #expect(ChatController.defaultFeatures([a, b]) == ["web_search"])
+        #expect(ChatController.defaultFeatures([]).isEmpty)
+    }
+
+    /// A new chat started in a folder that runs on its own machine uses that machine, as the web app does; the
+    /// last machine picked elsewhere made the server refuse the first message ("Chats in this folder run on its machine").
+    @Test func aNewChatInAFolderUsesTheFoldersMachine() throws {
+        let folder = try JSONDecoder().decode(ChatFolder.self, from: Data(#"{"id":"f","name":"Ops","is_expanded":false,"created_at":0,"updated_at":0,"machine_id":"box-b"}"#.utf8))
+        #expect(folder.machineId == "box-b")
+        let app = AppModel()
+        app.setFoldersForTesting([folder])
+        let chat = ChatController(app: app)
+        chat.machineId = "box-a"
+        chat.newChatFolderId = "f"
+        #expect(chat.machineId == "box-b")
+    }
+
+    /// Picking another model applies its defaults only to switches the person hasn't changed, as the web's setDefaults
+    /// keeps the ones changed from the previous defaults; and the code interpreter stays off on a machine.
+    @Test func modelDefaultsKeepThePersonsOwnSwitches() {
+        let app = AppModel()
+        var a = AIModel(id: "a", name: "A"); a.defaultFeatureIds = ["code_interpreter"]
+        var b = AIModel(id: "b", name: "B"); b.defaultFeatureIds = ["code_interpreter"]
+        let c = AIModel(id: "c", name: "C")
+        app.setModelsForTesting([a, b, c])
+        let chat = ChatController(app: app)
+        chat.machineId = nil
+        let before = app.codeInterpreterDefault
+        app.codeInterpreterDefault = false
+        defer { app.codeInterpreterDefault = before }
+        chat.applyModelDefaults(models: ["a"], composer: chat.composer)
+        #expect(chat.composer.codeInterpreter)
+        chat.composer.codeInterpreter = false   // the person turns it off
+        chat.applyModelDefaults(models: ["b"], composer: chat.composer)
+        #expect(!chat.composer.codeInterpreter)
+        // A switch still as the last defaults left it follows the next model's (web search, untouched, here).
+        chat.applyModelDefaults(models: ["c"], composer: chat.composer)
+        #expect(!chat.composer.codeInterpreter)
+        // A machine runs code itself: the model's default doesn't turn the interpreter on.
+        let onMachine = ChatController(app: app)
+        onMachine.machineId = "box"
+        onMachine.applyModelDefaults(models: ["a"], composer: onMachine.composer)
+        #expect(!onMachine.composer.codeInterpreter)
+    }
+
+    /// Web search "always" (Settings) searches in every chat, as the web's webSearchActive, not only in new ones.
+    @Test func webSearchAlwaysCoversExistingChats() {
+        let app = AppModel()
+        let chat = ChatController(app: app, chatId: "existing")
+        chat.webSearch = false
+        #expect(ChatController.webSearchActive(switchOn: false, always: true, available: true))
+        #expect(!ChatController.webSearchActive(switchOn: true, always: false, available: false))
+        #expect(ChatController.webSearchActive(switchOn: true, always: false, available: true))
     }
 }

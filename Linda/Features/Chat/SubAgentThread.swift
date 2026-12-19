@@ -2,8 +2,9 @@ import Foundation
 
 /// One sub-agent's own chat, as listed in the side panel: what it was asked, how it went, and its chat id.
 struct SubAgentThread: Identifiable, Hashable {
-    /// `waiting`: it asked the person something and waits for the answer.
-    enum Status: Hashable { case running, waiting, done, failed, stopped }
+    /// `waiting`: it asked the person something and waits for the answer. `queued`: its call waits for a
+    /// free place under the server's "Running at once" limit and has no chat yet.
+    enum Status: Hashable { case queued, running, waiting, done, failed, stopped }
 
     /// The sub-agent's chat id on the server.
     var id: String
@@ -13,8 +14,10 @@ struct SubAgentThread: Identifiable, Hashable {
     var duration: String?
 
     var isRunning: Bool { status == .running }
-    /// Still going: working, or waiting for the person's answer.
-    var isActive: Bool { status == .running || status == .waiting }
+    /// Still going: queued, working, or waiting for the person's answer.
+    var isActive: Bool { status == .queued || status == .running || status == .waiting }
+    /// It has a chat of its own to open (a queued call has none yet).
+    var hasChat: Bool { status != .queued }
 
     /// "564.4s" as "9m 24s", to show how long a thread ran.
     static func formatted(_ duration: String) -> String? {
@@ -27,6 +30,10 @@ struct SubAgentThread: Identifiable, Hashable {
     /// updated by the reports background sub-agents leave when they finish.
     static func threads(in chat: ChatController) -> [SubAgentThread] {
         var threads: [SubAgentThread] = []
+        // Calls still without a result while their reply is written: their chats are found among the server's
+        // threads by title, and those not found yet are queued.
+        var pending: [(call: Call, modelId: String?)] = []
+        var calls: [Call] = []
         func upsert(_ thread: SubAgentThread) {
             if let index = threads.firstIndex(where: { $0.id == thread.id }) {
                 threads[index].status = thread.status
@@ -50,7 +57,14 @@ struct SubAgentThread: Identifiable, Hashable {
                 continue
             }
             for item in message.output where SubAgent.isCall(item) && SubAgent.source(of: item["name"]?.string ?? "") == .native {
-                guard let result = SubAgent.output(for: item, in: message.output), let id = SubAgent.chatId(in: result) else { continue }
+                let callId = item["call_id"]?.string ?? item["id"]?.string ?? ""
+                let result = SubAgent.output(for: item, in: message.output)
+                let call = Call(callId: callId, title: serverTitle(of: item), chatId: result.flatMap(SubAgent.chatId))
+                calls.append(call)
+                if result == nil, !message.done, !["failed", "incomplete", "cancelled"].contains(item["status"]?.string ?? "") {
+                    pending.append((call, SubAgent.json(item["arguments"])?["model_id"]?.string ?? message.model))
+                }
+                guard let result, let id = SubAgent.chatId(in: result) else { continue }
                 let json = SubAgent.json(.string(result))
                 let status: Status = if json?["status"]?.string == "dispatched" { .running }
                     else if result.hasPrefix("Error") || json?["error"] != nil { .failed }
@@ -59,7 +73,8 @@ struct SubAgentThread: Identifiable, Hashable {
                                       modelId: SubAgent.json(item["arguments"])?["model_id"]?.string ?? message.model))
             }
         }
-        return merged(threads, children: chat.children).map { thread in
+        let all = queued(merged(threads, children: chat.children), pending: pending, calls: calls, children: chat.children)
+        return all.map { thread in
             var thread = thread
             if thread.title.isEmpty { thread.title = "Sub-agent" }
             return thread
@@ -88,6 +103,24 @@ extension SubAgentThread {
             }
         }
         return threads
+    }
+
+    /// The threads with the calls still waiting for their result added: a call whose thread the server
+    /// lists takes its model, and a call with none yet is queued (the server makes a sub-agent's chat only
+    /// once it has a place under "Running at once"). Only for servers that list threads.
+    static func queued(_ threads: [SubAgentThread], pending: [(call: Call, modelId: String?)], calls: [Call],
+                       children: [ChatChild]) -> [SubAgentThread] {
+        guard children.contains(where: \.isSubAgent) else { return threads }
+        var all = threads
+        let chats = runningCallChats(calls, children: children)
+        for (call, modelId) in pending {
+            if let id = chats[call.callId] {
+                if let index = all.firstIndex(where: { $0.id == id }), all[index].modelId == nil { all[index].modelId = modelId }
+            } else {
+                all.append(SubAgentThread(id: "queued:\(call.callId)", title: call.title, status: .queued, modelId: modelId))
+            }
+        }
+        return all
     }
 
     /// The title Open WebUI gives a `delegate_task` call's chat: its title, or else its task, with runs of

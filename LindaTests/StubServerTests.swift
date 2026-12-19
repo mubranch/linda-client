@@ -5,8 +5,15 @@ import Testing
 /// Answers requests to stub.linda.test from a table of path → (status, body); other hosts pass through.
 final class StubServer: URLProtocol {
     nonisolated(unsafe) static var routes: [String: (Int, String)] = [:]
-    /// The body of the last request to each route.
-    nonisolated(unsafe) static var bodies: [String: Data] = [:]
+    /// Answers for a later page: "METHOD path?page=N"; other pages past the first get an empty answer of the
+    /// route's shape when there is one here for that path.
+    nonisolated(unsafe) static var pagedRoutes: [String: String] = [:]
+    /// The body of the last request to each route (read on the test's thread while requests write it).
+    static var bodies: [String: Data] {
+        get { lock.withLock { _bodies } }
+        set { lock.withLock { _bodies = newValue } }
+    }
+    nonisolated(unsafe) private static var _bodies: [String: Data] = [:]
     /// Routes whose answer waits for `release`; the waiting answers by route.
     nonisolated(unsafe) static var held: Set<String> = []
     nonisolated(unsafe) static var waiting: [String: () -> Void] = [:]
@@ -23,13 +30,22 @@ final class StubServer: URLProtocol {
 
     override func startLoading() {
         let key = "\(request.httpMethod ?? "GET") \(request.url?.path(percentEncoded: true) ?? "")"
-        let (status, body) = Self.routes[key] ?? (404, #"{"detail":"Not Found"}"#)
-        if let data = request.httpBody { Self.bodies[key] = data }
+        let page = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "page" }?.value }
+        let pagedKey = page.map { key + "?page=" + $0 }
+        let (status, body): (Int, String) = {
+            if let pagedKey, let answer = Self.pagedRoutes[pagedKey] { return (200, answer) }
+            // A page past those given: nothing more.
+            if let page, page != "1", Self.pagedRoutes.keys.contains(where: { $0.hasPrefix(key + "?page=") }) {
+                return (200, (Self.routes[key]?.1.hasPrefix("[") ?? true) ? "[]" : #"{"items":[],"total":0}"#)
+            }
+            return Self.routes[key] ?? (404, #"{"detail":"Not Found"}"#)
+        }()
+        if let data = request.httpBody { Self.lock.withLock { Self._bodies[key] = data } }
         else if let stream = request.httpBodyStream {
             stream.open(); defer { stream.close() }
             var data = Data(), buffer = [UInt8](repeating: 0, count: 4096)
             while stream.hasBytesAvailable { let n = stream.read(&buffer, maxLength: buffer.count); if n <= 0 { break }; data.append(buffer, count: n) }
-            Self.bodies[key] = data
+            Self.lock.withLock { Self._bodies[key] = data }
         }
         let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
         let answer = { [client] in
@@ -314,6 +330,121 @@ final class StubServer: URLProtocol {
         #expect(chat.documentEdits.map(\.content) == ["Mine"])
     }
 
+    /// A reload that read the chat before a document edit was saved, and answers after the save: the edit stays.
+    @Test @MainActor func aReloadReadBeforeADocumentSaveKeepsTheEdit() async throws {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        let record = #"{"id":"c","title":"T","archived":false,"chat":{"linda_documents":[],"history":{"messages":{}}}}"#
+        StubServer.routes = ["GET /api/v1/chats/c": (200, record), "POST /api/v1/chats/c": (200, #"{"id":"c","title":"T","archived":false,"chat":{}}"#)]
+        let app = AppModel()
+        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
+        let chat = ChatController(app: app)
+        chat.seed([], chatId: "c")
+        let readAt = chat.documentSaves
+        try await chat.saveDocumentEdit(documentId: "d", basedOn: "v1", title: "T", content: "Mine")
+        chat.applyForTesting(try JSONDecoder().decode(ChatRecord.self, from: Data(record.utf8)), documentSavesBefore: readAt)
+        #expect(chat.documentEdits.map(\.content) == ["Mine"])
+        // A copy read after the save no longer needs it kept: the server's list is the truth then.
+        chat.applyForTesting(try JSONDecoder().decode(ChatRecord.self, from: Data(record.utf8)), documentSavesBefore: chat.documentSaves)
+        #expect(chat.documentEdits.isEmpty)
+        StubServer.bodies = [:]
+    }
+
+    /// An archived chat opened from search (in none of the loaded lists) is known as archived, so its menu says
+    /// Unarchive and unarchiving it keeps it open.
+    @Test @MainActor func anOpenArchivedChatIsKnownAsArchived() async throws {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        StubServer.routes = ["POST /api/v1/chats/c/archive": (200, #"{"id":"c","title":"T","chat":{},"archived":false}"#)]
+        let app = AppModel()
+        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
+        let chat = app.controller(for: "c")
+        chat.applyForTesting(try JSONDecoder().decode(ChatRecord.self, from: Data(#"{"id":"c","title":"T","archived":true,"chat":{"history":{"messages":{}}}}"#.utf8)))
+        #expect(app.isArchived("c"))
+        app.selection = .chat("c")
+        await app.archive("c")
+        #expect(app.selection == .chat("c"))
+        app.selection = .newChat
+        StubServer.bodies = [:]
+    }
+
+    /// A folder shared with this person lists its owner's chats too, from /folders/{id}/shared/chats as the web reads it.
+    @Test func aSharedFolderListsEveryonesChats() async throws {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        StubServer.routes = [
+            "GET /api/v1/folders/f/shared/chats": (200, #"{"chats":[{"id":"x","title":"Theirs","updated_at":1,"created_at":1}],"folder_permission":"read"}"#),
+            "GET /api/v1/chats/folder/f/list": (200, "[]"),
+        ]
+        let api = APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t")
+        #expect(try await api.folderChats("f", shared: true).map(\.id) == ["x"])
+        #expect(try await api.folderChats("f").isEmpty)
+    }
+
+    /// Knowledge bases come 30 a page and chat search 60 a page: every page is read, so number 31 can be attached.
+    @Test func knowledgeAndSearchReadEveryPage() async throws {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        let kb = (1...30).map { #"{"id":"k\#($0)","name":"K","description":""}"# }.joined(separator: ",")
+        let found = (1...60).map { #"{"id":"c\#($0)","title":"T","updated_at":1,"created_at":1}"# }.joined(separator: ",")
+        StubServer.routes = [
+            "GET /api/v1/knowledge/": (200, #"{"items":[\#(kb)],"total":31}"#),
+            "GET /api/v1/chats/search": (200, "[\(found)]"),
+        ]
+        StubServer.pagedRoutes = [
+            "GET /api/v1/knowledge/?page=2": #"{"items":[{"id":"k31","name":"K","description":""}],"total":31}"#,
+            "GET /api/v1/chats/search?page=2": #"[{"id":"c61","title":"T","updated_at":1,"created_at":1}]"#,
+        ]
+        defer { StubServer.pagedRoutes = [:] }
+        let api = APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t")
+        #expect(try await api.knowledgeBases().count == 31)
+        #expect(try await api.searchChats("T").count == 61)
+    }
+
+    /// A memory added in Linda is a "user" memory, as the web saves it: those go with every chat; the server's
+    /// default, "context", is used only when a question matches it.
+    @Test func anAddedMemoryGoesWithEveryChat() async throws {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        StubServer.bodies = [:]
+        StubServer.routes = ["POST /api/v1/memories/add": (200, #"{"id":"m","content":"I'm vegetarian"}"#)]
+        let api = APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t")
+        try await api.addMemory("I'm vegetarian")
+        let sent = try JSONDecoder().decode(JSONValue.self, from: StubServer.bodies["POST /api/v1/memories/add"] ?? Data())
+        #expect(sent["type"]?.string == "user")
+        StubServer.bodies = [:]
+    }
+
+    /// A rename is trimmed, and an empty one isn't saved, as in the web app's ChatItem.
+    @Test @MainActor func aBlankRenameIsNotSaved() async throws {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        StubServer.bodies = [:]
+        StubServer.routes = ["POST /api/v1/chats/c": (200, #"{"id":"c","title":"T","chat":{},"archived":false}"#)]
+        let app = AppModel()
+        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
+        await app.rename("c", to: "   ")
+        #expect(StubServer.bodies["POST /api/v1/chats/c"] == nil)
+        await app.rename("c", to: "  Trip plan \n")
+        let sent = try JSONDecoder().decode(JSONValue.self, from: StubServer.bodies["POST /api/v1/chats/c"] ?? Data())
+        #expect(sent["chat"]?["title"]?.string == "Trip plan")
+        StubServer.bodies = [:]
+    }
+
+    /// Delete All Chats takes every chat out of Back and Forward, the split pane and the open pages too.
+    @Test @MainActor func deletingEveryChatLeavesNothingToGoBackTo() async {
+        let app = AppModel()
+        app.selection = .chat("a")
+        app.selection = .chat("b")
+        _ = app.controller(for: "b")
+        app.openSubAgents = .split("a")
+        app.forgetAllChats()
+        #expect(!app.backStack.contains(.chat("a")))
+        #expect(app.openSubAgents == nil)
+        #expect(app.loadedController(for: "b") == nil)
+        #expect(app.selection == .newChat)
+    }
+
     /// A deleted chat goes from the split pane and from Back and Forward, rather than being opened again.
     @Test @MainActor func aDeletedChatLeavesTheSplitPaneAndTheHistory() async {
         URLProtocol.registerClass(StubServer.self)
@@ -329,6 +460,44 @@ final class StubServer: URLProtocol {
         #expect(!app.backStack.contains(.chat("b")))
         #expect(app.loadedController(for: "b") == nil)
         app.selection = .newChat
+    }
+
+    /// Fork goes through Open WebUI's /fork, as the web app does, so the copy keeps its folder, tags and pin and
+    /// says what it was forked from; Linda doesn't build the copy itself.
+    @Test @MainActor func forkUsesTheServersFork() async {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        StubServer.bodies = [:]
+        StubServer.routes = ["POST /api/v1/chats/c1/fork": (200, #"{"id":"c2","title":"T","chat":{},"archived":false}"#),
+                             "GET /api/v1/chats/c1": (200, #"{"id":"c1","title":"T","chat":{"history":{"messages":{"m1":{"id":"m1","role":"user","content":"Hi"}},"currentId":"m1"}},"archived":false}"#),
+                             "POST /api/v1/chats/new": (200, #"{"id":"c3","title":"T","chat":{},"archived":false}"#)]
+        let app = AppModel()
+        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
+        await app.fork("c1", at: "m1")
+        let sent = StubServer.bodies["POST /api/v1/chats/c1/fork"].flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+        #expect(sent?["message_id"]?.string == "m1")
+        #expect(StubServer.bodies["POST /api/v1/chats/new"] == nil)
+        #expect(app.selection == .chat("c2"))
+        app.selection = .newChat
+        StubServer.bodies = [:]
+    }
+
+    /// The chat's Fork copies the branch on screen, as the web sends history.currentId, not the one last saved.
+    @Test @MainActor func forkCopiesTheBranchOnScreen() async throws {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        StubServer.bodies = [:]
+        StubServer.routes = ["POST /api/v1/chats/c1/fork": (200, #"{"id":"c2","title":"T","chat":{},"archived":false}"#)]
+        let app = AppModel()
+        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
+        let chat = app.controller(for: "c1")
+        chat.seed([ChatMessage(id: "u1", parentId: nil, role: "user", content: "Hi", done: true),
+                   ChatMessage(id: "r1", parentId: "u1", role: "assistant", content: "Old", done: true)], chatId: "c1")
+        await app.fork("c1")
+        let sent = StubServer.bodies["POST /api/v1/chats/c1/fork"].flatMap { try? JSONDecoder().decode(JSONValue.self, from: $0) }
+        #expect(sent?["message_id"]?.string == "r1")
+        app.selection = .newChat
+        StubServer.bodies = [:]
     }
 
     /// A machine whose id has a space or a slash is asked about at its own address, escaped once.
@@ -362,6 +531,61 @@ final class StubServer: URLProtocol {
         await chat.load()
         #expect(chat.messages["ra"]?.done == false)
         #expect(chat.messages["rb"]?.done == false)
+    }
+
+    /// An admin changing the account's role (access:updated) is read at once, as the web app re-reads the user;
+    /// Linda kept the old role and its admin screens until relaunch.
+    @Test @MainActor func aRoleChangeIsReadAtOnce() async {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        StubServer.routes = ["GET /api/v1/auths/": (200, #"{"id":"u","name":"N","email":"e@x.test","role":"user"}"#)]
+        let app = AppModel()
+        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
+        await app.accessUpdated()
+        #expect(app.user?.role == "user")
+        // Signing out locally forgets the last machine picked: the real value is put back after.
+        let lastMachine = UserDefaults.standard.object(forKey: ChatController.lastMachineKey)
+        defer { UserDefaults.standard.set(lastMachine, forKey: ChatController.lastMachineKey) }
+        // Demoted to pending: no access any more, so the signed-in window goes (the saved session stays, as the
+        // web keeps its token and shows the pending page).
+        StubServer.routes = ["GET /api/v1/auths/": (200, #"{"id":"u","name":"N","email":"e@x.test","role":"pending"}"#)]
+        await app.accessUpdated()
+        #expect(app.phase == .signedOut)
+        #expect(app.user == nil)
+        #expect(app.lastError?.contains("waiting for an administrator") == true)
+    }
+
+    /// After a reconnect the open chat is read again even when nothing in it streamed, as the web app refreshes it:
+    /// a reply or edit made elsewhere while the socket was down showed only after reopening.
+    @Test @MainActor func theOpenChatIsReadAgainAfterAReconnect() {
+        let app = AppModel()
+        app.selection = .chat("c")
+        let open = app.controller(for: "c")
+        _ = app.controller(for: "other")
+        #expect(app.chatToRefreshAfterReconnect() === open)
+        app.selection = .newChat
+        #expect(app.chatToRefreshAfterReconnect() == nil)
+    }
+
+    /// After a server restart the unfinished reply has no run left: catching up ends it, as the web app does when
+    /// the server lists no runs, instead of spinning until Stop.
+    @Test @MainActor func aReplyWithoutARunStopsSpinningOnResync() async {
+        URLProtocol.registerClass(StubServer.self)
+        defer { URLProtocol.unregisterClass(StubServer.self) }
+        let history = #"{"currentId":"r1","messages":{"u1":{"id":"u1","parentId":null,"role":"user","content":"Hi","childrenIds":["r1"],"timestamp":1},"r1":{"id":"r1","parentId":"u1","role":"assistant","content":"Half","done":false,"childrenIds":[],"timestamp":2}}}"#
+        StubServer.routes = [
+            "GET /api/v1/chats/c": (200, #"{"id":"c","title":"T","archived":false,"chat":{"history":"# + history + #"}}"#),
+            "GET /api/v1/chats/c/runs": (200, #"{"run_ids":[]}"#),
+        ]
+        let app = AppModel()
+        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
+        let chat = ChatController(app: app)
+        chat.seed([ChatMessage(id: "u0", parentId: nil, role: "user", content: "Earlier", done: true)], chatId: "c")
+        chat.showReplies(user: ChatMessage(id: "u1", parentId: nil, role: "user", content: "Hi", done: true),
+                         isNewUserMessage: true, replies: [.init(model: "a", id: "r1", modelIdx: 0)])
+        #expect(chat.isStreaming)
+        await chat.resync()
+        #expect(!chat.isStreaming)
     }
 
     /// A message queued behind a turn the server didn't take is held (Send Now), not left waiting for a reply

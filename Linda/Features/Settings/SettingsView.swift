@@ -433,6 +433,12 @@ private struct GeneralSettings: View {
                 SettingRow("Follow-up suggestions", tag: "Server", detail: "Suggest questions to ask next under the latest reply.") {
                     Toggle("Follow-up suggestions", isOn: $prefs.autoFollowUps).labelsHidden().toggleStyle(.switch)
                 }
+                SettingRow("Insert follow-ups", tag: "Server", detail: "Clicking a follow-up puts it in the message field instead of sending it.") {
+                    Toggle("Insert follow-ups", isOn: $prefs.insertFollowUpPrompt).labelsHidden().toggleStyle(.switch)
+                }
+                SettingRow("Keep follow-ups", tag: "Server", detail: "Keep follow-ups under earlier replies; one sent there starts a branch.") {
+                    Toggle("Keep follow-ups", isOn: $prefs.keepFollowUpPrompts).labelsHidden().toggleStyle(.switch)
+                }
             }
             #if os(macOS)
             SettingsGroup("Screenshot and ask") {
@@ -798,6 +804,7 @@ private struct ArchivedChatsView: View {
     @Environment(AppModel.self) private var app
     @State private var chats: [ChatSummary] = []
     @State private var error: String?
+    @State private var deleting: ChatSummary?
 
     var body: some View {
         SettingsPage {
@@ -817,8 +824,8 @@ private struct ArchivedChatsView: View {
                 ForEach(chats) { chat in
                     SettingRow(chat.title) {
                         HStack(spacing: 6) {
-                            Button("Restore") { Task { await app.archive(chat.id); await load() } }
-                            Button("Delete", role: .destructive) { Task { await app.delete(chat.id); await load() } }
+                            Button("Restore") { Task { await app.archive(chat.id, archived: true); await load() } }
+                            Button("Delete…", role: .destructive) { deleting = chat }
                         }
                         .buttonStyle(SettingButtonStyle())
                     }
@@ -827,6 +834,13 @@ private struct ArchivedChatsView: View {
         }
         .navigationTitle("Archived Chats")
         .task { await load() }
+        .alert("Delete chat?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+               presenting: deleting) { chat in
+            Button("Delete", role: .destructive) { Task { await app.delete(chat.id); await load() } }
+            Button("Cancel", role: .cancel) {}
+        } message: { chat in
+            Text("This deletes \u{201C}\(chat.title)\u{201D} and its threads. It can't be undone.")
+        }
     }
 
     private func load() async {

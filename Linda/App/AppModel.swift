@@ -51,6 +51,8 @@ final class AppModel {
     private(set) var pinned: [ChatSummary] = []
     /// Open WebUI's folders, flat; the sidebar builds the tree. Their chats aren't in `chats`.
     private(set) var folders: [ChatFolder] = []
+    /// Folders shared with this person that are open here.
+    @ObservationIgnored private var sharedFoldersOpen: Set<String> = []
     /// Whether the server lets this account use folders (Admin › Settings and the user's permissions).
     private(set) var foldersAvailable = false
     /// Each open folder's own chats, by folder id; a closed folder's load when it opens.
@@ -106,6 +108,8 @@ final class AppModel {
     /// Toasts from plugins (`notification` events), newest last; each goes away by itself.
     private(set) var notices: [PluginNotice] = []
     var webSearchAvailable: Bool { config?.feature("enable_web_search") ?? false }
+    /// Admin Settings › Images › Image Generation (the server checks the person's permission when asked).
+    var imageGenerationAvailable: Bool { config?.feature("enable_image_generation") ?? false }
     /// A cancelled request (a view went away, or a newer load replaced it) is not an error worth showing.
     var lastError: String? {
         didSet { if let lastError, ErrorText.isCancellation(lastError) { self.lastError = nil } }
@@ -227,6 +231,8 @@ final class AppModel {
     /// A document or slide deck the model wrote in this chat, in the same panel.
     var openDocument: DocumentPanelState? {
         didSet {
+            // Another document, or none: the panel goes back beside the page.
+            if oldValue?.documentId != openDocument?.documentId { panelExpanded = false }
             guard openDocument != nil else { return }
             if oldValue == nil || oldValue?.documentId != openDocument?.documentId { panelCollapsed = false }
             openSource = nil; openArtifact = nil; openSubAgents = nil
@@ -234,6 +240,9 @@ final class AppModel {
     }
     /// The artifact or source pane is tucked away; it stays open and comes back with one click.
     var panelCollapsed = false
+    /// The document fills the window in place of the chat (Full Screen on the Mac), still editable; its button
+    /// or Escape puts it back beside the chat.
+    var panelExpanded = false
     var hasPanel: Bool { openSource != nil || openArtifact != nil || openSubAgents != nil || openDocument != nil }
     var panelTitle: String {
         if let openArtifact { return openArtifact.title }
@@ -312,7 +321,7 @@ final class AppModel {
         socket.onCall = { [weak self] event, reply in self?.routeCall(event, reply: reply) }
         socket.onNamed = { [weak self] name, data in self?.routeNamed(name, data) }
         // Events sent while the socket was down are lost: catch up on the list and streaming replies.
-        socket.onReconnect = { [weak self] in self?.resyncStreams() }
+        socket.onReconnect = { [weak self] in self?.resyncStreams(refreshingOpenChat: true) }
         // APIClient posts this for a 401 on a request that carried a token (expired or revoked session).
         unauthorizedObserver = NotificationCenter.default.addObserver(forName: Notification.Name("Linda.unauthorized"), object: nil, queue: .main) { [weak self] note in
             let sender = (note.object as AnyObject?).map(ObjectIdentifier.init)
@@ -342,7 +351,7 @@ final class AppModel {
         resyncStreams()
     }
 
-    private func resyncStreams() {
+    private func resyncStreams(refreshingOpenChat: Bool = false) {
         guard phase == .signedIn else { return }
         // Events sent while the socket was down are lost, an end among them: the next event marks it again.
         serverActiveChats = []
@@ -351,6 +360,15 @@ final class AppModel {
         for controller in all where controller.isStreaming {
             Task { await controller.resync() }
         }
+        // The open chat may have changed elsewhere meanwhile (a reply from the web, an edit): read it again.
+        // Only after a real reconnect: coming back to the app with the socket up missed nothing.
+        if refreshingOpenChat, let open = chatToRefreshAfterReconnect() { Task { await open.load() } }
+    }
+
+    /// The chat on screen, when nothing in it streams (a streaming one catches up through resync).
+    func chatToRefreshAfterReconnect() -> ChatController? {
+        guard case .chat(let id) = selection, let open = controllers[id], !open.isStreaming else { return nil }
+        return open
     }
 
     var serverURL: URL? {
@@ -566,6 +584,7 @@ final class AppModel {
         await settings
         guard self.api === api else { return }
         self.config = loadedConfig
+        if let loadedConfig { userSettings.defaults = loadedConfig.ui?["default_interface_settings"]?.object ?? [:] }
         if let draft, draft.isEmpty, userSettings.webSearchByDefault, webSearchAvailable { draft.webSearch = true }
         let loaded = await models ?? []
         guard self.api === api else { return }
@@ -698,6 +717,27 @@ final class AppModel {
         await userSettings.load(api: api)
     }
 
+    /// Reloads the machine list. A Tether device is on it only while it's connected, so the names of
+    /// devices seen are kept, for a chat whose device is offline.
+    func reloadMachines() async {
+        guard let api else { return }
+        let loadedMachines = config?.feature("enable_tool_servers") == false ? [] : ((try? await api.machines()) ?? [])
+        guard self.api === api else { return }
+        machines = loadedMachines
+        machineStatus = machineStatus.filter { id, _ in loadedMachines.contains { $0.id == id } }
+        var names = deviceNames
+        for device in loadedMachines where device.isDevice && !device.name.isEmpty { names[device.id] = device.name }
+        if names != deviceNames {
+            deviceNames = names
+            UserDefaults.standard.set(names, forKey: Self.deviceNamesKey)
+        }
+    }
+
+    static let deviceNamesKey = "lindaTetherDeviceNames"
+    /// The last names of the person's Tether devices, by machine id, kept while a device is offline.
+    private(set) var deviceNames: [String: String] =
+        UserDefaults.standard.dictionary(forKey: AppModel.deviceNamesKey) as? [String: String] ?? [:]
+
     func reloadTools() async {
         guard let api else { return }
         if DocumentTool.enabled, !documentsToolReady {
@@ -712,10 +752,8 @@ final class AppModel {
         let loadedTools = ((try? await api.tools()) ?? []).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         guard self.api === api else { return }
         tools = loadedTools
-        let loadedMachines = config?.feature("enable_tool_servers") == false ? [] : ((try? await api.machines()) ?? [])
+        await reloadMachines()
         guard self.api === api else { return }
-        machines = loadedMachines
-        machineStatus = machineStatus.filter { id, _ in loadedMachines.contains { $0.id == id } }
         let fresh = loadedTools.map(\.id).filter { !$0.hasPrefix("server:") && !knownValveTools.contains($0) }
         var withValves: Set<String> = []
         var checked: Set<String> = []
@@ -767,14 +805,18 @@ final class AppModel {
         async let pins = try? api.pinnedChats()
         async let folderList = try? api.folders()
         // Folders first: with folders off for this account, their chats are listed with the rest.
-        let loadedFolders = await folderList
+        // A folder shared with this person opens and closes here only (the server keeps that for its owner).
+        let loadedFolders = await folderList.map { list in
+            list.map { f in var f = f; if f.isShared { f.isExpanded = sharedFoldersOpen.contains(f.id) }; return f }
+        }
         let foldersOn = loadedFolders != nil
         async let all = try? api.chats(includeFolders: !foldersOn)
         let wantsCustom = status != .active
         async let custom = wantsCustom ? try? api.chats(includeFolders: !foldersOn || status != .active,
                                                          status: status.rawValue) : nil
         let open = (loadedFolders ?? folders).filter(\.isExpanded).map(\.id)
-        async let inFolders = foldersOn ? loadFolderChats(open, api: api) : [:]
+        let sharedIds = Set((loadedFolders ?? folders).filter(\.isShared).map(\.id))
+        async let inFolders = foldersOn ? loadFolderChats(open, shared: sharedIds, api: api) : [:]
         async let recent = try? api.recentChats()
         let (loadedAll, loadedPins, loadedCustom, loadedInFolders, loadedRecent) = await (all, pins, custom, inFolders, recent)
         guard mine == chatLoad, self.api === api else { return }
@@ -804,14 +846,22 @@ final class AppModel {
     }
 
     /// Several folders' chats at once; a folder whose load failed is left out.
-    private func loadFolderChats(_ ids: [String], api: APIClient) async -> [String: [ChatSummary]] {
+    private func loadFolderChats(_ ids: [String], shared: Set<String>, api: APIClient) async -> [String: [ChatSummary]] {
         await withTaskGroup(of: (String, [ChatSummary]?).self) { group in
-            for id in ids { group.addTask { (id, try? await api.folderChats(id)) } }
+            for id in ids { group.addTask { (id, try? await api.folderChats(id, shared: shared.contains(id))) } }
             var result: [String: [ChatSummary]] = [:]
             for await (id, list) in group { if let list { result[id] = list } }
             return result
         }
     }
+
+    /// Whether a chat is archived: as its open page last read it, else as the lists have it.
+    func isArchived(_ id: String) -> Bool {
+        controllers[id].map(\.archived) ?? (chatSummary(id)?.archived == true)
+    }
+
+    /// Asks before deleting a chat (MainView's alert), as the web app does: the chat and its threads go for good.
+    var deleteAsk: String?
 
     /// A chat from any list the sidebar has loaded.
     func chatSummary(_ id: String) -> ChatSummary? {
@@ -956,6 +1006,32 @@ final class AppModel {
         if event["data"]?["type"]?.string == "chat:title" || event["data"]?["type"]?.string == "chat:list" {
             refreshChatList()
         }
+        if event["data"]?["type"]?.string == "access:updated" { Task { await accessUpdated() } }
+        // A Tether device connected, left or changed what it offers, or an admin changed the machines.
+        if event["data"]?["type"]?.string == "machines:changed" {
+            Task {
+                await reloadMachines()
+                await checkMachines(force: true)
+            }
+        }
+    }
+
+    /// The account's role or permissions changed (access:updated): read the user again, and the lists with it,
+    /// as the web app's refreshAccess. Demoted to pending, the account has no access: the window signs out without
+    /// deleting the saved session, as the web keeps its token and shows the pending page.
+    func accessUpdated() async {
+        guard let api, var fresh = try? await api.sessionUser(), self.api === api else { return }
+        guard fresh.role == "user" || fresh.role == "admin" else {
+            signOutLocally(deletingSession: false)
+            lastError = "Your account is waiting for an administrator to approve it."
+            phase = .signedOut
+            return
+        }
+        fresh.token = user?.token
+        user = fresh
+        // Not refresh(): one already running would make this one return without the new permissions.
+        knownValveTools = []
+        await refreshAll()
     }
 
     // MARK: Working chats
@@ -1028,45 +1104,45 @@ final class AppModel {
         do { try await action() } catch { lastError = error.localizedDescription }
     }
 
-    func rename(_ chatId: String, to title: String) async {
+    /// Renames a chat, trimmed; an empty title isn't saved (the web app's ChatItem does the same).
+    func rename(_ chatId: String, to newTitle: String) async {
+        let title = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !title.isEmpty else { return }
         await perform { try await api?.renameChat(chatId, title: title) }
         controllers[chatId]?.title = title
         await reloadChats()
     }
+
+    /// The pinned chats in the person's order (the web's pinnedOrder, or pinnedNotesOrder from before it), the
+    /// ones it doesn't place after them as the server sent them.
+    static func pinnedInOrder(_ chats: [ChatSummary], settings: [String: JSONValue]) -> [ChatSummary] {
+        let order = (settings["pinnedOrder"] ?? settings["pinnedNotesOrder"])?.array?.compactMap(\.string) ?? []
+        let position = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        return chats.enumerated().sorted { a, b in
+            let pa = position[a.element.id] ?? Int.max, pb = position[b.element.id] ?? Int.max
+            return pa != pb ? pa < pb : a.offset < b.offset
+        }.map(\.element)
+    }
+    var pinnedChats: [ChatSummary] { Self.pinnedInOrder(pinned, settings: userSettings.ui) }
 
     func togglePin(_ chatId: String) async {
         await perform { try await api?.togglePin(chatId) }
         await reloadChats()
     }
 
-    /// A copy of a chat, holding the conversation up to `messageId`
-    /// (the whole visible branch when nil). The copy opens; the original is unchanged.
+    /// A copy of a chat, holding the conversation up to `messageId` (the whole visible branch when nil),
+    /// made by Open WebUI's /fork as the web app does: the copy keeps the folder, tags and pin and says what it
+    /// was forked from. The copy opens; the original is unchanged. Not while a reply is being written.
     func fork(_ chatId: String, at messageId: String? = nil) async {
         guard let api else { return }
+        if let chat = controllers[chatId], chat.isStreaming || (messageId ?? chat.currentId).flatMap({ chat.messages[$0] }).map({ $0.role == "assistant" && !$0.done }) == true {
+            lastError = "Wait for the current response to finish before forking."
+            return
+        }
+        // The branch on screen, as the web sends history.currentId; the server's saved one may be another.
+        let point = messageId ?? controllers[chatId]?.currentId
         await perform {
-            let record = try await api.chat(chatId)
-            guard case .object(var chat) = record.chat,
-                  let all = record.chat["history"]?["messages"]?.object else { return }
-            guard let leaf = messageId ?? record.chat["history"]?["currentId"]?.string, all[leaf] != nil else { return }
-            // The path from the first message to the fork point.
-            var path: [String] = []
-            var cursor: String? = leaf
-            while let id = cursor, let message = all[id], !path.contains(id) {
-                path.insert(id, at: 0)
-                cursor = message["parentId"]?.string
-            }
-            var kept: [String: JSONValue] = [:]
-            for (index, id) in path.enumerated() {
-                guard case .object(var message) = all[id]! else { continue }
-                message["childrenIds"] = .array(index + 1 < path.count ? [.string(path[index + 1])] : [])
-                kept[id] = .object(message)
-            }
-            let title = record.title + " (fork)"
-            chat["title"] = .string(title)
-            chat["history"] = .object(["messages": .object(kept), "currentId": .string(leaf)])
-            chat["messages"] = .array(path.compactMap { kept[$0] })
-            chat["id"] = nil
-            let created = try await api.createChat(.object(chat))
+            let created = try await api.forkChat(chatId, at: point)
             // The fork keeps the chat's tool switches.
             if let tools = ChatTools.load(chatId) { ChatTools.save(created.id, tools) }
             if OnePasswordChats.isOn(chatId) { OnePasswordChats.set(created.id, true) }
@@ -1075,9 +1151,14 @@ final class AppModel {
         }
     }
 
-    func archive(_ chatId: String) async {
-        await perform { try await api?.toggleArchive(chatId) }
-        if selection == .chat(chatId) { selection = .newChat }
+    /// Archives a chat, or unarchives an archived one (the server's toggle); an archived chat closes.
+    func archive(_ chatId: String, archived: Bool? = nil) async {
+        let wasArchived = archived ?? isArchived(chatId)
+        var done = false
+        await perform { try await api?.toggleArchive(chatId); done = true }
+        guard done else { return }
+        controllers[chatId]?.archived = !wasArchived
+        if !wasArchived, selection == .chat(chatId) { selection = .newChat }
         await reloadChats()
     }
 
@@ -1102,6 +1183,16 @@ final class AppModel {
         await reloadChats()
     }
 
+    /// After Delete All Chats: no chat stays open, beside, or a step back or forward, to be opened again.
+    func forgetAllChats() {
+        for controller in controllers.values { Self.declineQuestions(of: controller) }
+        controllers = [:]
+        openSubAgents = nil
+        backStack.removeAll { if case .chat = $0 { return true } else { return false } }
+        forwardStack.removeAll { if case .chat = $0 { return true } else { return false } }
+        newChat()
+    }
+
     /// Answers "no" to every question a chat is still waiting on, so a dropped chat doesn't leave
     /// the server waiting for a reply that can't come.
     private static func declineQuestions(of controller: ChatController) {
@@ -1113,6 +1204,8 @@ final class AppModel {
     #if DEBUG
     /// Tests: a server to talk to, without signing in.
     func useForTesting(api: APIClient) { self.api = api }
+    func setModelsForTesting(_ list: [AIModel]) { models = list }
+    func setFoldersForTesting(_ list: [ChatFolder]) { folders = list }
 
     /// Tests: one of the person's folders shown as shared with them, until the list next loads.
     func showFolderAsSharedForTesting(_ id: String, owner: String, writeAccess: Bool) {
@@ -1164,10 +1257,13 @@ final class AppModel {
         folders[index].isExpanded = expanded
         folderToggles += 1
         if !expanded { folderChats[folderId] = nil }
+        let shared = folders[index].isShared
+        if shared { if expanded { sharedFoldersOpen.insert(folderId) } else { sharedFoldersOpen.remove(folderId) } }
         guard let api else { return }
         Task {
-            try? await api.setFolderExpanded(folderId, expanded)
-            guard expanded, let list = try? await api.folderChats(folderId), self.api === api,
+            // The server keeps a folder's open state for its owner only.
+            if !shared { try? await api.setFolderExpanded(folderId, expanded) }
+            guard expanded, let list = try? await api.folderChats(folderId, shared: shared), self.api === api,
                   folders.first(where: { $0.id == folderId })?.isExpanded == true else { return }
             folderChats[folderId] = list
             noteActivity(in: list)

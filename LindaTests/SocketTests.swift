@@ -23,6 +23,19 @@ struct SocketTests {
         socket.disconnect()
     }
 
+    /// The server drops the session (Socket.IO "41") on a role or password change: Linda reconnects at once, as
+    /// the web does on "io server disconnect", instead of keeping a session id that no event reaches.
+    @Test func aServerDisconnectIsNoticed() async {
+        let socket = SocketClient()
+        socket.connect(baseURL: URL(string: "http://127.0.0.1:9")!, token: "x")
+        socket.handle(#"40{"sid":"s1"}"#)
+        #expect(socket.sessionId == "s1")
+        socket.handle("41")
+        #expect(socket.sessionId == nil)
+        #expect(!socket.isConnected)
+        socket.disconnect()
+    }
+
     @Test func waitReturnsOnDisconnect() async {
         let socket = SocketClient()
         socket.connect(baseURL: URL(string: "http://127.0.0.1:9")!, token: "x")

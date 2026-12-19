@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 struct APIError: LocalizedError, Sendable {
     var status: Int
@@ -127,7 +129,24 @@ final class APIClient: Sendable {
     }
 
     static func isImage(_ url: URL) -> Bool {
-        ["png", "jpg", "jpeg", "heic", "gif", "webp", "tiff", "tif", "bmp"].contains(url.pathExtension.lowercased())
+        ["png", "jpg", "jpeg", "heic", "heif", "gif", "webp", "tiff", "tif", "bmp"].contains(url.pathExtension.lowercased())
+    }
+
+    /// A JPEG copy of an HEIC/HEIF photo, as the web app converts one before uploading (models reject
+    /// image/heic); nil for any other file, or when it can't be read.
+    @concurrent nonisolated static func uploadableImage(_ url: URL) async -> URL? {
+        guard ["heic", "heif"].contains(url.pathExtension.lowercased()),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let out = dir.appending(path: url.deletingPathExtension().lastPathComponent + ".jpg")
+        if let destination = CGImageDestinationCreateWithURL(out as CFURL, UTType.jpeg.identifier as CFString, 1, nil) {
+            CGImageDestinationAddImage(destination, image, CGImageSourceCopyPropertiesAtIndex(source, 0, nil))
+            if CGImageDestinationFinalize(destination) { return out }
+        }
+        try? FileManager.default.removeItem(at: dir)
+        return nil
     }
 
     static func mimeType(for url: URL) -> String {
@@ -137,6 +156,7 @@ final class APIClient: Sendable {
         case "png": "image/png"
         case "jpg", "jpeg": "image/jpeg"
         case "heic": "image/heic"
+        case "heif": "image/heif"
         case "gif": "image/gif"
         case "webp": "image/webp"
         case "tiff", "tif": "image/tiff"
@@ -144,7 +164,8 @@ final class APIClient: Sendable {
         case "m4a": "audio/mp4"
         case "wav": "audio/wav"
         case "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        default: "application/octet-stream"
+        // Anything else by its system type (mp3, flac, mp4, mov…), as a browser labels a file.
+        default: UTType(filenameExtension: url.pathExtension)?.preferredMIMEType ?? "application/octet-stream"
         }
     }
 
@@ -301,6 +322,7 @@ final class APIClient: Sendable {
                 },
                 filterIds: (item["info"]?["meta"]?["filterIds"]?.array ?? []).compactMap(\.string),
                 defaultFilterIds: (item["info"]?["meta"]?["defaultFilterIds"]?.array ?? []).compactMap(\.string),
+                defaultFeatureIds: (item["info"]?["meta"]?["defaultFeatureIds"]?.array ?? []).compactMap(\.string),
                 actions: (item["actions"]?.array ?? []).compactMap { action in
                     guard let id = action["id"]?.string else { return nil }
                     return ModelAction(id: id, name: action["name"]?.string ?? id,
@@ -360,11 +382,18 @@ final class APIClient: Sendable {
 
     func folders() async throws -> [ChatFolder] { try await get("/api/v1/folders/") }
     /// A folder's own chats (not its subfolders'), unread first, ten a page.
-    func folderChats(_ folderId: String) async throws -> [ChatSummary] {
-        try await Self.collectPages(pageSize: 10, id: \.id) {
-            try await self.get("/api/v1/chats/folder/\(folderId)/list", query: ["page": "\($0)"])
+    /// A folder someone shared with this person lists everyone's chats in it through /folders/{id}/shared/chats, as the
+    /// web's SharedFolderItem reads it; the person's own list holds only their own chats.
+    func folderChats(_ folderId: String, shared: Bool = false) async throws -> [ChatSummary] {
+        try await Self.collectPages(pageSize: 10, id: \.id) { page in
+            if shared {
+                let answer: SharedFolderChats = try await self.get("/api/v1/folders/\(folderId)/shared/chats", query: ["page": "\(page)"])
+                return answer.chats
+            }
+            return try await self.get("/api/v1/chats/folder/\(folderId)/list", query: ["page": "\(page)"])
         }
     }
+    private nonisolated struct SharedFolderChats: Decodable { var chats: [ChatSummary] }
     func createFolder(name: String, parentId: String?) async throws {
         var body: [String: JSONValue] = ["name": .string(name)]
         if let parentId { body["parent_id"] = .string(parentId) }
@@ -398,7 +427,10 @@ final class APIClient: Sendable {
         }
     }
     func searchChats(_ text: String) async throws -> [ChatSummary] {
-        try await get("/api/v1/chats/search", query: ["text": text])
+        // 60 a page on the server; every page, so a common word finds every chat.
+        try await Self.collectPages(pageSize: 60, id: \.id) {
+            try await self.get("/api/v1/chats/search", query: ["text": text, "page": "\($0)"])
+        }
     }
     /// Open WebUI answers 401 for a chat that's gone or not this account's ("not found"), so that 401
     /// doesn't end the session: a thread or chat deleted elsewhere while open here only fails to load.
@@ -439,6 +471,10 @@ final class APIClient: Sendable {
     /// Saves a new chat from a chat JSON (history, models, title) and returns it.
     func createChat(_ chat: JSONValue) async throws -> ChatRecord {
         try ChatRecord(json: try await post("/api/v1/chats/new", body: ["chat": chat]))
+    }
+    /// A copy of a chat up to `messageId` (its current message when nil), made by the server.
+    func forkChat(_ id: String, at messageId: String?) async throws -> ChatRecord {
+        try ChatRecord(json: try await post("/api/v1/chats/\(id)/fork", body: ["message_id": messageId.map(JSONValue.string) ?? .null]))
     }
     func deleteChat(_ id: String) async throws { try await delete("/api/v1/chats/\(id)") }
     /// A chat's threads (`GET /api/v1/chats/{id}/children`): its sub-agents, background commands and timers.
@@ -494,7 +530,10 @@ final class APIClient: Sendable {
     // MARK: Knowledge
 
     func knowledgeBases() async throws -> [KnowledgeBase] {
-        try await get("/api/v1/knowledge/", as: ItemsOrArray<KnowledgeBase>.self).items
+        // 30 a page on the server; every page, so the picker offers them all.
+        try await Self.collectPages(pageSize: 30, id: \.id) {
+            try await self.get("/api/v1/knowledge/", query: ["page": "\($0)"], as: ItemsOrArray<KnowledgeBase>.self).items
+        }
     }
 
     // MARK: Files
@@ -652,7 +691,7 @@ extension APIClient {
 
     func memories() async throws -> [Memory] { try await get("/api/v1/memories/") }
     func addMemory(_ content: String) async throws {
-        let _: JSONValue = try await post("/api/v1/memories/add", body: ["content": .string(content)])
+        let _: JSONValue = try await post("/api/v1/memories/add", body: ["content": .string(content), "type": "user"])
     }
     func updateMemory(_ id: String, content: String) async throws {
         let _: JSONValue = try await post("/api/v1/memories/\(id)/update", body: ["content": .string(content)])
@@ -718,7 +757,7 @@ extension APIClient {
     /// Reads pages 1, 2, … until one is empty, shorter than `pageSize`, or adds nothing new (a server that
     /// ignores `page` sends the same list again), and never more than `maxPages`. Items are kept once, by id.
     static func collectPages<T: Sendable, ID: Hashable>(
-        pageSize: Int?, maxPages: Int = 50, id: (T) -> ID, fetch: (Int) async throws -> [T]
+        pageSize: Int?, maxPages: Int = 1000, id: (T) -> ID, fetch: (Int) async throws -> [T]
     ) async throws -> [T] {
         var all: [T] = []
         var seen = Set<ID>()

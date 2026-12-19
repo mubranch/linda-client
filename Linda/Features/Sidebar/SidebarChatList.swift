@@ -94,9 +94,9 @@ struct SidebarChatRow: View {
         // No full swipe: it would delete the chat on the server at once, with no way back.
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button("Delete", systemImage: "trash", role: .destructive) {
-                Task { await app.delete(chat.id) }
+                app.deleteAsk = chat.id
             }
-            Button("Archive", systemImage: "archivebox") {
+            Button(chat.archived == true ? "Unarchive" : "Archive", systemImage: "archivebox") {
                 Task { await app.archive(chat.id) }
             }
         }

@@ -553,7 +553,18 @@ struct ChatBar: View {
     }
 
     private var activeToolCount: Int {
-        (state.codeInterpreter ? 1 : 0) + (chat.webSearch ? 1 : 0) + (chat.onePassword ? 1 : 0) + chat.activeToolIds(model: state.model).count + chat.activeFilterIds(model: state.model).count
+        (state.codeInterpreter ? 1 : 0) + (chat.webSearchActive ? 1 : 0) + (imagesUsable && chat.imageGeneration ? 1 : 0) + (chat.onePassword ? 1 : 0) + chat.activeToolIds(models: [state.model] + state.also).count + chat.activeFilterIds(models: [state.model] + state.also).count
+    }
+
+    /// Image generation needs it on for the server (and the person) and on for the chosen model.
+    private var imagesUsable: Bool {
+        app.imageGenerationAvailable && (app.models.first { $0.id == state.model }?.imageGeneration ?? true)
+    }
+
+    private var imagesDetail: String? {
+        if !app.imageGenerationAvailable { return "Turned off on the server" }
+        if !imagesUsable { return "Turned off for this model" }
+        return nil
     }
 
     /// Code interpreter, web search and plugins, each switched on for this chat (the machine has its own picker).
@@ -583,9 +594,15 @@ struct ChatBar: View {
             }
             PanelToggleRow(title: "Web search",
                            detail: app.webSearchAvailable ? nil : "Turned off on the server",
-                           isOn: Binding(get: { chat.webSearch }, set: { chat.webSearch = $0 }),
+                           isOn: Binding(get: { chat.webSearchActive }, set: { chat.webSearch = $0 }),
                            enabled: app.webSearchAvailable) {
                 Image(systemName: "globe").font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
+            }
+            PanelToggleRow(title: "Image generation",
+                           detail: imagesDetail,
+                           isOn: Binding(get: { imagesUsable && chat.imageGeneration }, set: { chat.imageGeneration = $0 }),
+                           enabled: imagesUsable) {
+                Image(systemName: "photo").font(.system(size: 14, weight: .light)).foregroundStyle(Palette.text)
             }
             PanelToggleRow(title: "1Password",
                            detail: app.secrets.hasToken
@@ -596,13 +613,15 @@ struct ChatBar: View {
                 Image(systemName: "key").font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
             }
 
-            let filters = app.models.first { $0.id == state.model }?.filters ?? []
+            // Every picked model's switchable filters, each once.
+            let filters = ([state.model] + state.also).flatMap { id in app.models.first { $0.id == id }?.filters ?? [] }
+                .reduce(into: [ModelFilter]()) { list, f in if !list.contains(where: { $0.id == f.id }) { list.append(f) } }
             if !filters.isEmpty {
                 PanelDivider()
                 PanelSectionLabel("Filters")
                 ForEach(filters) { filter in
                     PanelToggleRow(title: filter.name, detail: Self.usefulDetail(filter.description),
-                                   isOn: Binding(get: { chat.activeFilterIds(model: state.model).contains(filter.id) },
+                                   isOn: Binding(get: { chat.activeFilterIds(models: [state.model] + state.also).contains(filter.id) },
                                                  set: { chat.setFilter(filter.id, on: $0) }),
                                    settings: filter.hasUserValves ? { openValves(.init(collection: "functions", id: filter.id, name: filter.name)) } : nil) {
                         pluginIcon(filter.id, fallback: "line.3.horizontal.decrease", url: filter.icon)
@@ -620,7 +639,7 @@ struct ChatBar: View {
             }
             ForEach(app.tools) { tool in
                 PanelToggleRow(title: tool.name, detail: Self.usefulDetail(tool.description),
-                               isOn: Binding(get: { chat.activeToolIds(model: state.model).contains(tool.id) },
+                               isOn: Binding(get: { chat.activeToolIds(models: [state.model] + state.also).contains(tool.id) },
                                              set: { chat.setTool(tool.id, on: $0) }),
                                settings: app.userValveTools.contains(tool.id) ? { openValves(.init(collection: "tools", id: tool.id, name: tool.name)) } : nil) {
                     pluginIcon(tool.id, fallback: "wrench.and.screwdriver", url: app.api.flatMap(tool.iconURL))
@@ -697,10 +716,20 @@ struct ChatBar: View {
 
     private func upload(_ url: URL) {
         let attachment = Attachment(kind: .file, name: url.lastPathComponent, status: .uploading)
+        // Files and collections count, as in the web's list; a failed one isn't kept there, so it doesn't count.
+        let attached = state.attachments.filter { if case .failed = $0.status { false } else { true } }.count
         state.attachments.append(attachment)
         Task {
             let scoped = url.startAccessingSecurityScopedResource()
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            // The admin's size and count limits, checked before anything is read or sent.
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+            let asked = ([state.model] + state.also).compactMap { id in app.models.first { $0.id == id } }
+            if let refusal = app.config?.uploadRefusal(size: size, attached: attached)
+                ?? (APIClient.isImage(url) ? AIModel.imageRefusal(asked) : nil) {
+                update(attachment.id) { $0.status = .failed(refusal) }
+                return
+            }
             await runUpload(attachment.id, url: url)
         }
     }
@@ -708,10 +737,14 @@ struct ChatBar: View {
     private func runUpload(_ id: UUID, url: URL) async {
         guard let api = app.api else { return }
         do {
-            let file = try await api.upload(url)
-            if APIClient.isImage(url) {
+            // An HEIC photo goes up as a JPEG, which every model reads.
+            let converted = await APIClient.uploadableImage(url)
+            defer { if let converted { try? FileManager.default.removeItem(at: converted.deletingLastPathComponent()) } }
+            let sent = converted ?? url
+            let file = try await api.upload(sent)
+            if APIClient.isImage(sent) {
                 // Images skip document processing; the model gets them as pictures.
-                update(id) { $0.serverId = file.id; $0.size = file.size; $0.contentType = APIClient.mimeType(for: url) }
+                update(id) { $0.serverId = file.id; $0.size = file.size; $0.contentType = APIClient.mimeType(for: sent) }
             } else {
                 update(id) { $0.serverId = file.id; $0.size = file.size; $0.status = .processing }
                 try await api.waitUntilProcessed(file.id)

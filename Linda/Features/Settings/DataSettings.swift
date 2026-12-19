@@ -77,7 +77,9 @@ struct DataSettings: View {
             Text("You can restore them from Archived chats.")
         }
         .confirmationDialog("Delete every chat?", isPresented: $confirmDelete) {
-            Button("Delete All Chats", role: .destructive) { Task { await run("Deleted every chat.") { try await $0.deleteAllChats() } } }
+            Button("Delete All Chats", role: .destructive) {
+                Task { await run("Deleted every chat.") { try await $0.deleteAllChats(); app.forgetAllChats() } }
+            }
         } message: {
             Text("Every chat is deleted from the server for good, here and on the web. This can't be undone.")
         }

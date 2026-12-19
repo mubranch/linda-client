@@ -218,7 +218,7 @@ enum DocumentTool {
         var lines = ["Documents in this conversation (the user sees them in the side panel and can edit them there; never paste a document's full text into the chat outside its tags):"]
         for doc in documents {
             let latest = doc.latest
-            var attributes = "id=\"\(doc.id)\" kind=\"\(doc.kind.rawValue)\" title=\"\(latest.title)\" version=\"\(latest.number)\" version_id=\"\(latest.id)\""
+            var attributes = "id=\"\(doc.id)\" kind=\"\(doc.kind.rawValue)\" title=\"\(latest.title.htmlEscaped)\" version=\"\(latest.number)\" version_id=\"\(latest.id)\""
             if latest.byPerson { attributes += " last_edited_by=\"user\"" }
             if doc.id == viewing { attributes += " open_in_panel=\"true\"" }
             let html = doc.kind == .slides && HTMLDeckParser.isHTMLDeck(latest.content)

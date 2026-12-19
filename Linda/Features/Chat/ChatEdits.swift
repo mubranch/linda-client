@@ -72,9 +72,53 @@ enum ChatEdits {
             object["output"] = .array(edited)
             object["content"] = .string(outputText(edited))
         } else {
-            object["content"] = .string(content)
+            // Thinking and tool calls written in the text stay, ahead of the edited words: the editor shows only
+            // the words, and the web's editor puts the blocks back the same way.
+            object["content"] = .string(withInlineSteps(of: object["content"]?.string ?? "", content))
         }
         return .object(object)
+    }
+
+    /// The edited words with the old text's thinking and tool-call blocks ahead of them.
+    static func withInlineSteps(of old: String, _ content: String) -> String {
+        let steps = inlineSteps(old)
+        return steps.isEmpty ? content : steps.joined(separator: "\n") + "\n" + content
+    }
+
+    /// The server-written `<details>` blocks (thinking, tool calls…) in a reply's text, whole and in order.
+    static func inlineSteps(_ text: String) -> [String] {
+        var blocks: [String] = []
+        // A raw <think> that opens the reply, as ChatMessage.text leaves it out.
+        let start = text.drop { $0.isWhitespace }
+        for name in ["think", "thinking"] where start.hasPrefix("<\(name)>") {
+            if let close = start.range(of: "</\(name)>") { blocks.append(String(start[..<close.upperBound])) }
+        }
+        guard ReplyContent.hasTypedDetails(text) else { return blocks }
+        var from = text.startIndex
+        while let open = text.range(of: "<details type=\"", range: from..<text.endIndex) {
+            let typeEnd = text[open.upperBound...].firstIndex(of: "\"") ?? text.endIndex
+            let type = String(text[open.upperBound..<typeEnd])
+            // The matching close, past any blocks nested inside.
+            var depth = 0
+            var cursor = open.upperBound
+            var end: String.Index?
+            while let close = text.range(of: "</details>", range: cursor..<text.endIndex) {
+                if let inner = text.range(of: "<details", range: cursor..<close.lowerBound) {
+                    depth += 1
+                    cursor = inner.upperBound
+                } else if depth == 0 {
+                    end = close.upperBound
+                    break
+                } else {
+                    depth -= 1
+                    cursor = close.upperBound
+                }
+            }
+            guard let blockEnd = end else { break }
+            if ReplyContent.liftedDetailsTypes.contains(type) { blocks.append(String(text[open.lowerBound..<blockEnd])) }
+            from = blockEnd
+        }
+        return blocks
     }
 
     /// Save As Copy: a new reply beside the old one with the edited text, without the old one's files,
@@ -89,7 +133,7 @@ enum ChatEdits {
             object["output"] = .array(edited)
             object["content"] = .string(outputText(edited))
         } else {
-            object["content"] = .string(content)
+            object["content"] = .string(withInlineSteps(of: object["content"]?.string ?? "", content))
         }
         object["timestamp"] = .number(Double(Int(now.timeIntervalSince1970)))
         return .object(object)

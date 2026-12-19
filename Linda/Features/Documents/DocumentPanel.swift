@@ -62,13 +62,36 @@ struct DocumentPanel: View {
                                                       set: { fullScreen = $0 }),
                                  title: state.title) {
             if let document = state.document {
-                DocumentReader(markdown: document.version(state.versionId).content, title: document.title, streaming: false)
+                // The latest version stays editable here too: the same editing session as the panel's.
+                if let page = live?.page {
+                    DocumentPageView(markdown: page.markdown, title: document.title, session: page,
+                                     comments: DocCommentsContext(store: state.chat.documentComments, documentId: document.id,
+                                                                  documentTitle: document.title))
+                    #if os(macOS)
+                    .background { if let live { UndoShortcuts(live: live) } }
+                    #endif
+                } else {
+                    DocumentReader(markdown: document.version(state.versionId).content, title: document.title, streaming: false)
+                }
             }
         }
         .modifier(SlidesPresenter(isPresented: Binding(get: { fullScreen && state.document?.kind == .slides },
                                                        set: { fullScreen = $0 }),
                                   markdown: state.document.map { $0.version(state.versionId).content } ?? "",
                                   start: presentFrom))
+        #if os(macOS)
+        .background {
+            // Escape puts the document back beside the chat (an open field takes Escape first, to close).
+            if app.panelExpanded && live?.fieldOpen != true && !fullScreen {
+                Button("Exit Full Screen") { withAnimation(.snappy(duration: 0.25)) { app.panelExpanded = false } }
+                    .keyboardShortcut(.cancelAction)
+                    .opacity(0)
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        #endif
         .onAppear { sync() }
         .onChange(of: syncKey) { _, _ in sync() }
         .onChange(of: typing) { _, now in
@@ -161,6 +184,9 @@ struct DocumentPanel: View {
                 DocumentEditor(text: $draft, kind: document.kind)
             } else if let html = live?.html {
                 HTMLDeckEditor(session: html) { index in present(from: index) }
+            } else if let page = live?.page, fullScreen {
+                // Edited in the sheet over it; one page with the open field, so its focus isn't fought over.
+                DocumentReader(markdown: page.markdown, title: document.title, streaming: false)
             } else if let page = live?.page {
                 DocumentPageView(markdown: page.markdown, title: document.title, session: page,
                                  comments: DocCommentsContext(store: state.chat.documentComments, documentId: document.id,
@@ -316,13 +342,27 @@ struct DocumentPanel: View {
                 .help("Copy as Markdown")
                 .uiTestID("document.copy")
 
-                Button { present(from: 0) } label: {
-                    Label(document.kind == .slides ? "Present" : "Full Screen",
-                          systemImage: document.kind == .slides ? "play.rectangle" : "arrow.up.left.and.arrow.down.right")
+                if document.kind == .slides {
+                    Button { present(from: 0) } label: { Label("Present", systemImage: "play.rectangle") }
+                        .help("Present")
+                        .disabled(editingMarkdown)
+                        .uiTestID("document.fullScreen")
+                } else {
+                    #if os(macOS)
+                    // The document takes the chat's place in the window, still editable; again puts it back.
+                    Button { withAnimation(.snappy(duration: 0.25)) { app.panelExpanded.toggle() } } label: {
+                        Label(app.panelExpanded ? "Exit Full Screen" : "Full Screen",
+                              systemImage: app.panelExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    }
+                    .help(app.panelExpanded ? "Back beside the chat" : "Fill the window")
+                    .uiTestID("document.fullScreen")
+                    #else
+                    Button { present(from: 0) } label: { Label("Full Screen", systemImage: "arrow.up.left.and.arrow.down.right") }
+                        .help("Open full screen")
+                        .disabled(editingMarkdown)
+                        .uiTestID("document.fullScreen")
+                    #endif
                 }
-                .help(document.kind == .slides ? "Present" : "Open full screen")
-                .disabled(editingMarkdown)
-                .uiTestID("document.fullScreen")
 
                 Menu {
                     ForEach(DocumentExportFormat.formats(for: document.kind), id: \.self) { format in
@@ -342,6 +382,13 @@ struct DocumentPanel: View {
                     }
                     .disabled(busy || editingMarkdown)
                     .uiTestID("document.editMarkdown")
+                    #if os(macOS)
+                    if document.kind == .document {
+                        Button { present(from: 0) } label: { Label("Open in Sheet", systemImage: "macwindow") }
+                            .disabled(editingMarkdown)
+                            .uiTestID("document.openSheet")
+                    }
+                    #endif
                 } label: {
                     Label("More", systemImage: "ellipsis")
                 }

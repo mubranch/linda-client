@@ -197,7 +197,7 @@ final class SocketClient {
         write("42" + text)
     }
 
-    private func handle(_ packet: String) {
+    func handle(_ packet: String) {
         guard let type = packet.first else { return }
         let body = String(packet.dropFirst())
         switch type {
@@ -252,6 +252,10 @@ final class SocketClient {
             } else {
                 onEvent?(data)
             }
+        case "1": // The server ended the session (a role or password change, a user-join it refused): reconnect at
+            // once, as the web app does on "io server disconnect". Left alone, the id stays and no event comes again.
+            reconnectAttempt = 0
+            open()
         case "4": // connect error (bad token)
             isConnected = false
             sessionId = nil

@@ -228,8 +228,16 @@ struct AutomationForm: Hashable, Sendable {
         if target["type"]?.string == "channel" { target["new_thread"] = .bool(newChatEachRun) }
         else { target["type"] = .string("chat"); target["new_chat"] = .bool(newChatEachRun) }
         action["target"] = .object(target)
-        var triggers = (base?["triggers"]?.array ?? []).filter { $0["type"]?.string != "schedule" }
-        if let schedule { triggers.insert(AutomationTrigger.schedule(schedule).json, at: 0) }
+        // The first schedule trigger is the one edited here; the web's editor can add more, which stay.
+        // Run by hand only takes every schedule away.
+        var triggers = base?["triggers"]?.array ?? []
+        let first = triggers.firstIndex { $0["type"]?.string == "schedule" }
+        if let schedule {
+            if let first { triggers[first] = AutomationTrigger.schedule(schedule).json }
+            else { triggers.insert(AutomationTrigger.schedule(schedule).json, at: 0) }
+        } else {
+            triggers.removeAll { $0["type"]?.string == "schedule" }
+        }
         return .object([
             "name": .string(name.trimmingCharacters(in: .whitespaces)),
             "data": .object(["triggers": .array(triggers), "action": .object(action)]),

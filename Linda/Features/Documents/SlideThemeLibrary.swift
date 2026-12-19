@@ -213,21 +213,7 @@ nonisolated struct ThemeLibrary: Equatable, Sendable {
 
     /// A theme's id from its name: accents dropped, lowercased, runs of anything but letters and digits as
     /// one hyphen, at most 40 characters. The tool makes ids the same way.
-    static func slug(_ name: String) -> String {
-        let folded = name.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: Locale(identifier: "en_US_POSIX")).lowercased()
-        var slug = ""
-        var pendingHyphen = false
-        for scalar in folded.unicodeScalars {
-            if scalar.isASCII, CharacterSet.alphanumerics.contains(scalar) {
-                if pendingHyphen, !slug.isEmpty { slug.append("-") }
-                pendingHyphen = false
-                slug.unicodeScalars.append(scalar)
-            } else {
-                pendingHyphen = true
-            }
-        }
-        return String(slug.prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-    }
+    static func slug(_ name: String) -> String { DocumentLibrary.slug(name) }
 
     // MARK: Changing
 

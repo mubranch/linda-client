@@ -156,8 +156,12 @@ nonisolated struct DocCommentText: Sendable {
         // The quote as it was, or written differently in case.
         for equal in [{ (a: Character, b: Character) in a == b }, { (a: Character, b: Character) in a.lowercased() == b.lowercased() }] {
             let found = Self.occurrences(of: quote, in: text, equal: equal)
-            if let best = found.max(by: { score($0, quote.count, prefix, suffix) < score($1, quote.count, prefix, suffix) }) {
-                return best..<best + quote.count
+            let scored = found.map { (at: $0, score: score($0, quote.count, prefix, suffix)) }.sorted { $0.score > $1.score }
+            if let best = scored.first {
+                // Two occurrences matching the text around the comment equally well: which one was meant can't be
+                // told, so it detaches rather than moving to a passage nobody commented on.
+                if scored.count > 1, !(prefix.isEmpty && suffix.isEmpty), scored[1].score == best.score { break }
+                return best.at..<best.at + quote.count
             }
         }
         // The quote was edited: what now sits between what came before it and what came after.

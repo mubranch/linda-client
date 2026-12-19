@@ -124,6 +124,11 @@ struct ArtifactToolTests {
         #expect(doc.id == "q3-deck")
         #expect(doc.kind == .slides)
         #expect(DocumentLibrary.slug("Café Plan  2") == "cafe-plan-2")
+        // As LindaArtifacts.py's _slug (NFKD, then what isn't ASCII dropped): ids the tool makes match.
+        #expect(DocumentLibrary.slug("café–menu") == "cafemenu")
+        #expect(DocumentLibrary.slug("Straße Plan") == "strae-plan")
+        #expect(DocumentLibrary.slug("ﬁnal Ⅳ") == "final-iv")
+        #expect(DocumentLibrary.slug("日本 plan") == "plan")
     }
 
     @Test func convertedDecksAreLindasOwnVersions() {

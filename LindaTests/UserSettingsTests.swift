@@ -3,11 +3,17 @@ import Testing
 @testable import Linda
 
 /// Open WebUI's per-person settings as Linda reads and writes them (the `ui` object the web app shares).
-@MainActor
+/// Serialized: the stub-server tests share SettingsStubServer's recorded posts.
+@MainActor @Suite(.serialized)
 struct UserSettingsTests {
     @Test func defaultsMatchTheWebApp() {
         let s = UserSettings()
         #expect(s.titleAuto && s.autoTags && s.autoFollowUps)
+        #expect(!s.insertFollowUpPrompt && !s.keepFollowUpPrompts)
+        // Admin defaults count, as for every interface setting.
+        s.defaults = ["insertFollowUpPrompt": true, "keepFollowUpPrompts": true]
+        #expect(s.insertFollowUpPrompt && s.keepFollowUpPrompts)
+        s.defaults = [:]
         #expect(!s.webSearchByDefault && !s.responseAutoCopy && !s.speechAutoSend)
         #expect(s.playbackRate == 1 && s.voice.isEmpty && s.systemPrompt.isEmpty)
         #expect(s.memory(serverDefault: true) && !s.memory(serverDefault: false))
@@ -36,10 +42,14 @@ struct UserSettingsTests {
         s.setParam("stream_response", .bool(false))
         s.setParam("tool_approval_mode", .string("ask"))
         s.setParam("custom_params", ["repetition_penalty": .number(1.1)])
+        s.setParam("model_controls", ["gpt": ["thinking": "high"]])
         let p = s.requestParams
         #expect(p["temperature"]?.double == 0.3)
-        #expect(p["repetition_penalty"]?.double == 1.1)
-        #expect(p["stream_response"] == nil && p["tool_approval_mode"] == nil && p["custom_params"] == nil)
+        // Custom parameters and model control picks go as the web app sends them: Open WebUI parses the custom
+        // ones (a string holding JSON too), lets them win over the model's, and expands the picks.
+        #expect(p["custom_params"]?["repetition_penalty"]?.double == 1.1 && p["repetition_penalty"] == nil)
+        #expect(p["model_controls"]?["gpt"]?["thinking"]?.string == "high")
+        #expect(p["stream_response"] == nil && p["tool_approval_mode"] == nil)
         s.setParam("temperature", nil)
         #expect(s.requestParams["temperature"] == nil)
     }
@@ -119,6 +129,29 @@ struct UserSettingsTests {
         s.reset()
     }
 
+    /// An admin's Default Interface Settings show in Linda but aren't saved as the person's own: a save sends only
+    /// the changed key, even though the server's answer (the person's own settings) lacks the defaults.
+    @Test func adminDefaultsAreShownButNotSavedAsYourOwn() async throws {
+        URLProtocol.registerClass(SettingsStubServer.self)
+        defer { URLProtocol.unregisterClass(SettingsStubServer.self); SettingsStubServer.defaults = "{}" }
+        SettingsStubServer.posted = []
+        SettingsStubServer.defaults = #"{"autoFollowUps":false,"responseAutoCopy":true}"#
+        SettingsStubServer.settings = #"{"ui":{"system":"Be brief"}}"#
+        SettingsStubServer.answer = #"{"ui":{"system":"Be brief","autoTags":false}}"#
+        let api = APIClient(baseURL: URL(string: "https://settings.linda.test")!, token: "t")
+        let s = UserSettings()
+        s.defaults = ["autoFollowUps": false, "responseAutoCopy": true]
+        await s.load(api: api)
+        #expect(s.autoFollowUps == false && s.responseAutoCopy == true)
+        s.autoTags = false
+        for _ in 0..<300 where SettingsStubServer.posted.count < 1 { try await Task.sleep(for: .milliseconds(10)) }
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(SettingsStubServer.posted.count == 1)
+        #expect(SettingsStubServer.posted.first?["ui"]?.object?.keys.sorted() == ["autoTags"])
+        #expect(s.autoFollowUps == false && s.autoTags == false && s.ui["system"]?.string == "Be brief")
+        s.reset()
+    }
+
     @Test func nothingChangesOrSavesBeforeTheSettingsLoad() async {
         let s = UserSettings()
         // Nothing listens on port 9, so the load fails and the settings stay unloaded.
@@ -137,6 +170,9 @@ final class SettingsStubServer: URLProtocol {
     nonisolated(unsafe) static var settings = "{}"
     nonisolated(unsafe) static var answer = "{}"
     nonisolated(unsafe) static var posted: [JSONValue] = []
+    /// The admin's Default Interface Settings: merged into a plain GET of the settings, left out of `?raw=true`
+    /// and of a save's answer, as Open WebUI 0.14.1 does (routers/users.py).
+    nonisolated(unsafe) static var defaults = "{}"
 
     override class func canInit(with request: URLRequest) -> Bool { request.url?.host == "settings.linda.test" }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -144,7 +180,19 @@ final class SettingsStubServer: URLProtocol {
     override func startLoading() {
         var body = "{}"
         var status = 404
-        if request.url?.path == "/api/v1/users/user/settings" { body = Self.settings; status = 200 }
+        if request.url?.path == "/api/v1/users/user/settings" {
+            status = 200
+            body = Self.settings
+            let raw = request.url?.query?.contains("raw=true") == true
+            if !raw, let defaults = try? JSONDecoder().decode(JSONValue.self, from: Data(Self.defaults.utf8)).object, !defaults.isEmpty,
+               var user = try? JSONDecoder().decode(JSONValue.self, from: Data(Self.settings.utf8)).object {
+                var ui = defaults
+                for (k, v) in user["ui"]?.object ?? [:] { ui[k] = v }
+                user["ui"] = .object(ui)
+                body = String(decoding: try! JSONEncoder().encode(JSONValue.object(user)), as: UTF8.self)
+            }
+        }
+
         if request.url?.path == "/api/v1/users/user/settings/update" {
             var data = request.httpBody ?? Data()
             if data.isEmpty, let stream = request.httpBodyStream {

@@ -200,7 +200,7 @@ struct SidebarView: View {
     @ViewBuilder func browsing(now: Date) -> some View {
         if !app.pinned.isEmpty {
             Section(isExpanded: expandedBinding("pinned")) {
-                ForEach(app.pinned) { SidebarChatRow(chat: $0, now: now).environment(\.uiTestScope, "sidebar.pinned") }
+                ForEach(app.pinnedChats) { SidebarChatRow(chat: $0, now: now).environment(\.uiTestScope, "sidebar.pinned") }
             } header: {
                 Text("Pinned").uiTestID("sidebar.heading.Pinned")
             }

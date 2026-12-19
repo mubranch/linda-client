@@ -2,6 +2,18 @@ import Foundation
 
 /// One node of an Open WebUI chat history tree.
 struct ChatMessage: Identifiable, Hashable {
+    /// An error's text as the web's Error.svelte reads it: a string as it is, else error.message, detail or message,
+    /// else the whole value as JSON (a provider's error the server saved as it came).
+    static func errorText(_ value: JSONValue) -> String {
+        if let text = value.string { return text }
+        if let message = value["error"]?["message"]?.string { return message }
+        if let detail = value["detail"]?.string { return detail }
+        if let message = value["message"]?.string { return message }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return (try? encoder.encode(value)).map { String(decoding: $0, as: UTF8.self) } ?? "Error"
+    }
+
     var id: String
     var parentId: String?
     var childrenIds: [String]
@@ -138,7 +150,7 @@ struct ChatMessage: Identifiable, Hashable {
         output = json["output"]?.array ?? []
         model = json["model"]?.string
         done = json["done"]?.bool ?? true
-        error = json["error"]?["content"]?.string ?? json["error"]?.string
+        error = json["error"].flatMap { $0.isNull ? nil : Self.errorText($0["content"] ?? $0) }
         sources = json["sources"]?.array ?? []
         files = json["files"]?.array ?? []
         timestamp = json["timestamp"]?.int
@@ -223,7 +235,9 @@ struct ChatMessage: Identifiable, Hashable {
     /// The latest visible status line, as Open WebUI shows under a reply. Under a finished reply a
     /// status that was still in progress ("Writing answer…") is stale, so it is skipped.
     var statusLine: String? {
-        statusHistory.last { status in
+        // A hidden last status hides the line, as the web's StatusHistory does.
+        if statusHistory.last?["hidden"]?.bool == true { return nil }
+        return statusHistory.last { status in
             guard status["hidden"]?.bool != true, let text = status["description"]?.string,
                   !text.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
             return !done || !Self.isInProgress(status)
@@ -238,7 +252,7 @@ struct ChatMessage: Identifiable, Hashable {
 
     /// The latest status that hasn't finished, for the live line while the reply works.
     var liveStatusLine: String? {
-        guard let last = statusHistory.last(where: { $0["hidden"]?.bool != true && !($0["description"]?.string ?? "").isEmpty }),
+        guard statusHistory.last?["hidden"]?.bool != true, let last = statusHistory.last(where: { $0["hidden"]?.bool != true && !($0["description"]?.string ?? "").isEmpty }),
               last["done"]?.bool != true else { return nil }
         return last["description"]?.string
     }

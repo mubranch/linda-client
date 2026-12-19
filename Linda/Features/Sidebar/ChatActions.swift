@@ -35,13 +35,13 @@ struct ChatActions: View {
         if app.selection != .chat(chatId) {
             Button("Mark as Unread", systemImage: "circle.fill") { Task { await app.markUnread(chatId) } }
         }
-        if app.chatSummary(chatId)?.archived == true {
+        if app.isArchived(chatId) {
             Button("Unarchive", systemImage: "archivebox") { Task { await app.archive(chatId) } }
         } else {
             Button("Archive", systemImage: "archivebox") { Task { await app.archive(chatId) } }
         }
         MenuDivider()
-        Button("Delete", systemImage: "trash", role: .destructive) { Task { await app.delete(chatId) } }
+        Button("Delete…", systemImage: "trash", role: .destructive) { app.deleteAsk = chatId }
     }
 }
 

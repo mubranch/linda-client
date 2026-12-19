@@ -8,14 +8,25 @@ import Observation
 /// model's save_theme writes into `linda_themes`, is never overwritten with Linda's older copy. The server
 /// answers with the merged settings, which Linda takes for every key it isn't changing. A server that
 /// replaces `ui` instead (its answer lacks keys Linda didn't send) gets the whole object again.
+/// An admin's Default Interface Settings (/api/config's `ui.default_interface_settings`, set in `defaults`) are read under the
+/// person's own, as the web app does (SettingsModal.svelte loads `?raw=true` and merges on the client): they
+/// show here, but only the person's own keys are compared and saved, so the defaults never become theirs.
 @Observable
 final class UserSettings {
+    /// What Linda shows: the admin's defaults with the person's own settings over them.
     private(set) var ui: [String: JSONValue] = [:] {
         didSet { if syncsThemes { SlideThemeStore.shared.update(themes) } }
     }
+    /// The person's own settings, as saved on the server.
+    @ObservationIgnored private var personal: [String: JSONValue] = [:] { didSet { ui = Self.withDefaults(defaults, personal) } }
+    /// The admin's Default Interface Settings, from the server's config (AppModel.refreshAll).
+    @ObservationIgnored var defaults: [String: JSONValue] = [:] {
+        didSet { if defaults != oldValue { ui = Self.withDefaults(defaults, personal) } }
+    }
     /// Whether these are the signed-in person's settings, whose saved themes every slide is drawn with.
+    /// Settings not loaded yet have no themes to tell: the store keeps what it has until they load.
     @ObservationIgnored var syncsThemes = false {
-        didSet { if syncsThemes { SlideThemeStore.shared.update(themes) } }
+        didSet { if syncsThemes, isLoaded { SlideThemeStore.shared.update(themes) } }
     }
     private(set) var isLoaded = false
     var lastError: String?
@@ -41,12 +52,12 @@ final class UserSettings {
         self.api = api
         do {
             let countBefore = changeCount
-            let settings: JSONValue = try await api.get("/api/v1/users/user/settings")
+            let settings: JSONValue = try await api.get("/api/v1/users/user/settings", query: ["raw": "true"])
             guard self.api === api else { return }
             // A change still waiting to be saved, or being saved, or made (and saved) since this copy was read,
             // is newer than what the server sent: keep those keys as they are here, and take the rest from it.
             let since = Set(lastChange.filter { $0.value > countBefore }.keys)
-            ui = Self.merged(local: ui, server: settings["ui"]?.object ?? [:], keeping: changed.union(sending).union(since))
+            personal = Self.merged(local: personal, server: settings["ui"]?.object ?? [:], keeping: changed.union(sending).union(since))
             isLoaded = true
             if lastError == Self.notLoadedMessage { lastError = nil }
         } catch {
@@ -65,7 +76,8 @@ final class UserSettings {
         changed = []
         sending = []
         lastChange = [:]
-        ui = [:]
+        personal = [:]
+        defaults = [:]
         isLoaded = false
         api = nil
     }
@@ -81,6 +93,20 @@ final class UserSettings {
     static func merged(local: [String: JSONValue], server: [String: JSONValue], keeping: Set<String>) -> [String: JSONValue] {
         var result = server
         for key in keeping { result[key] = local[key] }
+        return result
+    }
+
+    /// The admin's defaults with the person's settings over them, objects merged key by key (mergeUiSettings).
+    static func withDefaults(_ defaults: [String: JSONValue], _ own: [String: JSONValue]) -> [String: JSONValue] {
+        var result = defaults
+        for (key, value) in own {
+            if case .null = value { continue }
+            if let base = result[key]?.object, let mine = value.object {
+                result[key] = .object(withDefaults(base, mine))
+            } else {
+                result[key] = value
+            }
+        }
         return result
     }
 
@@ -105,7 +131,7 @@ final class UserSettings {
             }
             return
         }
-        if let value { ui[key] = value } else { ui.removeValue(forKey: key) }
+        if let value { personal[key] = value } else { personal.removeValue(forKey: key) }
         changed.insert(key)
         changeCount += 1
         lastChange[key] = changeCount
@@ -138,10 +164,10 @@ final class UserSettings {
             guard !keys.isEmpty else { break }
             changed = []
             sending = keys
-            let before = ui
+            let before = personal
             do {
                 let answer: JSONValue = try await api.post("/api/v1/users/user/settings/update",
-                                                           body: ["ui": .object(Self.payload(ui: ui, changed: keys))])
+                                                           body: ["ui": .object(Self.payload(ui: personal, changed: keys))])
                 guard generation == self.generation else { break }
                 sending = []
                 if let server = answer["ui"]?.object {
@@ -150,7 +176,7 @@ final class UserSettings {
                         changed.formUnion(before.keys)
                         saveAgain = true
                     } else {
-                        ui = Self.merged(local: ui, server: server, keeping: changed)
+                        personal = Self.merged(local: personal, server: server, keeping: changed)
                     }
                 }
             } catch is CancellationError {
@@ -190,6 +216,17 @@ final class UserSettings {
         get { bool("autoFollowUps", true) }
         set { set("autoFollowUps", .bool(newValue)) }
     }
+    /// A follow-up's click puts it in the message field instead of sending it (the web's Insert Follow-Up Prompt).
+    var insertFollowUpPrompt: Bool {
+        get { bool("insertFollowUpPrompt", false) }
+        set { set("insertFollowUpPrompt", .bool(newValue)) }
+    }
+    /// Follow-ups stay under earlier replies too, and one sent there starts a branch from that reply
+    /// (the web's Keep Follow-Up Prompts in Chat).
+    var keepFollowUpPrompts: Bool {
+        get { bool("keepFollowUpPrompts", false) }
+        set { set("keepFollowUpPrompts", .bool(newValue)) }
+    }
     /// Web search starts on in new chats ("always"), or off (unset).
     var webSearchByDefault: Bool {
         get { ui["webSearch"]?.string == "always" }
@@ -223,14 +260,13 @@ final class UserSettings {
     }
 
     /// What a completion request carries: the saved parameters, less the ones Linda needs left alone
-    /// (it always streams, and the chat bar picks the tool approval mode and thinking level).
+    /// (it always streams, and the chat bar picks the tool approval mode and thinking level). Custom
+    /// parameters and model control picks go nested, as the web app sends them: Open WebUI parses the custom
+    /// ones, lets them win over the model's preset, and expands the picks.
     var requestParams: [String: JSONValue] {
         var p = params
-        for key in ["stream_response", "stream_delta_chunk_size", "tool_approval_mode", "model_controls", "custom_params"] {
+        for key in ["stream_response", "stream_delta_chunk_size", "tool_approval_mode"] {
             p.removeValue(forKey: key)
-        }
-        if let custom = params["custom_params"]?.object {
-            for (key, value) in custom where p[key] == nil { p[key] = value }
         }
         return p.filter { !$0.value.isNull }
     }

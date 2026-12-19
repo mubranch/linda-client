@@ -83,6 +83,18 @@ struct DocumentLibraryTests {
         #expect(DocumentEditing.replacingFrontMatter(old: "# Nope", new: "# Yes", in: deck) == nil)
     }
 
+    /// A title with ">" or a quote stays inside its attribute, so the tool still reads which version the model was shown.
+    @Test func contextEscapesTheTitle() throws {
+        let docs = DocumentLibrary.build(path: [user, reply("a1", [
+            call("c1", "create_document", ["id": "plan", "title": "Q3 -> Q4 \"final\"", "kind": "document", "content": "# Plan"]),
+        ])], edits: [])
+        let context = try #require(DocumentTool.context(docs, viewing: nil))
+        #expect(context.contains(#"title="Q3 -&gt; Q4 &quot;final&quot;""#))
+        // What LindaArtifacts.py's _context_versions matches.
+        let regex = try Regex(#"<(?:current-)?document\s+id="([^"]+)"[^>]*?version_id="([^"]+)""#)
+        #expect(context.contains(regex))
+    }
+
     /// The model is told a deck's exact front matter, or that it has none, so it doesn't quote one from memory.
     @Test func contextStatesTheFrontMatter() {
         let plain = DocumentLibrary.build(path: [user, reply("a1", [

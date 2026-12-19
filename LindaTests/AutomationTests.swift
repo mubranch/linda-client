@@ -62,6 +62,20 @@ struct AutomationTests {
         #expect(triggers[0]["rrule"]?.string?.contains("FREQ=DAILY;BYHOUR=7") == true)
     }
 
+    /// The web's editor keeps several schedule triggers; an edit here changes the first and keeps the rest.
+    @Test func anEditKeepsTheOtherSchedules() throws {
+        let json = try JSONValue.parse(Data(#"{"id":"a","name":"Twice","is_active":true,"data":{"triggers":[{"type":"schedule","rrule":"DTSTART:20261201T080000Z\nRRULE:FREQ=DAILY"},{"type":"webhook"},{"type":"schedule","rrule":"DTSTART:20261201T180000Z\nRRULE:FREQ=DAILY"}],"action":{"type":"prompt","prompt":"P","model_id":"m","target":{"type":"chat","new_chat":true}}}}"#.utf8))
+        let item = try #require(AutomationItem(json: json))
+        var form = AutomationForm(item)
+        form.schedule = "DTSTART:20261201T070000Z\nRRULE:FREQ=DAILY"
+        let triggers = form.json["data"]?["triggers"]?.array ?? []
+        #expect(triggers.map { $0["type"]?.string } == ["schedule", "webhook", "schedule"])
+        #expect(triggers.compactMap { $0["rrule"]?.string } == ["DTSTART:20261201T070000Z\nRRULE:FREQ=DAILY", "DTSTART:20261201T180000Z\nRRULE:FREQ=DAILY"])
+        // Run by hand only: no schedule is left to run it, the other triggers stay.
+        form.schedule = nil
+        #expect((form.json["data"]?["triggers"]?.array ?? []).map { $0["type"]?.string } == ["webhook"])
+    }
+
     @Test func aListPageAndRunsDecode() throws {
         let page = try JSONValue.parse(Data(#"{"items":[{"id":"a","name":"A","is_active":true,"data":{"triggers":[],"action":{"type":"code","code":"x","model_id":"m"}}},{"name":"no id"}],"total":2}"#.utf8))
         let items = AutomationItem.list(from: page)

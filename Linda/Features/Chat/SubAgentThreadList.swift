@@ -33,9 +33,10 @@ struct SubAgentThreadList: View {
                             HStack(spacing: 4) {
                                 Button { open(thread) } label: { row(thread) }
                                     .buttonStyle(RowHoverButtonStyle())
-                                    .tip("Open thread")
+                                    .disabled(!thread.hasChat)
+                                    .tip(thread.hasChat ? "Open thread" : "Starts when a running sub-agent finishes")
                                     .uiTestID("subagents.thread.\(thread.id)")
-                                if thread.isActive, let stop {
+                                if thread.isActive, thread.hasChat, let stop {
                                     Button("Stop") { stop(thread) }
                                         .buttonStyle(SoftFieldButtonStyle())
                                         .tip("Stop this sub-agent")
@@ -58,9 +59,11 @@ struct SubAgentThreadList: View {
                 Text(subtitle(thread)).font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1)
             }
             Spacer(minLength: 8)
-            Image(systemName: "chevron.right")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Palette.secondaryText)
+            if thread.hasChat {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Palette.secondaryText)
+            }
         }
         .padding(.horizontal, 10).padding(.vertical, 8)
         .contentShape(Rectangle())
@@ -70,6 +73,7 @@ struct SubAgentThreadList: View {
         var parts: [String] = []
         if let model = thread.modelId { parts.append(app.modelName(model)) }
         let status = switch thread.status {
+        case .queued: "Queued"
         case .running: "Working"
         case .waiting: "Waiting for you"
         case .done: "Done"
@@ -106,7 +110,7 @@ struct SubAgentStatusIcon: View {
         case .running: .green
         case .waiting: .yellow
         case .failed: .red
-        case .done, .stopped: nil
+        case .queued, .done, .stopped: nil
         }
     }
 }

@@ -246,6 +246,16 @@ struct SidebarOrganizationTests {
         #expect(folders.map(\.isShared) == [false, true, false])
         #expect(folders.map(\.writeAccess) == [true, false, true])
     }
+
+    /// Pinned chats show in the order the person gave them in the web app (settings pinnedOrder, or the older
+    /// pinnedNotesOrder), the rest after them in the server's order.
+    @Test func pinnedChatsFollowTheSavedOrder() {
+        let chats = ["a", "b", "c", "d"].map { ChatSummary(id: $0, title: $0, updatedAt: 0, createdAt: 0) }
+        #expect(AppModel.pinnedInOrder(chats, settings: ["pinnedOrder": ["c", "note-1", "a"]]).map(\.id) == ["c", "a", "b", "d"])
+        #expect(AppModel.pinnedInOrder(chats, settings: ["pinnedNotesOrder": ["d"]]).map(\.id) == ["d", "a", "b", "c"])
+        #expect(AppModel.pinnedInOrder(chats, settings: [:]).map(\.id) == ["a", "b", "c", "d"])
+    }
+
 }
 
 #if os(macOS)

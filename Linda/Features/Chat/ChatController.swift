@@ -49,15 +49,28 @@ final class ChatController: Identifiable {
     let id = UUID()
     private(set) var chatId: String?
     var title: String = "New chat"
+    /// The chat's own Chat Controls, as the web app saves them (chat.params): a system prompt and parameters
+    /// that go over the person's settings for this chat.
+    var chatParams: [String: JSONValue] = [:]
+    /// For a chat forked from a branch, the message it was forked at (chat.branchPointMessageId).
+    @ObservationIgnored var branchPointMessageId: String?
+    /// Whether the chat is archived, as last read from the server.
+    var archived = false
     /// Per-chat switches from the composer's tools menu.
     var webSearch = false { didSet { saveTools() } }
+    /// Open WebUI's Image button: without it the server never gives the model its generate_image tool.
+    var imageGeneration = false { didSet { saveTools() } }
     var toolIds: Set<String> = [] { didSet { saveTools() } }
     /// The model's own tools the person switched off in this chat.
     var toolsOff: Set<String> = [] { didSet { saveTools() } }
 
     /// Tools for a reply: the ones switched on here plus the model's own, less any switched off.
-    func activeToolIds(model: String) -> Set<String> {
-        var defaults = Set(app?.models.first { $0.id == model }?.toolIds ?? [])
+    func activeToolIds(model: String) -> Set<String> { activeToolIds(models: [model]) }
+
+    /// The tools on for a turn asked of these models: each model's own (Chat.svelte merges them across the
+    /// selected models), less those switched off here, and the ones switched on here.
+    func activeToolIds(models: [String]) -> Set<String> {
+        var defaults = Set(models.flatMap { id in app?.models.first { $0.id == id }?.toolIds ?? [] })
         // Documents and slides in the side panel, on for every chat unless switched off here.
         if DocumentTool.enabled, app?.documentsToolReady == true { defaults.insert(DocumentTool.id) }
         return toolIds.union(defaults.subtracting(toolsOff))
@@ -113,10 +126,51 @@ final class ChatController: Identifiable {
 
     /// Switchable filters for a reply: the ones switched on here plus the model's defaults, less any
     /// switched off, limited to filters the model offers (as Open WebUI's composer keeps them).
-    func activeFilterIds(model: String) -> Set<String> {
-        guard let info = app?.models.first(where: { $0.id == model }) else { return filterIds }
-        let offered = Set(info.filters.map(\.id))
-        return filterIds.union(Set(info.defaultFilterIds).subtracting(filtersOff)).intersection(offered)
+    func activeFilterIds(model: String) -> Set<String> { activeFilterIds(models: [model]) }
+
+    /// The features every one of these models starts with on (Chat.svelte's defaultFeature).
+    /// Whether a turn searches the web, as Chat.svelte's webSearchActive: the switch, or Settings' "always", while
+    /// the server offers web search.
+    static func webSearchActive(switchOn: Bool, always: Bool, available: Bool) -> Bool {
+        available && (switchOn || always)
+    }
+    var webSearchActive: Bool {
+        guard let app else { return webSearch }
+        return Self.webSearchActive(switchOn: webSearch, always: app.userSettings.webSearchByDefault, available: app.webSearchAvailable)
+    }
+
+    static func defaultFeatures(_ models: [AIModel]) -> Set<String> {
+        guard let first = models.first else { return [] }
+        return models.dropFirst().reduce(Set(first.defaultFeatureIds)) { $0.intersection($1.defaultFeatureIds) }
+    }
+
+    /// A new chat's switches as its models start them: their Default Features, with Linda's own defaults (web search
+    /// always, the code interpreter default) still on. The person's own switching wins once the chat has begun.
+    /// A switch the person changed from the defaults last applied keeps their choice, as the web's setDefaults does;
+    /// with a machine the code interpreter stays off (the machine runs code).
+    func applyModelDefaults(models ids: [String], composer: ComposerState) {
+        guard let app, chatId == nil, isEmpty else { return }
+        let features = Self.defaultFeatures(ids.compactMap { id in app.models.first { $0.id == id } })
+        let next = SwitchDefaults(
+            webSearch: (features.contains("web_search") || app.userSettings.webSearchByDefault) && app.webSearchAvailable,
+            imageGeneration: features.contains("image_generation") && app.imageGenerationAvailable,
+            codeInterpreter: (features.contains("code_interpreter") || app.codeInterpreterDefault) && machineId == nil)
+        let last = appliedDefaults
+        if last == nil || webSearch == last?.webSearch { webSearch = next.webSearch }
+        if last == nil || imageGeneration == last?.imageGeneration { imageGeneration = next.imageGeneration }
+        if last == nil || composer.codeInterpreter == last?.codeInterpreter { composer.codeInterpreter = next.codeInterpreter }
+        appliedDefaults = next
+    }
+    struct SwitchDefaults: Equatable { var webSearch, imageGeneration, codeInterpreter: Bool }
+    /// The switches as the models' defaults last set them in this new chat.
+    @ObservationIgnored private var appliedDefaults: SwitchDefaults?
+
+    /// The switchable filters on for a turn asked of these models, each model's defaults merged as Chat.svelte does.
+    func activeFilterIds(models: [String]) -> Set<String> {
+        let infos = models.compactMap { id in app?.models.first { $0.id == id } }
+        guard !infos.isEmpty else { return filterIds }
+        let offered = Set(infos.flatMap { $0.filters.map(\.id) })
+        return filterIds.union(Set(infos.flatMap(\.defaultFilterIds)).subtracting(filtersOff)).intersection(offered)
     }
 
     func setFilter(_ id: String, on: Bool) {
@@ -126,7 +180,7 @@ final class ChatController: Identifiable {
     /// The chat's tool switches are kept on this device, so they survive a relaunch.
     private func saveTools() {
         guard let chatId, !restoringTools else { return }
-        ChatTools.save(chatId, ChatTools(webSearch: webSearch, toolIds: toolIds, toolsOff: toolsOff,
+        ChatTools.save(chatId, ChatTools(webSearch: webSearch, imageGeneration: imageGeneration, toolIds: toolIds, toolsOff: toolsOff,
                                          machineId: machineId, filterIds: filterIds, filtersOff: filtersOff,
                                          skillIds: skillIds))
     }
@@ -135,6 +189,7 @@ final class ChatController: Identifiable {
         guard let chatId, let saved = ChatTools.load(chatId) else { return }
         restoringTools = true
         webSearch = saved.webSearch
+        imageGeneration = saved.imageGeneration ?? false
         toolIds = saved.toolIds
         toolsOff = saved.toolsOff
         machineId = saved.machineId
@@ -208,9 +263,19 @@ final class ChatController: Identifiable {
     struct HandedBack: Equatable { var text: String; var attachments: [Attachment] }
     var handedBack: HandedBack?
     /// The folder a new chat is created in, as Open WebUI's `folder_id` with its first message; nil for none.
-    var newChatFolderId: String?
+    var newChatFolderId: String? {
+        // A folder that runs on its own machine starts its chats there; the server refuses another one.
+        didSet {
+            if chatId == nil, let id = newChatFolderId, let machine = app?.folders.first(where: { $0.id == id })?.machineId,
+               !machine.isEmpty { machineId = machine }
+        }
+    }
     /// Edits on their way to the server, kept through a reload that reads the chat before they land.
     @ObservationIgnored var savingDocumentEdits: [PersonDocumentEdit] = []
+    /// Counts document edits saved here, and the recent ones with the count they were saved at, so a copy of
+    /// the chat read before a save (and answering after it) doesn't take the saved edit away.
+    @ObservationIgnored private(set) var documentSaves = 0
+    @ObservationIgnored var savedDocumentEdits: [(count: Int, edit: PersonDocumentEdit)] = []
     /// The document whose text the person is typing in (a field open on its page or slides, or its Markdown) in
     /// the side panel, which the model's next document doesn't replace.
     @ObservationIgnored var documentBeingEdited: String?
@@ -377,7 +442,7 @@ final class ChatController: Identifiable {
         if let i = turn.firstIndex(where: { $0.id == reply }) { turn = Array(turn[...i]) }
         let history = await requestHistory(turn: turn + [user], user: user)
         var body = completionBody(user: user, replies: replies, history: history,
-                                  codeInterpreter: item.codeInterpreter, files: files)
+                                  codeInterpreter: item.codeInterpreter, files: files, branch: turn)
         body.merge(Self.queueFields(under: reply)) { _, new in new }
         let response = try? await api.startCompletion(.object(body))
         guard let index = queued.firstIndex(where: { $0.id == item.id }) else {
@@ -680,8 +745,9 @@ final class ChatController: Identifiable {
         defer { isLoading = false }
         do {
             let picks = machinePicks
+            let saves = documentSaves
             let record = try await api.chat(chatId)
-            apply(record, machineCurrent: picks == machinePicks && machineSaves == 0 && !machineUnsaved)
+            apply(record, machineCurrent: picks == machinePicks && machineSaves == 0 && !machineUnsaved, documentSavesBefore: saves)
         } catch {
             lastError = error.localizedDescription
         }
@@ -709,8 +775,10 @@ final class ChatController: Identifiable {
         }
     }
 
-    private func apply(_ record: ChatRecord, machineCurrent: Bool = true) {
+    private func apply(_ record: ChatRecord, machineCurrent: Bool = true, documentSavesBefore: Int? = nil) {
         title = record.title
+        archived = record.archived
+        branchPointMessageId = record.chat["branchPointMessageId"]?.string
         // The machine picked for this chat elsewhere (the web app, another device); older chats say terminal_id.
         if machineCurrent, let server = record.chat["machine_id"]?.string ?? record.chat["terminal_id"]?.string,
            !server.isEmpty, server != machineId {
@@ -719,9 +787,16 @@ final class ChatController: Identifiable {
             // "No machine", picked there.
             machineId = nil
         }
+        chatParams = record.chat["params"]?.object ?? [:]
         if let saved = record.chat["todos"]?.array { todos = TodoItem.list(saved) }
         let savedEdits = PersonDocumentEdit.list(from: record.chat[PersonDocumentEdit.chatKey])
-        documentEdits = savedEdits + savingDocumentEdits.filter { e in !savedEdits.contains { $0.id == e.id } }
+        // Edits on their way, and those saved since this copy was read, aren't in it yet.
+        let savedSince = documentSavesBefore.map { before in savedDocumentEdits.filter { $0.count > before }.map(\.edit) } ?? []
+        var pending: [PersonDocumentEdit] = []
+        for e in savingDocumentEdits + savedSince where !savedEdits.contains(where: { $0.id == e.id }) && !pending.contains(where: { $0.id == e.id }) {
+            pending.append(e)
+        }
+        documentEdits = savedEdits + pending
         // Versions that came by event since this copy was read stay.
         artifactStore = ArtifactStore(json: record.chat[ArtifactStore.chatKey]).merging(artifactStore)
         documentComments.load(from: record.chat[DocumentCommentStore.chatKey])
@@ -782,7 +857,8 @@ final class ChatController: Identifiable {
     /// Sends a question; with `also`, to those models too, each answering beside the others.
     /// Returns the ids of the turn's replies (none when it was queued or not sent).
     @discardableResult
-    func send(_ text: String, attachments: [Attachment], model: String, also: [String] = [], codeInterpreter: Bool) async -> [String] {
+    func send(_ text: String, attachments: [Attachment], model: String, also: [String] = [], codeInterpreter: Bool,
+              after reply: String? = nil) async -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         // A reply started since the composer handed this over: send it after that one instead of dropping it.
@@ -791,7 +867,7 @@ final class ChatController: Identifiable {
             return []
         }
         let files = attachments.compactMap(\.payload)
-        let user = ChatMessage(id: UUID().uuidString.lowercased(), parentId: Self.serverParent(of: currentId, failed: failedTurns),
+        let user = ChatMessage(id: UUID().uuidString.lowercased(), parentId: reply ?? Self.serverParent(of: currentId, failed: failedTurns),
                                role: "user", content: trimmed, files: files)
         let replies = Self.turnReplies(models: Self.turnModels(model, also: also))
         await start(user: user, isNewUserMessage: true, replies: replies, codeInterpreter: codeInterpreter, files: files)
@@ -799,6 +875,8 @@ final class ChatController: Identifiable {
     }
 
     enum VoiceTurn { case reply(ChatMessage), failed(String), cancelled }
+    /// While voice mode's turn is sent: its request says features.voice, as the web's call does.
+    @ObservationIgnored private var sendingVoiceTurn = false
 
     /// Voice mode's turn: what was said, sent as its own turn once a reply already running has ended (so it
     /// isn't queued behind it), and the reply to that turn, never an earlier one. A turn the server didn't
@@ -806,7 +884,9 @@ final class ChatController: Identifiable {
     func voiceTurn(_ text: String, model: String, codeInterpreter: Bool, isCurrent: () -> Bool) async throws -> VoiceTurn {
         while isStreaming && isCurrent() { try await Task.sleep(for: .milliseconds(200)) }
         guard isCurrent() else { return .cancelled }
+        sendingVoiceTurn = true
         let replyIds = await send(text, attachments: [], model: model, codeInterpreter: codeInterpreter)
+        sendingVoiceTurn = false
         guard let replyId = replyIds.first else { return .failed(lastError ?? "The message wasn't sent.") }
         while isStreaming && isCurrent() { try await Task.sleep(for: .milliseconds(200)) }
         guard isCurrent() else { return .cancelled }
@@ -922,7 +1002,9 @@ final class ChatController: Identifiable {
         // Stopped while connecting or reading secrets: nothing was asked of the server, so nothing is sent.
         guard !stopped.contains(reply.id) else { return }
         var body = completionBody(user: user, replies: [TurnReply(model: model, id: reply.id, modelIdx: reply.modelIdx ?? 0)],
-                                  history: history, codeInterpreter: codeInterpreter, files: user.files)
+                                  history: history, codeInterpreter: codeInterpreter, files: user.files, branch: branch,
+                                  firstExchange: Self.isFirstExchange(chatId: chatId, turn: Array(branch.dropLast()),
+                                                                      branchPoint: branchPointMessageId))
         body.merge(Self.continueFields(replyId: reply.id)) { _, new in new }
         do {
             let response = try await api.startCompletion(.object(body))
@@ -1141,8 +1223,8 @@ final class ChatController: Identifiable {
         lastCodeInterpreter = codeInterpreter
         let history = await requestHistory(turn: turn, user: user)
         var body = completionBody(user: user, replies: replies, history: history,
-                                  codeInterpreter: codeInterpreter, files: files,
-                                  firstExchange: extra.isEmpty && Self.isFirstExchange(chatId: chatId, turn: turn))
+                                  codeInterpreter: codeInterpreter, files: files, branch: turn,
+                                  firstExchange: Self.isFirstExchange(chatId: chatId, turn: turn, branchPoint: branchPointMessageId))
         body.merge(extra) { _, new in new }
         // A new chat that goes into a folder (Quick Ask's default): Open WebUI saves it there as it creates it.
         if chatId == nil, let newChatFolderId { body["folder_id"] = .string(newChatFolderId) }
@@ -1184,7 +1266,8 @@ final class ChatController: Identifiable {
             await addSecrets(to: &history)
         }
         // The person's own system prompt (Settings › Personalization), ahead of everything else.
-        let personal = app.userSettings.systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        let personal = Self.systemPrompt(settings: app.userSettings.systemPrompt, chat: chatParams)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         if !personal.isEmpty {
             if history.first?["role"]?.string == "system", let existing = history.first?["content"]?.string {
                 history[0] = ["role": "system", "content": .string(personal + "\n\n" + existing)]
@@ -1210,17 +1293,29 @@ final class ChatController: Identifiable {
         return history
     }
 
+    /// The request's `features`, as the web app's composer switches set them. Open WebUI offers the model a
+    /// built-in tool only when its feature is on here (generate_image needs `image_generation`).
+    static func features(codeInterpreter: Bool, webSearch: Bool, imageGeneration: Bool, memory: Bool,
+                         voice: Bool = false) -> [String: JSONValue] {
+        var features: [String: JSONValue] = ["code_interpreter": .bool(codeInterpreter), "web_search": .bool(webSearch)]
+        if voice { features["voice"] = true }
+        if imageGeneration { features["image_generation"] = true }
+        if memory { features["memory"] = true }
+        return features
+    }
+
     /// The completion request for a turn, as the web app's sendMessageSocket builds it.
     private func completionBody(user: ChatMessage, replies: [TurnReply], history: [JSONValue],
-                                codeInterpreter: Bool, files: [JSONValue], firstExchange: Bool = false) -> [String: JSONValue] {
+                                codeInterpreter: Bool, files: [JSONValue], branch: [ChatMessage], firstExchange: Bool = false) -> [String: JSONValue] {
         guard let app, let model = replies.first?.model else { return [:] }
         // A new version of one reply keeps the question's models, so its replies stay side by side.
         let askedModels = user.models.count > 1 ? user.models : replies.map(\.model)
         let userPayload = Self.userMessagePayload(user, models: askedModels, files: files)
 
         let prefs = app.userSettings
-        var features: [String: JSONValue] = ["code_interpreter": .bool(codeInterpreter), "web_search": .bool(webSearch)]
-        if app.memoryEnabled { features["memory"] = true }
+        let features = Self.features(codeInterpreter: codeInterpreter, webSearch: webSearchActive,
+                                     imageGeneration: imageGeneration && app.imageGenerationAvailable,
+                                     memory: app.memoryEnabled, voice: sendingVoiceTurn)
         var body: [String: JSONValue] = [
             "model": .string(model),
             "messages": .array(history),
@@ -1235,17 +1330,18 @@ final class ChatController: Identifiable {
             "variables": .object(Self.promptVariables(name: app.user?.name, email: app.user?.email)),
         ]
         // Settings › Models › Parameters, for every model.
-        let saved = prefs.requestParams
+        let saved = Self.requestParams(settings: prefs.requestParams, chat: chatParams)
         if !saved.isEmpty { body["params"] = .object(saved) }
         if let chatId { body["chat_id"] = .string(chatId) }
         if let sid = app.socket.sessionId { body["session_id"] = .string(sid) }
-        let tools = activeToolIds(model: model)
+        // Every model the question asks, also when one column is asked again (the web merges selectedToolIds).
+        let tools = activeToolIds(models: askedModels)
         if !tools.isEmpty { body["tool_ids"] = .array(tools.sorted().map { .string($0) }) }
         // A machine that's gone from the server's list isn't sent: the reply would fail on it.
         if let machineId, app.machines.isEmpty || app.machines.contains(where: { $0.id == machineId }) {
             body["machine_id"] = .string(machineId)
         }
-        let filters = activeFilterIds(model: model)
+        let filters = activeFilterIds(models: askedModels)
         if !filters.isEmpty { body["filter_ids"] = .array(filters.sorted().map { .string($0) }) }
         Self.addSkillIds(skillIds, to: &body)
         if app.toolPermissionsEnabled {
@@ -1262,7 +1358,7 @@ final class ChatController: Identifiable {
             body["params"] = .object(params)
         }
         // Pictures reach the model with the message itself; the top-level list is for retrieval, as in the web app.
-        let retrievalFiles = Self.retrievalFiles(files)
+        let retrievalFiles = Self.requestFiles(branch: branch, current: files)
         if !retrievalFiles.isEmpty { body["files"] = .array(retrievalFiles) }
         return body
     }
@@ -1286,25 +1382,30 @@ final class ChatController: Identifiable {
     /// The conversation as stored, for the request's `messages`, as Open WebUI's createMessagesList gives it:
     /// each message's stored text (not the text shown, which is rebuilt from output items), and a reply's
     /// output items when it has them, as the web app sends them; replies with nothing in them are left out,
-    /// as the server leaves them out of the history it replays.
+    /// as the server leaves them out of the history it replays. Messages without output items carry their
+    /// `id` and `contextSummary`, as Chat.svelte sends them: context compaction records its checkpoint by the
+    /// first kept message's id, and starts the next prompt from the latest summary it finds in `messages`
+    /// (without them every long turn was summarized again, and the checkpoint landed on the wrong message).
     static func requestMessages(branch: [ChatMessage]) -> [JSONValue] {
         branch.compactMap { m -> JSONValue? in
-            if m.isUser { return ["role": .string(m.role), "content": .string(m.content)] }
-            if !m.output.isEmpty {
+            if !m.isUser, !m.output.isEmpty {
                 var item: [String: JSONValue] = ["role": .string(m.role), "content": .string(m.content),
                                                  "output": .array(m.output)]
                 if let model = m.model { item["model"] = .string(model) }
                 return .object(item)
             }
-            guard !m.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return ["role": .string(m.role), "content": .string(m.content)]
+            guard m.isUser || !m.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            var item: [String: JSONValue] = ["id": .string(m.id), "role": .string(m.role), "content": .string(m.content)]
+            if let summary = m.contextSummary { item["contextSummary"] = .string(summary) }
+            return .object(item)
         }
     }
 
     /// Whether this turn is the chat's first exchange: a new chat, or the first question asked again
     /// (Open WebUI makes the title and tags only then, so a rename sticks).
-    static func isFirstExchange(chatId: String?, turn: [ChatMessage]) -> Bool {
+    static func isFirstExchange(chatId: String?, turn: [ChatMessage], branchPoint: String? = nil) -> Bool {
         chatId == nil || (turn.count == 1 && turn.first?.parentId == nil)
+            || (branchPoint != nil && turn.last?.parentId == branchPoint)
     }
 
     /// `background_tasks` as the web app sends it: title and tags only for the first exchange (the keys are
@@ -1330,6 +1431,58 @@ final class ChatController: Identifiable {
     /// the message itself, as the web app sends them.
     static func retrievalFiles(_ files: [JSONValue]) -> [JSONValue] {
         files.filter { !isRasterImage($0) }
+    }
+
+    /// The request's `params`, as Chat.svelte sends them: the person's settings with the chat's own over them
+    /// (those that aren't null), less what Linda sets itself or the server reads elsewhere.
+    static func requestParams(settings: [String: JSONValue], chat: [String: JSONValue]) -> [String: JSONValue] {
+        var params = settings
+        for (key, value) in chat where !value.isNull { params[key] = value }
+        if let stop = params["stop"]?.string { params["stop"] = .array(stopTokens(stop).map(JSONValue.string)) }
+        else if let list = params["stop"]?.array {
+            params["stop"] = .array(list.compactMap(\.string).filter { !$0.isEmpty }.map { .string(stopToken($0)) })
+        }
+        for key in ["system", "note_id", "stream_response", "stream_delta_chunk_size", "tool_approval_mode"] {
+            params.removeValue(forKey: key)
+        }
+        if let controls = settings["model_controls"] { params["model_controls"] = controls }
+        return params
+    }
+
+    /// The kinds of earlier attachments the web sends again with each turn (Chat.svelte's chatFiles).
+    static let sentAgainKinds: Set<String> = ["doc", "text", "note", "canvas", "artifact", "chat", "collection", "folder", "file"]
+
+    /// A stop sequence saved as text (the web's Chat Controls field): split on commas, trimmed, escapes like \n
+    /// read, as Chat.svelte's getStopTokens.
+    nonisolated static func stopTokens(_ text: String) -> [String] {
+        text.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.map(stopToken)
+    }
+
+    /// One stop sequence with its escapes read (`\n` is a line break), as the web's getStopTokens.
+    nonisolated static func stopToken(_ token: String) -> String {
+        let quoted = "\"" + token.replacingOccurrences(of: "\"", with: "\\\"") + "\""
+        let decoded = (try? JSONDecoder().decode(String.self, from: Data(quoted.utf8))) ?? token
+        return decoded.removingPercentEncoding ?? decoded
+    }
+
+    /// The system prompt a turn goes with: the chat's own (Chat Controls), else the person's.
+    static func systemPrompt(settings: String, chat: [String: JSONValue]) -> String {
+        if let own = chat["system"]?.string, !own.isEmpty { return own }
+        return settings
+    }
+
+    /// The request's top-level `files`, as the web app's chatFiles: what was attached earlier in this branch, then
+    /// this turn's attachments, pictures left out, each once. Open WebUI offers its chat-file tools only when
+    /// the request has files, and saves this list as the chat's files.
+    static func requestFiles(branch: [ChatMessage], current: [JSONValue]) -> [JSONValue] {
+        var result: [JSONValue] = []
+        let earlier = branch.filter { $0.role == "user" }.flatMap(\.files).filter { Self.sentAgainKinds.contains($0["type"]?.string ?? "") }
+        for file in retrievalFiles(earlier + current) {
+            let id = file["id"]?.string
+            if result.contains(where: { $0 == file || (id != nil && $0["id"]?.string == id) }) { continue }
+            result.append(file)
+        }
+        return result
     }
 
     /// Prompt variables as Open WebUI's getPromptVariables fills them; the location is left "Unknown", as
@@ -1396,17 +1549,31 @@ final class ChatController: Identifiable {
         if let sid = app.socket.sessionId { body["session_id"] = .string(sid) }
         do {
             let result = try await api.runAction(action.id, body: .object(body))
-            for update in result["messages"]?.array ?? [] {
-                guard let id = update["id"]?.string, let content = update["content"]?.string,
-                      messages[id] != nil, messages[id]?.content != content else { continue }
-                messages[id]?.replaceContent(content)
-                try await api.updateMessageContent(id, inChat: chatId, content: content)
+            let returned = result["messages"]?.array ?? []
+            if !returned.isEmpty {
+                let stored = try await api.chat(chatId).chat["history"]?["messages"] ?? .null
+                let changed = Self.actionEdits(stored: stored, returned: returned)
+                if !changed.isEmpty { try await api.saveHistory(chatId, messages: changed, currentId: currentId) }
             }
         } catch {
             messages[message.id]?.error = error.localizedDescription
             app.notify(PluginNotice(kind: "error", text: "\(action.name): \(error.localizedDescription)"))
         }
         await load()
+    }
+
+    /// The stored messages an Action's returned ones change, as Chat.svelte's chatActionHandler saves them: new text
+    /// keeps the old as `originalContent`, and a reply written as output items gets it in its last message item.
+    static func actionEdits(stored: JSONValue, returned: [JSONValue]) -> [String: JSONValue] {
+        var changed: [String: JSONValue] = [:]
+        for update in returned {
+            guard let id = update["id"]?.string, let content = update["content"]?.string,
+                  let original = changed[id] ?? stored[id], original.object != nil else { continue }
+            let shown = original["output"]?.array.map { ChatEdits.outputText($0) }.flatMap { $0.isEmpty ? nil : $0 } ?? original["content"]?.string
+            guard shown != content else { continue }
+            changed[id] = ChatEdits.editedReply(original, content: content)
+        }
+        return changed
     }
 
     // MARK: Rating and editing
@@ -1624,7 +1791,17 @@ final class ChatController: Identifiable {
         if streamingMessageId != id || messages[id]?.done == true {
             finished.insert(id)
             await finishReply(id)
+            return
         }
+        // Still unfinished, and the server runs nothing for the chat (it restarted mid-reply): it ended without a
+        // final save, as the web app concludes when it lists no runs. Waiting would spin until Stop.
+        guard let chatId, let api = app?.api,
+              let runs: JSONValue = try? await api.get("/api/v1/chats/\(chatId)/runs"),
+              runs["run_ids"]?.array?.isEmpty == true,
+              streamingMessageId == id, messages[id]?.done != true, !finished.contains(id), !stopped.contains(id) else { return }
+        messages[id]?.markStopped()
+        finished.insert(id)
+        await finishReply(id)
     }
 
     /// While a reply streams, resyncs it after ~20 s without an event for it.
@@ -1667,8 +1844,15 @@ final class ChatController: Identifiable {
     }
 
     /// Tests: applies a chat as the server returned it.
-    func applyForTesting(_ record: ChatRecord) { apply(record) }
+    func applyForTesting(_ record: ChatRecord, documentSavesBefore: Int? = nil) { apply(record, documentSavesBefore: documentSavesBefore) }
     #endif
+
+    /// Remembers a document edit just saved, for reloads that read the chat before it.
+    func noteDocumentSaved(_ edit: PersonDocumentEdit) {
+        documentSaves += 1
+        savedDocumentEdits.append((documentSaves, edit))
+        if savedDocumentEdits.count > 20 { savedDocumentEdits.removeFirst(savedDocumentEdits.count - 20) }
+    }
 
     // MARK: Socket events
 
@@ -1865,7 +2049,10 @@ final class ChatController: Identifiable {
     func handle(_ envelope: JSONValue) {
         let messageId = envelope["message_id"]?.string
         let eventChatId = envelope["chat_id"]?.string
-        if let messageId, stopped.contains(messageId) { return }
+        // A stopped reply's own text and steps are ignored; what the server says about the chat (title, tags,
+        // follow-ups) still counts, as in the web app.
+        if let messageId, stopped.contains(messageId),
+           !["chat:title", "chat:tags", "chat:message:follow_ups"].contains(envelope["data"]?["type"]?.string ?? "") { return }
         guard belongs(messageId: messageId, chatId: eventChatId), let event = envelope["data"], let type = event["type"]?.string else { return }
         let data = event["data"] ?? .null
         if let messageId, messageId == streamingMessageId || streamingPeers.contains(messageId) { lastStreamEvent = Date() }
@@ -1910,8 +2097,8 @@ final class ChatController: Identifiable {
             if let usage = data["usage"], !usage.isNull { updateContent(id) { $0.usage = usage } }
             if let breakdown = data["contextBreakdown"], !breakdown.isNull { updateContent(id) { $0.contextBreakdown = breakdown } }
             if let error = data["error"], !error.isNull {
-                let text = error["content"]?.string ?? error["message"]?.string ?? error.string ?? "Error"
-                updateContent(id) { $0.error = text }
+                let text = ChatMessage.errorText(error["content"] ?? error)
+                updateContent(id) { $0.error = text.isEmpty ? "Error" : text }
             }
             if let title = data["title"]?.string, !title.isEmpty { self.title = title }
             if data["done"]?.bool == true {
@@ -1931,7 +2118,7 @@ final class ChatController: Identifiable {
         case "chat:message:error":
             if unknownReplyHere { Task { await load() }; return }
             if let id = messageId {
-                messages[id]?.error = data["error"]?["content"]?.string ?? "Error"
+                messages[id]?.error = data["error"].map { ChatMessage.errorText($0["content"] ?? $0) }.flatMap { $0.isEmpty ? nil : $0 } ?? "Error"
                 messages[id]?.markStopped()
                 finished.insert(id)
                 if streamingPeers.contains(id) { endPeer(id) }
@@ -2192,6 +2379,8 @@ extension ChatController {
 /// Which chats have 1Password switched on.
 struct ChatTools: Codable {
     var webSearch: Bool
+    /// Added later: saved switches from before it have none.
+    var imageGeneration: Bool?
     var toolIds: Set<String>
     var toolsOff: Set<String>
     var machineId: String?

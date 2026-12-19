@@ -51,6 +51,9 @@ struct NumericParsingTests {
         #expect(ParameterSettings.value("0.7", integer: false) == .number(0.7))
         #expect(ParameterSettings.value(" 2048 ", integer: true) == .number(2048))
         #expect(ParameterSettings.value("1.6", integer: true) == .number(2))
+        // In a whole-number field a comma groups thousands: "4,096" is 4096 tokens, not 4.
+        #expect(ParameterSettings.value("4,096", integer: true) == .number(4096))
+        #expect(ParameterSettings.value("4 096", integer: true) == .number(4096))
         // Empty means "use the default"; text that isn't a number changes nothing.
         #expect(ParameterSettings.value("", integer: false) == .null)
         #expect(ParameterSettings.value("warm", integer: false) == nil)

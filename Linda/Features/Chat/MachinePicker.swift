@@ -25,8 +25,13 @@ struct MachinePicker: View {
 
     private var label: String {
         if let selected { return selected.displayName }
-        return chat.machineId == nil ? "No machine" : "Unavailable machine"
+        guard let id = chat.machineId else { return "No machine" }
+        return Machine.isDevice(id) ? offlineDeviceName(id) : "Unavailable machine"
     }
+
+    /// A Tether device is only on the server's list while it's connected: one that's gone is offline,
+    /// under the name it had when last seen.
+    private func offlineDeviceName(_ id: String) -> String { app.deviceNames[id] ?? "Your device" }
 
     var body: some View {
         PanelMenu(edge: .above, width: 290, debugName: "machine") {
@@ -74,12 +79,16 @@ struct MachinePicker: View {
             PanelSectionLabel("Your devices")
             ForEach(devices) { machine in machineRow(machine) }
         }
-        if let id = chat.machineId, selected == nil, !app.machines.isEmpty {
+        if let id = chat.machineId, selected == nil, Machine.isDevice(id) {
+            PanelDivider()
+            row(id: id, title: offlineDeviceName(id), detail: "Offline · Open Tether on it to reconnect",
+                icon: "laptopcomputer", status: .offline)
+        } else if let id = chat.machineId, selected == nil, !app.machines.isEmpty {
             PanelDivider()
             row(id: id, title: "Unavailable machine", detail: "No longer on the server", icon: "exclamationmark.triangle")
         }
         if app.machines.isEmpty {
-            Text("No machines on this server. An admin adds them in Open WebUI under Settings › Integrations › Open Terminal.")
+            Text("No machines on this server. An admin adds them in Open WebUI under Settings › Integrations › Open Terminal, or connect a computer with Open WebUI Tether.")
                 .font(look.captionFont).foregroundStyle(Palette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 10).padding(.vertical, 6)
@@ -140,7 +149,10 @@ struct MachinePicker: View {
     }
 
     private func icon(for machine: Machine?) -> String {
-        guard let machine else { return chat.machineId == nil ? "server.rack" : "exclamationmark.triangle" }
+        guard let machine else {
+            guard let id = chat.machineId else { return "server.rack" }
+            return Machine.isDevice(id) ? "laptopcomputer" : "exclamationmark.triangle"
+        }
         return machine.isDevice ? "laptopcomputer" : "server.rack"
     }
 }

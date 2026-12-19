@@ -16,4 +16,12 @@ LINDA_DEFAULT_SERVER =
 // 1Password vault name suggested in Settings › Secrets (Mac only). Empty leaves it blank.
 LINDA_OP_VAULT =
 
+// App icon. Archives (TestFlight, the notarized DMG) get the real icon; every other build
+// (Xcode Run, xcodebuild build, local installs, tests) gets the purple AppIcon-Dev, so a
+// development copy can be told apart from a release one. Archiving runs with ACTION = archive, then install.
+LINDA_APPICON_archive = AppIcon
+LINDA_APPICON_install = AppIcon
+LINDA_APPICON_build = AppIcon-Dev
+LINDA_APPICON_ = AppIcon-Dev
+
 #include? "Local.xcconfig"

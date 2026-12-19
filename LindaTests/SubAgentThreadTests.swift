@@ -61,6 +61,44 @@ struct SubAgentThreadTests {
         #expect(merged.map(\.status) == [.done, .failed, .running, .waiting])
         #expect(merged.filter(\.isActive).map(\.id) == ["s3", "s4"])
     }
+
+    /// Open WebUI marks a `delegate_task` call completed once its arguments are in, before the sub-agent
+    /// starts: without a result the call still works while its reply does, or while its thread runs.
+    @Test func aCallWithoutAResultWorksWhileItsReplyOrThreadDoes() {
+        func state(_ result: String? = nil, item: String? = "completed", live: Bool = true, thread: ChatChild? = nil,
+                   listed: Bool = true) -> SubAgent.CallState {
+            SubAgent.callState(result: result, itemStatus: item, replyLive: live, thread: thread, native: true, threadsListed: listed)
+        }
+        #expect(state(thread: child("s1", "Scan")) == .working)
+        #expect(state(live: false, thread: child("s1", "Scan")) == .working)
+        #expect(state(thread: child("s1", "Scan", "waiting")) == .waiting)
+        // No thread yet, past the server's "Running at once" limit: queued; on servers without threads, working.
+        #expect(state() == .queued)
+        #expect(state(listed: false) == .working)
+        // The reply ended without the call's result.
+        #expect(state(live: false) == .stopped)
+        #expect(state(item: "failed") == .failed)
+        #expect(state(item: "incomplete") == .stopped)
+        #expect(state("Subagent chat: s1\n\nAll good.") == .done)
+        #expect(state("Error: boom\nSubagent chat: s1") == .failed)
+        let dispatched = #"{"status":"dispatched","subagent_chat_id":"s1"}"#
+        #expect(state(dispatched, live: false) == .background)
+        #expect(state(dispatched, live: false, thread: child("s1", "Scan", "done")) == .done)
+    }
+
+    /// Four calls under a limit of two: the server lists two threads, the other two calls are queued.
+    @Test func callsWithoutAThreadYetAreQueued() {
+        let calls = ["1-5", "6-10", "11-15", "16-18"].map { SubAgentThread.Call(callId: $0, title: "Verify \($0)", chatId: nil) }
+        let children = [child("b", "Verify 11-15"), child("a", "Verify 1-5")]
+        let local = SubAgentThread.merged([], children: children)
+        let all = SubAgentThread.queued(local, pending: calls.map { ($0, "qwen") }, calls: calls, children: children)
+        #expect(all.map(\.id) == ["a", "b", "queued:6-10", "queued:16-18"])
+        #expect(all.map(\.status) == [.running, .running, .queued, .queued])
+        #expect(all.allSatisfy { $0.modelId == "qwen" && $0.isActive })
+        #expect(all.map(\.hasChat) == [true, true, false, false])
+        // A server that lists no threads: nothing is made up.
+        #expect(SubAgentThread.queued([], pending: calls.map { ($0, nil) }, calls: calls, children: []).isEmpty)
+    }
 }
 
 /// A second regular chat beside the current one (Open WebUI's split screen), in the sub-agent panel.

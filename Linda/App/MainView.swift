@@ -155,6 +155,14 @@ struct MainView: View {
         #endif
         // Plugins' toasts (`notification` events).
         .overlay(alignment: .top) { NoticeStack().padding(.horizontal, 16) }
+        .alert("Delete chat?", isPresented: Binding(
+            get: { app.deleteAsk != nil }, set: { if !$0 { app.deleteAsk = nil } }
+        ), presenting: app.deleteAsk) { id in
+            Button("Delete", role: .destructive) { Task { await app.delete(id) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { id in
+            Text("This deletes \u{201C}\(app.chatSummary(id)?.title ?? app.loadedController(for: id)?.title ?? "this chat")\u{201D} and its threads. It can't be undone.")
+        }
         .alert("Something went wrong", isPresented: Binding(
             get: { app.lastError != nil }, set: { if !$0 { app.lastError = nil } }
         )) {
@@ -183,7 +191,7 @@ struct MainView: View {
         #if os(macOS)
         // The artifact or source beside the page. Its buttons are real toolbar items
         // (so they click in the title bar); a page wider than its share gives way instead of pushing.
-        PanelSplit(showing: app.hasPanel && !app.panelCollapsed) {
+        PanelSplit(showing: app.hasPanel && !app.panelCollapsed, expanded: app.panelExpanded && app.openDocument != nil) {
             pageDetail.frame(minWidth: 0).clipped()
         } panel: {
             sidePanel.environment(\.inTitleBar, true)
@@ -245,6 +253,8 @@ struct MainView: View {
 /// and it gives way when the window narrows so the page keeps a readable width; it never holds the window open.
 private struct PanelSplit<Page: View, Panel: View>: View {
     let showing: Bool
+    /// The panel takes the whole width, as when the window is too narrow for both.
+    var expanded = false
     @ViewBuilder var page: Page
     @ViewBuilder var panel: Panel
     @AppStorage("panel.width") private var stored: Double = 560
@@ -260,7 +270,7 @@ private struct PanelSplit<Page: View, Panel: View>: View {
             let maxPanel = max(Self.panelMin, total - Self.pageMin)
             let width = min(max(CGFloat(stored), Self.panelMin), maxPanel)
             // Too narrow for both: the panel takes the whole width until the window grows again.
-            let onlyPanel = showing && total < Self.pageMin + Self.panelMin
+            let onlyPanel = showing && (expanded || total < Self.pageMin + Self.panelMin)
             HStack(spacing: 0) {
                 if !onlyPanel {
                     page.frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
@@ -270,11 +280,15 @@ private struct PanelSplit<Page: View, Panel: View>: View {
                     panel
                         .frame(width: onlyPanel ? total : width)
                         .frame(maxHeight: .infinity)
+                        // Whatever the panel holds stays inside it: content wider than the panel (a wide picture)
+                        // must not spill over the page and cover the chat bar.
+                        .clipped()
                         .transition(.move(edge: .trailing))
                 }
             }
         }
         .animation(.snappy(duration: 0.25), value: showing)
+        .animation(.snappy(duration: 0.25), value: expanded)
     }
 
     private func handle(maxPanel: CGFloat) -> some View {
@@ -297,6 +311,18 @@ private struct PanelSplit<Page: View, Panel: View>: View {
                         .onEnded { _ in dragStart = nil })
                     .onTapGesture(count: 2) { stored = 560 }
             }
+    }
+}
+#endif
+
+#if os(macOS)
+/// The window's title while a pane fills it (the chat, which names the window otherwise, is set aside).
+private struct ExpandedPanelTitle: ViewModifier {
+    let active: Bool
+    let title: String
+    let subtitle: String?
+    func body(content: Content) -> some View {
+        if active { content.navigationTitle(title).navigationSubtitle(subtitle ?? "") } else { content }
     }
 }
 #endif
@@ -324,10 +350,13 @@ struct PanelToolbar<Actions: ToolbarContent>: ViewModifier {
         if inTitleBar {
             VStack(spacing: 0) {
                 // Level with the window controls; the pane's buttons are toolbar items above it.
+                // Filling the window, the pane is under the window's own title, which then says what it shows.
                 HStack(spacing: 6) {
-                    Image(systemName: icon).foregroundStyle(Palette.secondaryText)
-                    Text(title).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
-                    if let subtitle { Text(subtitle).font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1) }
+                    if !app.panelExpanded {
+                        Image(systemName: icon).foregroundStyle(Palette.secondaryText)
+                        Text(title).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
+                        if let subtitle { Text(subtitle).font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1) }
+                    }
                     Spacer(minLength: 0)
                 }
                 .padding(.leading, 16)
@@ -350,6 +379,7 @@ struct PanelToolbar<Actions: ToolbarContent>: ViewModifier {
                 }
             }
             .ignoresSafeArea(.container, edges: .top)
+            .modifier(ExpandedPanelTitle(active: app.panelExpanded, title: title, subtitle: subtitle))
         } else {
             content
         }

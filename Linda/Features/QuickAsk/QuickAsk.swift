@@ -199,6 +199,9 @@ final class QuickAsk {
         let chat: ChatController = app.draft
         let folder = UserDefaults.standard.string(forKey: Self.folderKey) ?? ""
         if !folder.isEmpty, app.folders.contains(where: { $0.id == folder }) { chat.newChatFolderId = folder }
+        // The new chat asks Quick Ask's model, with that model's Default Features on.
+        chat.composer.model = model
+        chat.applyModelDefaults(models: [model], composer: chat.composer)
         showMain()
         Task {
             var attachments: [Attachment] = []
@@ -220,7 +223,7 @@ final class QuickAsk {
                 }
                 try? FileManager.default.removeItem(at: image)
             }
-            await chat.send(question, attachments: attachments, model: model, codeInterpreter: false)
+            await chat.send(question, attachments: attachments, model: model, codeInterpreter: chat.composer.codeInterpreter)
         }
     }
 }

@@ -24,9 +24,25 @@ struct ServerConfig: Decodable, Sendable {
     var features: [String: JSONValue]?
     /// Speech settings the server exposes, such as `tts.voice` (its default voice).
     var audio: JSONValue?
+    /// The admin's interface settings, such as `default_interface_settings`.
+    var ui: JSONValue?
+    /// Upload limits: `max_size` (MB) and `max_count`, either missing for no limit.
+    var file: JSONValue?
 
     enum CodingKeys: String, CodingKey {
-        case name, version, features, audio
+        case name, version, features, audio, ui, file
+    }
+
+    /// Why a file of `size` bytes can't be attached beside `attached` others, as the web app's MessageInput says
+    /// it; nil when it can.
+    func uploadRefusal(size: Int?, attached: Int) -> String? {
+        if let count = file?["max_count"]?.double, Double(attached + 1) > count {
+            return "You can only chat with a maximum of \(Int(count)) file(s) at a time."
+        }
+        if let mb = file?["max_size"]?.double, let size, Double(size) > mb * 1024 * 1024 {
+            return "File size should not exceed \(mb.formatted()) MB."
+        }
+        return nil
     }
 
     func feature(_ key: String) -> Bool { features?[key]?.bool ?? false }
@@ -134,7 +150,9 @@ struct Machine: Decodable, Identifiable, Hashable, Sendable {
     }
 
     /// One of the person's own paired devices (Open WebUI's Tether), listed apart from servers.
-    var isDevice: Bool { id.hasPrefix("tether:") }
+    /// Its id is `tether:<connection>`, or `tether:<connection>:<service>` for a terminal added in Tether.
+    var isDevice: Bool { Self.isDevice(id) }
+    static func isDevice(_ id: String) -> Bool { id.hasPrefix("tether:") }
     /// Started on demand, so there's nothing to check until a chat uses it.
     var startsOnDemand: Bool { templateId != nil }
     var displayName: String { name.isEmpty ? id : name }
@@ -146,6 +164,11 @@ enum MachineStatus: Equatable, Sendable {
 }
 
 struct AIModel: Identifiable, Hashable, Sendable {
+    /// Why a picture can't go to these models, as the web app's MessageInput says it: none of them can see.
+    static func imageRefusal(_ models: [AIModel]) -> String? {
+        !models.isEmpty && !models.contains(where: \.vision) ? "Selected model(s) do not support image inputs" : nil
+    }
+
     var id: String
     var name: String
     var ownedBy: String?
@@ -156,6 +179,8 @@ struct AIModel: Identifiable, Hashable, Sendable {
     var filterIds: [String] = []
     /// Switchable filters that start switched on in a new chat (model editor › Default filters).
     var defaultFilterIds: [String] = []
+    /// Features that start on in a new chat with this model (model editor › Default Features).
+    var defaultFeatureIds: [String] = []
     /// Action buttons the model offers under its replies (functions of type action).
     var actions: [ModelAction] = []
     /// A Pipe function's model (or one model of a manifold), served by a function on the server.
@@ -274,9 +299,12 @@ struct ChatFolder: Decodable, Identifiable, Hashable, Sendable {
     /// Whether this person may change it (`write_access`): their own folders, and shared ones they may write.
     /// Servers before shared folders don't send it, and every folder there is the person's own.
     var writeAccess: Bool
+    /// The machine its chats run on (`machine_id`), when it has one: a new chat in it starts there.
+    var machineId: String? = nil
 
     enum CodingKeys: String, CodingKey {
         case id, name
+        case machineId = "machine_id"
         case parentId = "parent_id"
         case isExpanded = "is_expanded"
         case unreadCount = "unread_count"
@@ -318,6 +346,7 @@ struct ChatFolder: Decodable, Identifiable, Hashable, Sendable {
         updatedAt = try c.decodeIfPresent(Int.self, forKey: .updatedAt) ?? 0
         ownerName = try c.decodeIfPresent(String.self, forKey: .ownerName)
         writeAccess = try c.decodeIfPresent(Bool.self, forKey: .writeAccess) ?? true
+        machineId = try c.decodeIfPresent(String.self, forKey: .machineId)
     }
 }
 
@@ -338,7 +367,7 @@ struct ChatRecord: Decodable, Sendable {
     }
 }
 
-struct KnowledgeBase: Decodable, Identifiable, Hashable, Sendable {
+nonisolated struct KnowledgeBase: Decodable, Identifiable, Hashable, Sendable {
     var id: String
     var name: String
     var description: String

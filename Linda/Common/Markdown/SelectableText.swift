@@ -288,6 +288,61 @@ struct SelectableText: View {
         }
         override var acceptsFirstResponder: Bool { true }
         override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric) }
+
+        // MARK: Link hover
+
+        /// The link under the pointer, drawn with the app's hover fill (as buttons and chips have).
+        private var hoveredLink: NSRange?
+        private var hoverArea: NSTrackingArea?
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let hoverArea { removeTrackingArea(hoverArea) }
+            let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                      owner: self, userInfo: nil)
+            addTrackingArea(area)
+            hoverArea = area
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            super.mouseMoved(with: event)
+            setHoveredLink(link(at: convert(event.locationInWindow, from: nil)))
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            super.mouseExited(with: event)
+            setHoveredLink(nil)
+        }
+
+        /// The whole link's range under `point`, or nil off a link (and on a citation pill, which is a picture).
+        func link(at point: CGPoint) -> NSRange? {
+            guard let layout = layoutManager, let container = textContainer, let storage = textStorage, storage.length > 0 else { return nil }
+            let inContainer = CGPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+            var fraction: CGFloat = 0
+            let glyph = layout.glyphIndex(for: inContainer, in: container, fractionOfDistanceThroughGlyph: &fraction)
+            // Past the end of a line the nearest glyph isn't under the pointer.
+            guard layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).contains(inContainer) else { return nil }
+            let index = layout.characterIndexForGlyph(at: glyph)
+            guard index < storage.length, storage.attribute(.attachment, at: index, effectiveRange: nil) == nil else { return nil }
+            var range = NSRange()
+            guard storage.attribute(.link, at: index, longestEffectiveRange: &range, in: NSRange(location: 0, length: storage.length)) != nil
+            else { return nil }
+            return range
+        }
+
+        private func setHoveredLink(_ range: NSRange?) {
+            guard range != hoveredLink, let layout = layoutManager else { return }
+            if let old = hoveredLink, NSMaxRange(old) <= (textStorage?.length ?? 0) {
+                layout.removeTemporaryAttribute(.backgroundColor, forCharacterRange: old)
+            }
+            hoveredLink = range
+            if let range {
+                layout.addTemporaryAttribute(.backgroundColor, value: Self.hoverFill, forCharacterRange: range)
+            }
+        }
+
+        /// Palette.hover: the primary color at 9%.
+        static let hoverFill = NSColor.labelColor.withAlphaComponent(0.09)
     }
     /// A menu item that runs a closure.
     final class MenuAction: NSObject {

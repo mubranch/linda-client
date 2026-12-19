@@ -213,6 +213,18 @@ struct DocumentCommentTests {
         #expect(text.unit(at: range.lowerBound)?.block == 1)
     }
 
+    /// When the text around every occurrence of a short quote has changed, the comment isn't moved to a guess
+    /// among them: it detaches, rather than sitting on a passage nobody commented on.
+    @Test func doesNotGuessBetweenOccurrencesWithNoMatchingSurroundings() {
+        let doc = "Alpha says yes.\n\nBeta says yes."
+        let text = DocCommentText(page: DocumentPage.parse(doc))
+        let anchor = DocCommentAnchor(quote: "says yes", prefix: "Gamma ", suffix: "!")
+        #expect(text.resolve(anchor) == nil)
+        // One occurrence left is still followed, its surroundings reworded.
+        let one = DocCommentText(page: DocumentPage.parse("Alpha says yes."))
+        #expect(one.resolve(anchor) != nil)
+    }
+
     @Test func layoutHighlightsAndDetaches() throws {
         let page = DocumentPage.parse(Self.doc)
         let text = DocCommentText(page: page)

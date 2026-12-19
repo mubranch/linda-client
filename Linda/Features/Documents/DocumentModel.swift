@@ -214,22 +214,24 @@ enum DocumentLibrary {
         return order.compactMap { docs[$0] }.filter { !$0.versions.isEmpty }
     }
 
-    /// A document id as the tool makes it from what the model passed (`_slug`): "Q3 Report" → "q3-report".
-    static func slug(_ id: String) -> String {
-        let folded = id.folding(options: [.diacriticInsensitive, .caseInsensitive], locale: nil).lowercased()
+    /// A document id as the tool makes it from what the model passed (LindaArtifacts.py's `_slug`):
+    /// "Q3 Report" → "q3-report". Decomposed as NFKD, then what isn't ASCII is dropped (not turned into a
+    /// dash), runs of anything but letters and digits become one dash.
+    nonisolated static func slug(_ id: String) -> String {
+        let ascii = String(String.UnicodeScalarView(id.decomposedStringWithCompatibilityMapping.unicodeScalars.filter(\.isASCII))).lowercased()
         var out = ""
         var dash = false
-        for scalar in folded.unicodeScalars {
-            if scalar.isASCII, CharacterSet.alphanumerics.contains(scalar) {
+        for scalar in ascii.unicodeScalars {
+            if ("a"..."z").contains(scalar) || ("0"..."9").contains(scalar) {
                 out.unicodeScalars.append(scalar)
                 dash = false
-            } else if !out.isEmpty, !dash {
+            } else if !dash {
                 out.append("-")
                 dash = true
             }
         }
-        while out.hasSuffix("-") { out.removeLast() }
-        return String(out.prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return String(trimmed.prefix(40)).trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     }
 }
 

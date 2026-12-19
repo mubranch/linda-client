@@ -26,6 +26,15 @@ struct MachinePickerTests {
         #expect(machines[2].displayName == "tether:abc")
     }
 
+    /// Terminals added in Tether are devices too (`tether:<connection>:<service>`), and a device id is
+    /// known as one while it's offline and off the server's list.
+    @Test func tetherIdsAreDevices() {
+        #expect(Machine.isDevice("tether:abc"))
+        #expect(Machine.isDevice("tether:abc:docker"))
+        #expect(!Machine.isDevice("template:c:t"))
+        #expect(!Machine.isDevice("m1"))
+    }
+
     @Test func newChatStartsOnTheLastPick() { keepingLastPick {
         let app = AppModel()
         let first = ChatController(app: app)

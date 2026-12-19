@@ -138,6 +138,7 @@ extension ChatController {
             var merged = server.filter { !known.contains($0.id) } + documentEdits
             if !merged.contains(where: { $0.id == edit.id }) { merged.append(edit) }
             try await api.updateChatFields(chatId, [PersonDocumentEdit.chatKey: .array(merged.map(\.json))])
+            noteDocumentSaved(edit)
             // Kept with any edit added here meanwhile.
             let now = Set(documentEdits.map(\.id))
             documentEdits = server.filter { !now.contains($0.id) } + documentEdits

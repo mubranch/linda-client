@@ -79,6 +79,38 @@ enum SubAgent {
             }
     }
 
+    /// How a sub-agent call is doing, as its card says it.
+    enum CallState: Equatable { case queued, working, waiting, background, done, failed, stopped }
+
+    /// A call's state from its result, the reply it is in and the server's thread for it. A `delegate_task` call
+    /// is marked completed as soon as its arguments are in, before the sub-agent starts, so until its result
+    /// comes the call works while the reply does (or its thread runs). With the server's "Running at once"
+    /// limit reached, a native call has no thread yet: it is queued.
+    static func callState(result: String?, itemStatus: String?, replyLive: Bool, thread: ChatChild?,
+                          native: Bool, threadsListed: Bool) -> CallState {
+        if let result {
+            if result.hasPrefix("Error") || json(.string(result))?["error"] != nil { return .failed }
+            guard json(.string(result))?["status"]?.string == "dispatched" else { return .done }
+            switch thread?.status {
+            case "waiting": return .waiting
+            case "done": return .done
+            default: return .background
+            }
+        }
+        switch itemStatus {
+        case "failed": return .failed
+        case "incomplete", "cancelled": return .stopped
+        default: break
+        }
+        if let thread {
+            if thread.status == "waiting" { return .waiting }
+            if thread.isActive || replyLive { return .working }
+            return .done
+        }
+        guard replyLive else { return .stopped }
+        return native && threadsListed ? .queued : .working
+    }
+
     /// The sub-agent chat id in a `delegate_task` result ("Subagent chat: …" or the background JSON).
     static func chatId(in result: String) -> String? {
         if let id = json(.string(result))?["subagent_chat_id"]?.string { return id }
@@ -91,6 +123,8 @@ enum SubAgent {
 struct SubAgentCallView: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
+    /// The reply the call is in is still being written.
+    @Environment(\.replyLive) private var replyLive
     let item: JSONValue
     let result: String?
     let replyModel: String?
@@ -98,12 +132,14 @@ struct SubAgentCallView: View {
 
     private var source: SubAgent.Source { SubAgent.source(of: item["name"]?.string ?? "") ?? .native }
     private var tasks: [SubAgent.Task] { SubAgent.tasks(item) }
-    private var running: Bool { result == nil && item["status"]?.string != "completed" }
-    private var background: Bool { result.flatMap { SubAgent.json(.string($0)) }?["status"]?.string == "dispatched" }
-    private var failed: Bool {
-        guard let result else { return false }
-        return result.hasPrefix("Error") || SubAgent.json(.string(result))?["error"] != nil
+    private var state: SubAgent.CallState {
+        let thread = chatId.flatMap { id in parent?.children.first { $0.id == id } }
+        return SubAgent.callState(result: result, itemStatus: item["status"]?.string, replyLive: replyLive, thread: thread,
+                                  native: source == .native, threadsListed: parent?.children.contains(where: \.isSubAgent) == true)
     }
+    /// Dispatched to run on its own: its report comes later, in a message of its own.
+    private var background: Bool { result.flatMap { SubAgent.json(.string($0)) }?["status"]?.string == "dispatched" }
+    private var failed: Bool { state == .failed }
 
     /// The chat the call is in.
     private var parent: ChatController? { app.currentChatId.flatMap { app.loadedController(for: $0) } }
@@ -113,11 +149,6 @@ struct SubAgentCallView: View {
     private var chatId: String? {
         guard source == .native else { return nil }
         return parent?.subAgentChatId(for: item, result: result) ?? result.flatMap(SubAgent.chatId)
-    }
-
-    /// It asked the person something in its thread and waits for the answer.
-    private var waiting: Bool {
-        running && chatId.map { id in parent?.children.contains { $0.id == id && $0.status == "waiting" } == true } == true
     }
 
     private var modelId: String? { SubAgent.json(item["arguments"])?["model_id"]?.string }
@@ -132,11 +163,15 @@ struct SubAgentCallView: View {
     }
 
     private var status: String {
-        if waiting { return "Waiting for you" }
-        if running { return "Working" }
-        if failed { return "Failed" }
-        if background { return "Running in background" }
-        return "Done"
+        switch state {
+        case .queued: "Queued"
+        case .working: "Working"
+        case .waiting: "Waiting for you"
+        case .background: "Running in background"
+        case .done: "Done"
+        case .failed: "Failed"
+        case .stopped: "Stopped"
+        }
     }
 
     private var report: String? {
@@ -165,7 +200,7 @@ struct SubAgentCallView: View {
                             Text("Sub-agent · \(modelLabel)").font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1)
                         }
                         Spacer(minLength: 8)
-                        if running { ProgressView().controlSize(.small) }
+                        if state == .working || state == .waiting { ProgressView().controlSize(.small) }
                         Text(status).font(look.captionFont)
                             .foregroundStyle(failed ? Color.red : Palette.secondaryText)
                         if chatId == nil { chevron }
@@ -198,7 +233,7 @@ struct SubAgentCallView: View {
                         section(failed ? "Error" : "Report") {
                             MarkdownText(report).font(look.labelFont)
                         }
-                    } else if background {
+                    } else if state == .background {
                         Text("Its report arrives in this chat when it finishes.")
                             .font(look.labelFont).foregroundStyle(Palette.secondaryText)
                     }

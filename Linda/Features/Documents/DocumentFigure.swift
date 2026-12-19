@@ -227,13 +227,16 @@ struct DocRemoteImage: View {
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
-                    .frame(width: width)
+                    // At most this wide, and narrower when the page is (a panel narrower than the text column):
+                    // a fixed width would hold the page open and push it past the panel's edge.
+                    .frame(maxWidth: width)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .accessibilityLabel(alt.isEmpty ? "Image" : alt)
             } else {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(style.surface)
-                    .frame(width: maxWidth, height: min(maxWidth * 0.56, 320))
+                    .frame(maxWidth: maxWidth)
+                    .frame(height: min(maxWidth * 0.56, 320))
                     .overlay {
                         if failed {
                             VStack(spacing: 6) {

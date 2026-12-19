@@ -161,6 +161,28 @@ struct ConversationFeatureTests {
         #expect(feedback["snapshot"] == ["chat": ["id": "c"]])
     }
 
+    /// A reply whose thinking and tool calls are written in its text keeps them when its words are edited, as the
+    /// web's editor puts them back; Linda saved only the edited words and the steps were gone.
+    @Test func editingAReplyKeepsItsInlineSteps() {
+        let thought = "<details type=\"reasoning\" done=\"true\"><summary>Thought</summary>\n> hmm\n</details>"
+        let call = "<details type=\"tool_calls\" done=\"true\" id=\"t\" name=\"search\"><summary>Tool</summary>\n</details>"
+        let reply: JSONValue = ["id": "r", "content": .string(thought + "\nHello " + call + "\nWorld")]
+        let edited = ChatEdits.editedReply(reply, content: "Hi")
+        let content = edited["content"]?.string ?? ""
+        #expect(content.contains(thought))
+        #expect(content.contains(call))
+        #expect(content.hasSuffix("Hi"))
+        #expect(!content.contains("Hello"))
+        #expect(ChatMessage(json: edited)?.text == "Hi")
+        // Save As Copy keeps them too, and so does a reply that opens with a raw <think>.
+        let copy = ChatEdits.replyCopy(reply, id: "r2", content: "Hi")
+        #expect(copy["content"]?.string?.contains(thought) == true)
+        let raw: JSONValue = ["id": "r", "content": "<think>pondering</think>\nHello"]
+        let rawEdited = ChatEdits.editedReply(raw, content: "Hi")
+        #expect(rawEdited["content"]?.string?.hasPrefix("<think>pondering</think>") == true)
+        #expect(ChatMessage(json: rawEdited)?.text == "Hi")
+    }
+
     @Test func editsKeepTheOriginalAndCopiesAreNew() {
         let plain: JSONValue = ["id": "r", "parentId": "u", "content": "Old", "annotation": ["rating": 1], "feedbackId": "f"]
         let edited = ChatEdits.editedReply(plain, content: "New")
@@ -226,5 +248,28 @@ struct ConversationFeatureTests {
         #expect(chat.messages["u"]?.contextSummary == "Earlier: hello")
         chat.handle(envelope("chat:message:favorite", ["favorite": true]))
         #expect(chat.messages["r"]?.favorite == true)
+    }
+
+    /// A provider's error, which the server saves as an object, shows its message, as the web's Error.svelte reads it.
+    @Test func aProvidersErrorObjectShowsItsMessage() {
+        let saved: JSONValue = ["id": "r1", "role": "assistant", "content": "", "done": true,
+                                "error": ["content": ["error": ["message": "rate limited", "code": 429]]]]
+        #expect(ChatMessage(json: saved)?.error == "rate limited")
+        #expect(ChatMessage.errorText(["detail": "Model not found"]) == "Model not found")
+        #expect(ChatMessage.errorText(["message": "Bad key"]) == "Bad key")
+        #expect(ChatMessage.errorText("Plain") == "Plain")
+        #expect(ChatMessage.errorText(["code": 500]) == #"{"code":500}"#)
+    }
+
+    /// A hidden last status hides the status line, as the web's StatusHistory does, rather than showing the one before.
+    @Test func aHiddenLastStatusClearsTheLine() {
+        var reply = ChatMessage(id: "r", parentId: "u", role: "assistant", content: "", done: false)
+        reply.statusHistory = [["description": "Generating image…", "done": false],
+                               ["description": "", "done": true, "hidden": true]]
+        #expect(reply.liveStatusLine == nil)
+        reply.statusHistory = [["description": "Searched 5 sites", "done": true],
+                               ["description": "Generating image…", "done": true, "hidden": true]]
+        reply.done = true
+        #expect(reply.statusLine == nil)
     }
 }

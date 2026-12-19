@@ -434,8 +434,8 @@ struct MessageRow: View {
                     .padding(.top, 6)
                     .transition(.opacity)
             }
-            if message.done, isLatest, !message.followUps.isEmpty, !chat.isStreaming {
-                FollowUpsView(followUps: message.followUps) { sendPrompt($0) }
+            if message.done, isLatest || app.userSettings.keepFollowUpPrompts, !message.followUps.isEmpty, !chat.isStreaming {
+                FollowUpsView(followUps: message.followUps) { followUp($0) }
                     .padding(.top, 4)
             }
         }
@@ -684,6 +684,18 @@ struct MessageRow: View {
             let text = composer.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !text.isEmpty { embedPrompt = text }
         }
+    }
+
+    /// A follow-up's click, as the web's: into the message field (Insert Follow-Up Prompt), or sent after this
+    /// reply, a branch from it when it isn't the latest.
+    private func followUp(_ text: String) {
+        if app.userSettings.insertFollowUpPrompt {
+            composer.text = text
+            return
+        }
+        if isLatest { return sendPrompt(text) }
+        Task { await chat.send(text, attachments: [], model: composer.model, also: composer.also,
+                               codeInterpreter: composer.codeInterpreter, after: message.id) }
     }
 
     private func sendPrompt(_ text: String) {
