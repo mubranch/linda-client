@@ -13,7 +13,7 @@ enum DocumentTool {
     static let id = "linda_documents"
     static let name = "Linda Artifacts"
     /// Bumped whenever the tool's source changes, so servers with an older copy are updated.
-    static let revision = 12
+    static let revision = 13
 
     /// The functions that make a new version (a card in the reply, a version in the panel).
     enum Operation: String, Sendable, CaseIterable {

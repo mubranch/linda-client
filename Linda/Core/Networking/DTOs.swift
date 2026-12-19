@@ -18,6 +18,33 @@ struct SessionUser: Codable, Hashable, Sendable {
     }
 }
 
+/// A second sign-in step Open WebUI asks for when the admin requires an authenticator (`next_step`).
+struct MFAChallenge: Hashable, Sendable {
+    enum Kind: String, Sendable { case enroll, verify, recover }
+    var kind: Kind
+    var token: String
+}
+
+/// What a sign-in answers with: a session, an authenticator step first, or an account still waiting
+/// for an admin (0.14 answers `next_step: pending` instead of a session with the pending role).
+enum SignInStep: Hashable, Sendable {
+    case session(SessionUser)
+    case challenge(MFAChallenge)
+    case pending
+
+    init(_ answer: JSONValue) throws {
+        if answer["next_step"]?.string == "pending" { self = .pending; return }
+        if let token = answer["challenge_token"]?.string {
+            guard let kind = answer["next_step"]?.string.flatMap(MFAChallenge.Kind.init) else {
+                throw APIError(status: 0, message: "This server asks for a sign-in step Linda doesn't know. Update Linda.")
+            }
+            self = .challenge(MFAChallenge(kind: kind, token: token))
+            return
+        }
+        self = .session(try JSONDecoder().decode(SessionUser.self, from: JSONEncoder().encode(answer)))
+    }
+}
+
 struct ServerConfig: Decodable, Sendable {
     var name: String?
     var version: String?
@@ -29,9 +56,32 @@ struct ServerConfig: Decodable, Sendable {
     /// Upload limits: `max_size` (MB) and `max_count`, either missing for no limit.
     var file: JSONValue?
 
+    /// Single sign-on: `providers` maps each provider's id to its name (`{"oidc": "Okta"}`).
+    var oauth: JSONValue?
+
     enum CodingKeys: String, CodingKey {
-        case name, version, features, audio, ui, file
+        case name, version, features, audio, ui, file, oauth
     }
+
+    /// The single sign-on providers the sign-in page offers, by name.
+    var ssoProviders: [(id: String, name: String)] {
+        (oauth?["providers"]?.object ?? [:]).map { (id: $0.key, name: Self.providerName($0.key, $0.value.string)) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// The well-known providers by their own names, as the web app's buttons say; others by the admin's name.
+    static func providerName(_ id: String, _ name: String?) -> String {
+        switch id {
+        case "google": "Google"
+        case "microsoft": "Microsoft"
+        case "github": "GitHub"
+        case "feishu": "Feishu"
+        default: (name?.isEmpty == false && name != id) ? name! : "SSO"
+        }
+    }
+
+    /// Whether the sign-in page shows the email and password form (older servers don't say: they do).
+    var loginFormEnabled: Bool { features?["enable_login_form"]?.bool ?? true }
 
     /// Why a file of `size` bytes can't be attached beside `attached` others, as the web app's MessageInput says
     /// it; nil when it can.

@@ -275,8 +275,39 @@ final class APIClient: Sendable {
         _ = try await workspace("DELETE", path, denied: "Your account can't delete this prompt.")
     }
 
-    func signIn(email: String, password: String) async throws -> SessionUser {
-        try await post("/api/v1/auths/signin", body: ["email": .string(email), "password": .string(password)])
+    /// Signs in with an email and password, or with LDAP (`/auths/ldap`, the directory user name in place
+    /// of the email). Open WebUI answers with a session, or with the step that comes before one.
+    func signIn(email: String, password: String, ldap: Bool = false) async throws -> SignInStep {
+        let answer: JSONValue = ldap
+            ? try await post("/api/v1/auths/ldap", body: ["user": .string(email), "password": .string(password)])
+            : try await post("/api/v1/auths/signin", body: ["email": .string(email), "password": .string(password)])
+        return try SignInStep(answer)
+    }
+
+    /// The key and QR code to set an authenticator up with, for an `enroll` challenge.
+    func mfaSetup(_ challenge: MFAChallenge) async throws -> String {
+        let answer: JSONValue = try await post("/api/v1/auths/mfa/enroll/start", body: ["challenge_token": .string(challenge.token)])
+        guard let key = answer["manual_key"]?.string else { throw APIError(status: 0, message: "The server did not return a setup key.") }
+        return key
+    }
+
+    /// Answers a challenge with a code: the authenticator's (or a recovery code) for `verify` and `enroll`,
+    /// the operator's recovery token for `recover` (whose answer is the next challenge). Enrolling also
+    /// answers with the recovery codes to keep.
+    func mfaAnswer(_ challenge: MFAChallenge, code: String, recovery: Bool = false) async throws -> (step: SignInStep, recoveryCodes: [String]) {
+        var body: [String: JSONValue] = ["challenge_token": .string(challenge.token)]
+        let path: String
+        switch challenge.kind {
+        case .recover:
+            path = "recover"
+            body["reset_token"] = .string(code)
+        case .enroll, .verify:
+            path = challenge.kind == .enroll ? "enroll/confirm" : "verify"
+            body["code"] = .string(code)
+            body["recovery"] = .bool(recovery)
+        }
+        let answer: JSONValue = try await post("/api/v1/auths/mfa/" + path, body: .object(body))
+        return (try SignInStep(answer), answer["recovery_codes"]?.array?.compactMap(\.string) ?? [])
     }
 
     func sessionUser() async throws -> SessionUser { try await get("/api/v1/auths/") }

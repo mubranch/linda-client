@@ -233,7 +233,7 @@ struct ArtifactToolTests {
     @Test func toolRevisionAndInstructions() {
         let instructions = DocumentTool.instructions(canEdit: true)
         #expect(instructions.contains("```latex") && instructions.contains("```csv"))
-        #expect(DocumentTool.revision == 12)
+        #expect(DocumentTool.revision == 13)
         // The revision rides in the front matter, which Open WebUI keeps as the tool's manifest.
         #expect((DocumentTool.source ?? "").contains("revision: \(DocumentTool.revision)\n"))
     }

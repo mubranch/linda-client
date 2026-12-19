@@ -19,6 +19,22 @@ final class AppModel {
         status == 401 ? (.signedOut, true) : (.offline, false)
     }
 
+    /// What to say when the server refuses an API key as a sign-in, nil for any other failure. Open WebUI
+    /// 0.14 answers the session check with 403 "A human session is required." for a key, and its socket
+    /// takes only a session's token, so a key can't sign a person in there.
+    static func apiKeyRefusal(status: Int?, message: String?) -> String? {
+        guard status == 403, message?.localizedCaseInsensitiveContains("human session") == true else { return nil }
+        return "This server doesn't take an API key as a sign-in (Open WebUI 0.14 and later need your own session). Sign in with your account instead."
+    }
+
+    /// The setting that keeps this device signed out of a server whose session it still shares.
+    static func signedOutKey(_ url: URL) -> String { "signedOut." + url.absoluteString }
+
+    /// How Log out ends the session. One shared through iCloud Keychain is the other devices' too, so
+    /// this device only leaves it (the token stays, and the server isn't told, which would revoke it for
+    /// all of them); a session that's this device's alone is deleted and revoked. Everywhere always is.
+    static func signOutKeepsSession(shared: Bool, everywhere: Bool) -> Bool { shared && !everywhere }
+
     /// Whether the Keychain's session is another one than the one the server rejected: the sign-in is shared
     /// with the person's other devices through iCloud Keychain, so a newer one saved there (another device
     /// signed in again) stays, and is used, instead of being deleted with the rejected one.
@@ -402,6 +418,16 @@ final class AppModel {
         launching = true
         defer { launching = false }
         guard let url = serverURL else { phase = .signedOut; return }
+        #if DEBUG
+        // LINDA_SIGNIN: the sign-in page, without touching the saved session (=verify, enroll or recover
+        // opens it at that authenticator step).
+        if ProcessInfo.processInfo.environment["LINDA_SIGNIN"] != nil { phase = .signedOut; return }
+        #endif
+        // Logged out here while the session stays for the person's other devices: back to the sign-in page.
+        if UserDefaults.standard.bool(forKey: Self.signedOutKey(url)), Keychain.load(account: url.absoluteString) != nil {
+            phase = .signedOut
+            return
+        }
         guard let token = Keychain.load(account: url.absoluteString) else {
             // No session: sign in with the API key from the vault, when one is set up.
             guard !secrets.openWebUIKeyRef.isEmpty else { phase = .signedOut; return }
@@ -422,8 +448,14 @@ final class AppModel {
                 user.token = key
                 await signedIn(api: api, user: user)
             } catch {
+                let failure = error as? APIError
+                if let refusal = Self.apiKeyRefusal(status: failure?.status, message: failure?.message) {
+                    lastError = refusal
+                    phase = .signedOut
+                    return
+                }
                 // As with a saved session: only a rejected key signs out; no network is Offline, to retry.
-                phase = Self.launchFailure(status: (error as? APIError)?.status).phase
+                phase = Self.launchFailure(status: failure?.status).phase
             }
             return
         }
@@ -448,17 +480,50 @@ final class AppModel {
         await start()
     }
 
-    func signIn(email: String, password: String) async throws {
+    static let pendingMessage = "Your account is waiting for an administrator to approve it."
+
+    /// Signs in with an email and password (or an LDAP user name). Returns the authenticator step the
+    /// server asks for first, when it does; nil once signed in.
+    func signIn(email: String, password: String, ldap: Bool = false) async throws -> MFAChallenge? {
         guard let url = serverURL else { throw APIError(status: 0, message: "Enter a valid server address.") }
-        let user = try await APIClient(baseURL: url, token: nil).signIn(email: email, password: password)
-        guard let token = user.token else { throw APIError(status: 0, message: "The server did not return a session.") }
-        if user.role == "pending" {
-            throw APIError(status: 403, message: "Your account is waiting for an administrator to approve it.")
+        let step = try await APIClient(baseURL: url, token: nil).signIn(email: email, password: password, ldap: ldap)
+        return try await finishSignIn(step, server: url)
+    }
+
+    /// Answers an authenticator step. Returns the next step (after an operator's recovery token) and the
+    /// recovery codes a new enrollment gives; with codes and no step, call `finishSignIn` once they're saved.
+    func answer(_ challenge: MFAChallenge, code: String, recovery: Bool) async throws -> (next: MFAChallenge?, recoveryCodes: [String], session: SessionUser?) {
+        guard let url = serverURL else { throw APIError(status: 0, message: "Enter a valid server address.") }
+        let answer = try await APIClient(baseURL: url, token: nil).mfaAnswer(challenge, code: code, recovery: recovery)
+        // A new enrollment: the session waits until the person has seen the recovery codes.
+        if case .session(let user) = answer.step, !answer.recoveryCodes.isEmpty { return (nil, answer.recoveryCodes, user) }
+        return (try await finishSignIn(answer.step, server: url), [], nil)
+    }
+
+    /// Signs in with a session token the server gave another way (single sign-on's cookie).
+    func signIn(token: String) async throws {
+        guard let url = serverURL else { throw APIError(status: 0, message: "Enter a valid server address.") }
+        var user = try await APIClient(baseURL: url, token: token).sessionUser()
+        user.token = token
+        _ = try await finishSignIn(.session(user), server: url)
+    }
+
+    @discardableResult
+    func finishSignIn(_ step: SignInStep, server url: URL? = nil) async throws -> MFAChallenge? {
+        guard let url = url ?? serverURL else { throw APIError(status: 0, message: "Enter a valid server address.") }
+        switch step {
+        case .challenge(let challenge): return challenge
+        case .pending: throw APIError(status: 403, message: Self.pendingMessage)
+        case .session(let user):
+            guard let token = user.token else { throw APIError(status: 0, message: "The server did not return a session.") }
+            if user.role == "pending" { throw APIError(status: 403, message: Self.pendingMessage) }
+            if !Keychain.save(token, account: url.absoluteString) {
+                print("Linda: couldn't save the session to the Keychain; it will last until Linda quits")
+            }
+            UserDefaults.standard.removeObject(forKey: Self.signedOutKey(url))
+            await signedIn(api: APIClient(baseURL: url, token: token), user: user)
+            return nil
         }
-        if !Keychain.save(token, account: url.absoluteString) {
-            print("Linda: couldn't save the session to the Keychain; it will last until Linda quits")
-        }
-        await signedIn(api: APIClient(baseURL: url, token: token), user: user)
     }
 
     /// Signs in with an Open WebUI API key, or an op:// reference to one. The key isn't stored: it's looked up each launch.
@@ -466,9 +531,15 @@ final class AppModel {
         guard let url = serverURL else { throw APIError(status: 0, message: "Enter a valid server address.") }
         let key = try await secrets.resolve(apiKey)
         let api = APIClient(baseURL: url, token: key)
-        var user = try await api.sessionUser()
-        user.token = key
-        await signedIn(api: api, user: user)
+        do {
+            var user = try await api.sessionUser()
+            user.token = key
+            // Signed in here again: a session logged out of on this device no longer keeps it on the sign-in page.
+            UserDefaults.standard.removeObject(forKey: Self.signedOutKey(url))
+            await signedIn(api: api, user: user)
+        } catch let error as APIError {
+            throw Self.apiKeyRefusal(status: error.status, message: error.message).map { APIError(status: 403, message: $0) } ?? error
+        }
     }
 
     private func signedIn(api: APIClient, user: SessionUser) async {
@@ -513,9 +584,24 @@ final class AppModel {
         user = fresh
     }
 
-    /// Signs out at once: local state goes first, then the server is told without waiting for it.
-    func signOut() async {
+    /// Whether this server's session is shared with the person's other devices through iCloud Keychain.
+    var sessionIsShared: Bool {
+        guard let url = api?.baseURL ?? serverURL else { return false }
+        return Keychain.isSynced(account: url.absoluteString)
+    }
+
+    /// Logs out at once: local state goes first, then the server is told without waiting for it. A session
+    /// shared through iCloud Keychain stays for the other devices (deleting its token, or telling the
+    /// server, which revokes it, signed them all out); `everywhere` ends it for all of them.
+    func signOut(everywhere: Bool = false) async {
         let old = api
+        guard let url = old?.baseURL ?? serverURL else { signOutLocally(); return }
+        if Self.signOutKeepsSession(shared: Keychain.isSynced(account: url.absoluteString), everywhere: everywhere) {
+            UserDefaults.standard.set(true, forKey: Self.signedOutKey(url))
+            signOutLocally(deletingSession: false)
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: Self.signedOutKey(url))
         signOutLocally()
         if let old { Task { await old.signOut() } }
     }
@@ -1023,7 +1109,7 @@ final class AppModel {
         guard let api, var fresh = try? await api.sessionUser(), self.api === api else { return }
         guard fresh.role == "user" || fresh.role == "admin" else {
             signOutLocally(deletingSession: false)
-            lastError = "Your account is waiting for an administrator to approve it."
+            lastError = Self.pendingMessage
             phase = .signedOut
             return
         }

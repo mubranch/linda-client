@@ -80,9 +80,17 @@ struct AccountSettings: View {
                 }
             }
             SettingsGroup {
-                SettingRow("Log out", detail: "Sign out of this server on this device.") {
+                SettingRow("Log out", detail: app.sessionIsShared
+                           ? "Sign out of this server on this device. Your other devices stay signed in."
+                           : "Sign out of this server on this device.") {
                     Button("Log out", role: .destructive) { Task { await app.signOut() } }
                         .buttonStyle(SettingButtonStyle())
+                }
+                if app.sessionIsShared {
+                    SettingRow("Log out everywhere", detail: "End this session on every device that shares it through iCloud Keychain.") {
+                        Button("Log out everywhere", role: .destructive) { Task { await app.signOut(everywhere: true) } }
+                            .buttonStyle(SettingButtonStyle())
+                    }
                 }
             }
         }

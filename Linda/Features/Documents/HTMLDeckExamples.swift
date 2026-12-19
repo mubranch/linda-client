@@ -15,7 +15,14 @@ nonisolated enum HTMLDeckExamples {
     grid-4 split center middle between grow full gap-sm gap-lg mt-auto display headline title subtitle lead eyebrow \
     muted accent card card-outline card-accent pill stat stat-value stat-label icon bar-accent divider dot quote cite \
     cover scrim invert accent-bg`). No scripts, no external fonts or CSS; images are `<img src="https://…">` or the \
-    server's file URLs. Inline SVG is fine for icons and diagrams. Keep text real text (not images) so it stays editable.
+    server's file URLs. Inline SVG is fine for icons and diagrams. Keep text real text (not images) so it stays editable. \
+    Restyle the theme's look as you like (colors, borders, corners, type), but keep every slide's content inside its \
+    1280×720 frame: `--pad` is only the slide's outer margin, so never use it for padding inside a slide (pad cards and \
+    panels 24–40px); if you restyle a theme class such as `.card`, change its look, not its padding or size; for \
+    columns use `grid-2` … `grid-5`, or `repeat(n, minmax(0, 1fr))` in your own grids, never plain `1fr`, which lets \
+    wide content push columns past the slide; with three or more cards in a row keep their headings at `--text-lg` or \
+    smaller and their text to a short sentence; and don't place text over other content with absolute positioning \
+    unless the slide has room for both.
     """
 
     /// A short deck for the model's instructions: a title slide, a slide of numbers and a two-column slide.
@@ -183,7 +190,7 @@ nonisolated enum HTMLDeckExamples {
       .node .what { color: var(--muted); font-size: var(--text-xs); margin-top: 4px; }
       .node.key { border-color: var(--accent); background: var(--accent-soft); }
       .arrow { color: var(--accent); font-size: 34px; font-weight: 300; text-align: center; }
-      .lane { display: grid; grid-template-columns: 1fr 64px 1fr 64px 1fr; align-items: center; }
+      .lane { display: grid; grid-template-columns: minmax(0, 1fr) 64px minmax(0, 1fr) 64px minmax(0, 1fr); align-items: center; }
       .label { font-size: var(--text-xs); color: var(--muted); letter-spacing: 0.08em; text-transform: uppercase; }
       .kw { color: var(--accent); }
       .str { color: var(--accent2); }

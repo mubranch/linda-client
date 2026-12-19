@@ -795,7 +795,8 @@ private struct SecretsSettings: View {
             let user = try await APIClient(baseURL: url, token: key).sessionUser()
             keyCheck = "Works: signs in as \(user.name)."
         } catch {
-            keyCheck = error.localizedDescription
+            let failure = error as? APIError
+            keyCheck = AppModel.apiKeyRefusal(status: failure?.status, message: failure?.message) ?? error.localizedDescription
         }
     }
 }
