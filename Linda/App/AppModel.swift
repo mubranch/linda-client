@@ -278,12 +278,18 @@ final class AppModel {
     let look = Look()
 
     // Preferences
+    /// The model new chats start with: the person's default on the server, else the server's Default Models
+    /// (refreshAll). Kept on this device too, so the first window after launch has it before the server answers.
     var selectedModelId: String {
-        didSet { if !standingIn { UserDefaults.standard.set(selectedModelId, forKey: "defaultModel") } }
+        didSet { UserDefaults.standard.set(selectedModelId, forKey: "defaultModel") }
     }
-    /// Set while a model stands in for a default the server doesn't list right now (its connection down), so
-    /// the saved default isn't replaced and comes back with it.
-    @ObservationIgnored private var standingIn = false
+
+    /// Use as default for new chats: saved in the person's Open WebUI settings (`models`), as the web app's
+    /// Set as default does, so every device and the web app start new chats with it.
+    func setDefaultModel(_ id: String) {
+        selectedModelId = id
+        userSettings.set("models", .array([.string(id)]))
+    }
     var codeInterpreterDefault: Bool {
         didSet { UserDefaults.standard.set(codeInterpreterDefault, forKey: "codeInterpreterDefault") }
     }
@@ -683,15 +689,12 @@ final class AppModel {
             for m in self.models { print("LINDA model \(m.id) | \(m.name) | vision=\(m.vision) explicit=\(m.visionExplicit) ctx=\(m.contextWindow.map(String.init) ?? "-")") }
         }
         #endif
-        let saved = UserDefaults.standard.string(forKey: "defaultModel")
-        if let saved, saved != selectedModelId, self.models.contains(where: { $0.id == saved }) {
-            standingIn = true
-            selectedModelId = saved
-            standingIn = false
-        } else if !self.models.contains(where: { $0.id == selectedModelId }), let first = self.models.first {
-            standingIn = true
-            selectedModelId = first.id
-            standingIn = false
+        // The person's default from the server (theirs, else the admin's), not a pick kept on this device:
+        // Linda used to keep "Use as default" here only, and fell back to the first model in the list.
+        let personal = userSettings.ui["models"]?.array?.compactMap(\.string) ?? []
+        if let pick = ServerConfig.defaultModel(personal: personal, server: loadedConfig?.defaultModels,
+                                                available: self.models.map(\.id)), pick != selectedModelId {
+            selectedModelId = pick
         }
         await reloadChats()
         await reloadKnowledge()

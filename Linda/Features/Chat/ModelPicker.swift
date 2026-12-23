@@ -118,7 +118,7 @@ struct ModelPicker: View {
             }
             if !inForm {
                 MenuDivider()
-                Button("Use as default for new chats", systemImage: "star") { app.selectedModelId = selection }
+                Button("Use as default for new chats", systemImage: "star") { app.setDefaultModel(selection) }
                     .disabled(selection == app.selectedModelId)
             }
         } label: { label() }

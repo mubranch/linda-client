@@ -400,7 +400,7 @@ private struct GeneralSettings: View {
         SettingsPage {
             SettingsGroup("Chats") {
                 SettingRow("Default model", detail: "Used for new chats.") {
-                    ModelPicker(selection: $app.selectedModelId, inForm: true)
+                    ModelPicker(selection: Binding(get: { app.selectedModelId }, set: { app.setDefaultModel($0) }), inForm: true)
                 }
                 #if os(macOS)
                 SettingRow("Send with Return", detail: "Press Shift-Return for a new line.") {

@@ -80,11 +80,6 @@ struct ChatBar: View {
     var placeholder = "Reply"
     var onVoice: () -> Void
 
-    #if DEBUG
-    @State private var showingTools = ProcessInfo.processInfo.environment["LINDA_TOOLS"] != nil
-    #else
-    @State private var showingTools = false
-    #endif
     @State private var importing = false
     @State private var valvesTarget: ValvesTarget?
     @State private var recorder = AudioRecorder()
@@ -112,7 +107,6 @@ struct ChatBar: View {
                         .lineLimit(style == .inline ? 1...6 : 2...6)
                     if style == .inline {
                         micButton
-                        toolsButton
                         sendButtons
                     }
                 }
@@ -121,7 +115,6 @@ struct ChatBar: View {
                         addMenu
                         Spacer()
                         micButton
-                        toolsButton
                         sendButtons
                     }
                 }
@@ -324,8 +317,10 @@ struct ChatBar: View {
         }
     }
 
+    /// Everything the chat can add or switch on, in one menu as in Open WebUI's +: files and knowledge, then
+    /// Tools and Skills, then the switches (image generation, web search, code interpreter, 1Password).
     var addMenu: some View {
-        PanelMenu(edge: .above, debugName: "add") {
+        PanelMenu(edge: .above, width: 330, debugName: "add") {
             Button { importing = true } label: {
                 Label {
                     HStack {
@@ -345,6 +340,12 @@ struct ChatBar: View {
                         Button(base.name) { attach(base) }
                     }
                 }
+            }
+            MenuDivider()
+            let toolsOn = chat.activeToolIds(models: [state.model] + state.also).count + chat.activeFilterIds(models: [state.model] + state.also).count
+            PanelSubmenu("Tools", systemImage: "wrench.and.screwdriver", detail: toolsOn > 0 ? "\(toolsOn) on" : nil,
+                         testID: "add.tools") {
+                toolRows
             }
             // Always shown, so there's a way to Workspace › Skills even before there are any.
             let on = chat.skillIds.intersection(app.skills.map(\.id)).count
@@ -372,18 +373,22 @@ struct ChatBar: View {
                 MenuDivider()
                 Button("Manage Skills…", systemImage: "slider.horizontal.3") { app.openWorkspace(.skills) }
             }
+            MenuDivider()
+            switchRows
         } label: {
             Image(systemName: "plus")
                 .iconStyle()
         }
-        // Asked for before the menu opens, so the Skills submenu has them.
+        // Asked for before the menu opens, so the Skills and Tools submenus have them.
         .task { await app.loadSkillsIfStale() }
+        .task { if app.tools.isEmpty && app.machines.isEmpty { await app.reloadTools() } }
+        .sheet(item: $valvesTarget) { ValvesSheet(target: $0) }
         .menuStyle(.button)
         .buttonStyle(ChatBarButtonStyle())
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("Add files and more")
-        .accessibilityLabel("Add files or knowledge")
+        .help(activeToolCount > 0 ? "Add files, tools and more (\(activeToolCount) on)" : "Add files, tools and more")
+        .accessibilityLabel("Add files, tools and more")
         .uiTestID("chat.add")
     }
 
@@ -568,43 +573,27 @@ struct ChatBar: View {
         return nil
     }
 
-    /// Code interpreter, web search and plugins, each switched on for this chat (the machine has its own picker).
-    var toolsButton: some View {
-        Button(action: {
-            showingTools.toggle()
-        }) {
-            Image(systemName: "slider.horizontal.3")
-                .iconStyle()
-        }
-        .buttonStyle(ChatBarButtonStyle())
-        .fixedSize()
-        .help(activeToolCount > 0 ? "Tools (\(activeToolCount) on)" : "Tools")
-        .accessibilityLabel("Tools")
-        .uiTestID("chat.tools")
-        .floatingPanel(isPresented: $showingTools, edge: .above, width: 330) { toolsPanel }
-        .sheet(item: $valvesTarget) { ValvesSheet(target: $0) }
-        .task { if app.tools.isEmpty && app.machines.isEmpty { await app.reloadTools() } }
-    }
-
-    /// Tools panel: one row per tool with its icon and a switch.
-    @ViewBuilder private var toolsPanel: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            PanelToggleRow(title: "Code interpreter",
-                           isOn: Binding(get: { state.codeInterpreter }, set: { state.codeInterpreter = $0 })) {
-                Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 13, weight: .light)).foregroundStyle(Palette.text)
-            }
-            PanelToggleRow(title: "Web search",
-                           detail: app.webSearchAvailable ? nil : "Turned off on the server",
-                           isOn: Binding(get: { chat.webSearchActive }, set: { chat.webSearch = $0 }),
-                           enabled: app.webSearchAvailable) {
-                Image(systemName: "globe").font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
-            }
+    /// The + menu's switches, in Open WebUI's order (Image, Web Search, Code Interpreter), then 1Password.
+    @ViewBuilder private var switchRows: some View {
             PanelToggleRow(title: "Image generation",
                            detail: imagesDetail,
                            isOn: Binding(get: { imagesUsable && chat.imageGeneration }, set: { chat.imageGeneration = $0 }),
                            enabled: imagesUsable) {
                 Image(systemName: "photo").font(.system(size: 14, weight: .light)).foregroundStyle(Palette.text)
             }
+            .uiTestID("add.images")
+            PanelToggleRow(title: "Web search",
+                           detail: app.webSearchAvailable ? nil : "Turned off on the server",
+                           isOn: Binding(get: { chat.webSearchActive }, set: { chat.webSearch = $0 }),
+                           enabled: app.webSearchAvailable) {
+                Image(systemName: "globe").font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
+            }
+            .uiTestID("add.webSearch")
+            PanelToggleRow(title: "Code interpreter",
+                           isOn: Binding(get: { state.codeInterpreter }, set: { state.codeInterpreter = $0 })) {
+                Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 13, weight: .light)).foregroundStyle(Palette.text)
+            }
+            .uiTestID("add.codeInterpreter")
             PanelToggleRow(title: "1Password",
                            detail: app.secrets.hasToken
                                ? "Lets this chat ask for secrets from \(app.secrets.vault). You approve each one."
@@ -613,7 +602,10 @@ struct ChatBar: View {
                            enabled: app.secrets.hasToken) {
                 Image(systemName: "key").font(.system(size: 15, weight: .light)).foregroundStyle(Palette.text)
             }
+    }
 
+    /// The Tools submenu: every picked model's filters, then the server's plugins, each with a switch.
+    @ViewBuilder private var toolRows: some View {
             // Every picked model's switchable filters, each once.
             let filters = ([state.model] + state.also).flatMap { id in app.models.first { $0.id == id }?.filters ?? [] }
                 .reduce(into: [ModelFilter]()) { list, f in if !list.contains(where: { $0.id == f.id }) { list.append(f) } }
@@ -647,13 +639,10 @@ struct ChatBar: View {
                         .uiTestContainer("tools.icon.\(tool.id)")
                 }
             }
-
-        }
     }
 
-    /// A plugin's per-person settings, opened from its row; the panel closes so the sheet has the window.
+    /// A plugin's per-person settings, opened from its row (the row closes the panel, so the sheet has the window).
     private func openValves(_ target: ValvesTarget) {
-        showingTools = false
         valvesTarget = target
     }
 
@@ -781,4 +770,3 @@ struct ChatBar: View {
         }
     }
 }
-

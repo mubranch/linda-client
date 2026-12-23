@@ -421,11 +421,13 @@ def test_send_now_stops_the_reply_and_sends(s):
 
 
 def test_tools_menu_shows_plugin_icons(s):
-    """The chat bar's tools menu shows each plugin and filter with its own icon (the tool's profile image or
+    """The + menu's Tools submenu shows each plugin and filter with its own icon (the tool's profile image or
     manifest icon, the filter's icon), loaded with the session and cached, or its symbol when it has none."""
     s.ensure_chat()
-    s.ui.click(id="chat.tools")
+    s.ui.click(id="chat.add")
     try:
+        s.ui.wait(lambda u: u.find(id="add.tools"), timeout=10, what="the Tools row in the + menu")
+        s.ui.click(id="add.tools")
         rows = s.ui.wait(lambda u: u.find(prefix="tools.icon."), timeout=10, what="plugin rows in the tools menu")
         def settled(u):
             states = {}
@@ -442,7 +444,27 @@ def test_tools_menu_shows_plugin_icons(s):
         print(f"      icons: {sum(v == 'pluginIcon.image' for v in states.values())} images, "
               f"{sum(v == 'pluginIcon.symbol' for v in states.values())} symbols of {len(states)}")
     finally:
-        s.ui.click(id="chat.tools")
+        s.ui.click(id="chat.add")
+
+
+def test_image_generation_from_plus_menu(s):
+    """The + menu holds the switches the tools button had: with Image generation switched on there, asking for
+    a picture gets a reply with a generated image (Open WebUI's generate_image tool, offered only when the
+    request turns image_generation on)."""
+    s.new_chat()
+    s.ui.click(id="chat.add")
+    s.ui.wait(lambda u: u.find(id="add.images"), timeout=10, what="the Image generation switch in the + menu")
+    # A model whose Default Features include image generation starts with it on already.
+    if not s.chat().get("imageGeneration"):
+        s.ui.click(id="add.images")
+    s.ui.wait(lambda u: u.chat().get("imageGeneration"), timeout=5, what="Image generation to be on")
+    s.ui.click(id="chat.add")
+    s.send("UITest. Generate an image of a small red circle on white. Use the image tool; no other text needed.")
+    c = s.wait_reply_done(0, timeout=240)
+    s.remember_chat()
+    images = c["messages"][-1].get("imageFiles", 0)
+    check(images >= 1, f"the reply has no generated image: {c['messages'][-1]['text'][:200]!r}")
+    print(f"      images in the reply: {images}")
 
 
 def make_test_automation(s, **form):
@@ -1770,7 +1792,8 @@ UI_GROUPS = {
                    "test_sub_agent_thread_opens_from_the_toolbar", "test_split_view_opens_a_second_chat_beside",
                    "test_split_view_from_the_toolbar_takes_a_dropped_chat", "test_split_view_on_new_chat_opens_two_new_chats"],
     "composer": ["test_followup_typed_right_after_return_is_kept", "test_send_while_streaming_queues",
-                 "test_chat_bar_mic_and_voice_mode", "test_tools_menu_shows_plugin_icons"],
+                 "test_chat_bar_mic_and_voice_mode", "test_tools_menu_shows_plugin_icons",
+                 "test_image_generation_from_plus_menu"],
     "multi-model": ["test_two_models_answer_side_by_side"],
     "stop": ["test_stop_keeps_partial_reply", "test_continue_response", "test_send_now_stops_the_reply_and_sends"],
     "regenerate": ["test_retry_menu_options", "test_regenerate_variants_and_version_arrows"],
@@ -1805,6 +1828,7 @@ TESTS = [
     test_two_models_answer_side_by_side,
     test_send_now_stops_the_reply_and_sends,
     test_tools_menu_shows_plugin_icons,
+    test_image_generation_from_plus_menu,
     test_automations_list_detail_and_run,
     test_automations_create_and_edit,
     test_retry_menu_options,

@@ -335,6 +335,7 @@ struct PanelToggleStyle: ToggleStyle {
 /// One panel row with an icon view, title, optional gray detail and a switch on the right.
 struct PanelToggleRow<Icon: View>: View {
     @Environment(Look.self) private var look
+    @Environment(\.closePanel) private var closePanel
     let title: String
     var detail: String? = nil
     @Binding var isOn: Bool
@@ -355,7 +356,8 @@ struct PanelToggleRow<Icon: View>: View {
             }
             Spacer(minLength: 12)
             if let settings {
-                Button(action: settings) {
+                // The panel closes first, so the settings sheet has the window.
+                Button { closePanel(); settings() } label: {
                     Image(systemName: "gearshape").font(.system(size: 12))
                 }
                 .buttonStyle(IconButtonStyle())
@@ -423,12 +425,15 @@ struct PanelSubmenu<Content: View>: View {
     let title: String
     let systemImage: String
     var detail: String? = nil
+    /// The row's UI test id, for opening it from the tests.
+    var testID: String? = nil
     @ViewBuilder var content: () -> Content
     @State private var open = false
     @State private var hovering = false
 
-    init(_ title: String, systemImage: String, detail: String? = nil, @ViewBuilder content: @escaping () -> Content) {
-        self.title = title; self.systemImage = systemImage; self.detail = detail; self.content = content
+    init(_ title: String, systemImage: String, detail: String? = nil, testID: String? = nil,
+         @ViewBuilder content: @escaping () -> Content) {
+        self.title = title; self.systemImage = systemImage; self.detail = detail; self.testID = testID; self.content = content
     }
 
     var body: some View {
@@ -448,6 +453,7 @@ struct PanelSubmenu<Content: View>: View {
             .onHover { hovering = $0 }
             .onTapGesture { if isEnabled { withAnimation(.easeOut(duration: 0.12)) { open.toggle() } } }
             .opacity(isEnabled ? 1 : 0.45)
+            .uiTestID(testID ?? "submenu.\(title)")
             if open {
                 VStack(alignment: .leading, spacing: 0) { content() }
                     .padding(.leading, 20)

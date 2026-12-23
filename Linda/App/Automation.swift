@@ -674,6 +674,7 @@ enum Automation {
                 "isLoading": chat.isLoading,
                 "composerText": chat.composer.text,
                 "composerModel": chat.composer.model,
+                "imageGeneration": chat.imageGeneration,
                 "composerAlso": chat.composer.also,
                 "streamingPeers": Array(chat.streamingPeers),
                 "editing": chat.composer.editing?.id ?? NSNull(),
@@ -688,6 +689,7 @@ enum Automation {
                     "ratingReason": m.ratingReason ?? NSNull(), "ratingComment": m.ratingComment ?? NSNull(), "ratingScore": m.ratingScore ?? NSNull(), "model": m.model ?? NSNull(),
                     "parentId": m.parentId ?? NSNull(), "childrenIds": m.childrenIds,
                     "models": m.models, "modelIdx": m.modelIdx ?? NSNull(),
+                    "imageFiles": m.replyFiles.filter { $0["type"]?.string == "image" }.count,
                 ]
             }
             // The side-by-side replies of the last question asked of several models, each column's shown version.

@@ -58,9 +58,20 @@ struct ServerConfig: Decodable, Sendable {
 
     /// Single sign-on: `providers` maps each provider's id to its name (`{"oidc": "Okta"}`).
     var oauth: JSONValue?
+    /// Admin Settings › Models › Default Models (or the person's group's), comma-separated ids.
+    var defaultModels: String?
 
     enum CodingKeys: String, CodingKey {
         case name, version, features, audio, ui, file, oauth
+        case defaultModels = "default_models"
+    }
+
+    /// The model a new chat starts with, as the web app picks it: the person's own default (Settings'
+    /// `models`, what Set as default saves), else the server's Default Models, else the first model. A
+    /// default the server doesn't list right now (its connection down) is passed over for the next one.
+    static func defaultModel(personal: [String], server: String?, available: [String]) -> String? {
+        let serverIds = (server ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        return (personal + serverIds).first { !$0.isEmpty && available.contains($0) } ?? available.first
     }
 
     /// The single sign-on providers the sign-in page offers, by name.
