@@ -13,6 +13,8 @@ Linda signs in to your own Open WebUI server and gives you chats, models, tools 
 
 > Linda is an independent project. It is not affiliated with or endorsed by Open WebUI, Anthropic, OpenAI, Google or any model provider.
 
+![Linda on the Mac: a chat whose sub-agents researched composting methods, with a comparison table and one sub-agent's cited findings open beside it](.github/screenshot.png)
+
 ## Download
 
 Get the latest signed and notarized Mac app from [Releases](https://github.com/mubranch/linda-client/releases/latest). Open the `.dmg` and drag Linda to Applications.
