@@ -11,8 +11,10 @@ import UIKit
 struct AutomationsView: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
-    @State private var query = ""
     @State private var filter: Filter = .all
+    /// The order of the list, kept between launches: by name A to Z until changed.
+    @AppStorage("automations.sort") private var sortField = "name"
+    @AppStorage("automations.sortReversed") private var sortReversed = false
     @State private var openId: String?
 
     enum Filter: String, CaseIterable, Identifiable {
@@ -23,25 +25,36 @@ struct AutomationsView: View {
     private var store: AutomationStore { app.automations }
 
     private var shown: [AutomationItem] {
-        let needle = query.trimmingCharacters(in: .whitespaces).lowercased()
-        return store.items.filter { item in
-            (filter == .all || (filter == .active) == item.isActive)
-                && (needle.isEmpty || item.name.lowercased().contains(needle)
-                    || (item.action.prompt ?? "").lowercased().contains(needle))
+        // The All, Active and Paused tabs pick which automations show, the sort menu their order. No search
+        // field (he asked for search deleted here and a sort people can decide; the tabs
+        // were removed once and he asked for them back: "add the pickers back to the top").
+        PageSort.sorted(store.items.filter { filter == .all || (filter == .active) == $0.isActive }, reversed: sortReversed) {
+            switch sortField {
+            case "lastRun": .date($0.lastRunAt)
+            case "nextRun": .date($0.nextRunAt)
+            default: .name($0.name)
+            }
         }
+    }
+
+    private var sortMenu: some View {
+        SortMenu(fields: [.init(id: "name", title: "Name"), .init(id: "lastRun", title: "Last Run", isDate: true),
+                          .init(id: "nextRun", title: "Next Run", isDate: true)],
+                 field: $sortField, reversed: $sortReversed, testID: "automations.sort")
     }
 
     var body: some View {
         Group {
-            if let openId, let item = store.item(openId) {
-                AutomationDetailView(item: item, back: { self.openId = nil })
+            // The one opened from the list, or picked in Spotlight (once the list has it).
+            if let openId = store.requestedOpen ?? openId, let item = store.item(openId) {
+                AutomationDetailView(item: item, back: { self.openId = nil; store.requestedOpen = nil })
                     .id(openId)
             } else {
                 list
             }
         }
         .background(Palette.canvas)
-        .navigationTitle("Automations")
+        .pageTitle("Automations")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -57,9 +70,20 @@ struct AutomationsView: View {
             .uiTestID("automation.delete.confirm")
         } message: { Text("Its runs go with it. The chats it answered in stay.") }
         .sheet(item: Binding(get: { store.editing }, set: { store.editing = $0 })) { editing in
-            AutomationEditor(editing: editing, modelId: app.selectedModelId) { item in
-                if editing == .new { openId = item.id }
+            AutomationEditor(editing: editing, modelId: app.selectedModelId, userId: app.user?.id) { item in
+                if case .edit = editing {} else { openId = item.id }
             }
+            .environment(app).environment(look)
+        }
+        .sheet(item: Binding(get: { store.sharing }, set: { store.sharing = $0 })) { item in
+            AutomationShareSheet(item: item).environment(app).environment(look)
+        }
+        // Run Now on a prompt with input variables asks its owner for them first.
+        .sheet(item: Binding(get: { store.pendingRun }, set: { store.pendingRun = $0 })) { item in
+            PromptVariablesForm(pending: .init(content: item.action.prompt ?? "", variables: item.variables), action: "Run") { values in
+                store.pendingRun = nil
+                Task { await store.run(item.id, variables: AutomationItem.runVariables(values), api: app.api) }
+            } cancel: { store.pendingRun = nil }
             .environment(app).environment(look)
         }
         .alert("Automations", isPresented: Binding(get: { store.error != nil }, set: { if !$0 { store.error = nil } })) {
@@ -79,14 +103,16 @@ struct AutomationsView: View {
                 } else if store.items.isEmpty {
                     empty("No automations yet", "Automations run a prompt on a schedule and answer in a chat.")
                 } else if shown.isEmpty {
-                    empty("No automations found", "Try another search or filter.")
+                    empty("No automations found", "Try another filter.")
                 } else {
                     VStack(spacing: 8) {
                         ForEach(shown) { item in
-                            Button { openId = item.id } label: { AutomationRow(item: item, running: store.running.contains(item.id),
+                            Button { store.requestedOpen = nil; openId = item.id } label: { AutomationRow(item: item, running: store.running.contains(item.id),
                                                                         shared: item.userId != app.user?.id) }
                                 .buttonStyle(CardButtonStyle())
-                                .contextMenu { AutomationActions(item: item) }
+                                // Beside the row's button, not in it: the switch turns it on or off, the rest opens it.
+                                .overlay(alignment: .trailing) { AutomationSwitch(item: item).padding(.trailing, 14) }
+                                .iconContextMenu { AutomationActions(item: item) }
                                 .uiTestID("automations.row.\(item.id)")
                         }
                     }
@@ -99,9 +125,9 @@ struct AutomationsView: View {
         }
         .refreshable { await store.refresh(api: app.api) }
         #if os(iOS)
-        .searchable(text: $query, prompt: "Search automations")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { filterMenu }
+            ToolbarItem(placement: .topBarTrailing) { sortMenu }
             if !store.unavailable { ToolbarItem(placement: .topBarTrailing) { newButton } }
         }
         #else
@@ -115,11 +141,7 @@ struct AutomationsView: View {
                 .fixedSize()
                 .uiTestID("automations.filter")
             }
-            ToolbarItem(placement: .primaryAction) {
-                ToolbarSearchField(text: $query, prompt: "Search automations")
-                    .frame(width: 220)
-                    .uiTestID("automations.search")
-            }
+            ToolbarItem(placement: .primaryAction) { sortMenu }
             if !store.unavailable { ToolbarItem(placement: .primaryAction) { newButton } }
         }
         #endif
@@ -129,7 +151,7 @@ struct AutomationsView: View {
     private var newButton: some View {
         Button { store.editing = .new } label: { Label("New Automation", systemImage: "plus") }
             .keyboardShortcut("n", modifiers: [.command, .shift])
-            .help("New Automation")
+            .help("Create new automation")
             .uiTestID("automations.new")
     }
 
@@ -166,7 +188,7 @@ struct AutomationsView: View {
     }
 }
 
-/// One automation in the list: on or paused, its name, schedule, and its next and last run.
+/// One automation in the list: its name, schedule, and its next and last run. The list adds its switch.
 struct AutomationRow: View {
     @Environment(Look.self) private var look
     let item: AutomationItem
@@ -175,43 +197,79 @@ struct AutomationRow: View {
     var shared = false
 
     var body: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Circle()
-                .fill(item.isActive ? Color.green : Palette.secondaryText.opacity(0.5))
-                .frame(width: 8, height: 8)
-                .padding(.top, 6)
-                .accessibilityLabel(item.isActive ? "Active" : "Paused")
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(item.name).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
-                    if let owner = item.ownerName, shared {
-                        Text("Shared by \(owner)").font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1)
-                    }
+        HStack(alignment: .center, spacing: 12) {
+            // The name keeps its room: where the row is too narrow for the name beside the run text,
+            // the run text moves under the schedule instead of shortening the name to a word.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 3) { name; schedule }
+                    Spacer(minLength: 12)
+                    VStack(alignment: .trailing, spacing: 3) { nextRun; lastRun }.fixedSize()
                 }
-                Text(AutomationText.schedule(item)).font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1)
+                VStack(alignment: .leading, spacing: 3) {
+                    name
+                    schedule
+                    HStack(spacing: 10) { nextRun; lastRun }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer(minLength: 12)
-            VStack(alignment: .trailing, spacing: 3) {
-                if running {
-                    HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Running") }
-                        .font(look.captionFont).foregroundStyle(Palette.secondaryText)
-                } else if let next = item.nextRunAt, item.isActive {
-                    Text("Next \(AutomationText.when(next))").font(look.captionFont).foregroundStyle(Palette.secondaryText)
-                } else {
-                    Text(item.isActive ? "Not scheduled" : "Paused").font(look.captionFont).foregroundStyle(Palette.secondaryText)
-                }
-                if let run = item.lastRun {
-                    HStack(spacing: 4) {
-                        Image(systemName: run.succeeded ? "checkmark.circle" : "exclamationmark.triangle")
-                            .foregroundStyle(run.succeeded ? Palette.secondaryText : Color.red)
-                        Text("Ran \(run.createdAt.relativeDescription)")
-                    }
-                    .font(look.captionFont).foregroundStyle(Palette.secondaryText)
-                }
-            }
+            .lineLimit(1)
+            // Room for the switch at the row's end: a hidden one, so it is exactly as wide as the system draws it.
+            Toggle("", isOn: .constant(false)).labelsHidden().toggleStyle(.switch).hidden().accessibilityHidden(true)
         }
         .padding(.horizontal, 14).padding(.vertical, 11)
         .contentShape(Rectangle())
+    }
+
+    private var name: some View {
+        HStack(spacing: 6) {
+            Text(item.name).font(look.uiFont).foregroundStyle(Palette.text)
+            if let owner = item.ownerName, shared {
+                Text("Shared by \(owner)").font(look.captionFont).foregroundStyle(Palette.secondaryText)
+            }
+        }
+    }
+
+    private var schedule: some View {
+        Text(AutomationText.schedule(item)).font(look.captionFont).foregroundStyle(Palette.secondaryText)
+    }
+
+    @ViewBuilder private var nextRun: some View {
+        if running {
+            HStack(spacing: 5) { ProgressView().controlSize(.mini); Text("Running") }
+                .font(look.captionFont).foregroundStyle(Palette.secondaryText)
+        } else if let next = item.nextRunAt, item.isActive {
+            Text("Next \(AutomationText.when(next))").font(look.captionFont).foregroundStyle(Palette.secondaryText)
+        } else if item.isActive {
+            Text("Not scheduled").font(look.captionFont).foregroundStyle(Palette.secondaryText)
+        } else {
+            Text("Paused").font(look.captionFont).foregroundStyle(Palette.secondaryText)
+        }
+    }
+
+    @ViewBuilder private var lastRun: some View {
+        if let run = item.lastRun {
+            HStack(spacing: 4) {
+                Image(systemName: run.succeeded ? "checkmark.circle" : "exclamationmark.triangle")
+                    .foregroundStyle(run.succeeded ? Palette.secondaryText : Color.red)
+                Text("Ran \(run.createdAt.relativeDescription)")
+            }
+            .font(look.captionFont).foregroundStyle(Palette.secondaryText)
+        }
+    }
+}
+
+/// An automation's switch at the end of its row.
+struct AutomationSwitch: View {
+    @Environment(AppModel.self) private var app
+    let item: AutomationItem
+    var body: some View {
+        Toggle(item.name, isOn: Binding(get: { item.isActive }, set: { _ in Task { await app.automations.toggle(item.id, api: app.api) } }))
+            .labelsHidden()
+            .toggleStyle(.switch)
+            .disabled(!item.canEdit)
+            .help(item.isActive ? "Turn off automation" : "Turn on automation")
+            .uiTestID("automations.switch.\(item.id)")
     }
 }
 
@@ -224,7 +282,9 @@ struct AutomationActions: View {
         if item.editableHere {
             Button("Edit…", systemImage: "pencil") { app.automations.editing = .edit(item) }
         }
-        Button("Run Now", systemImage: "play") { Task { await app.automations.run(item.id, api: app.api) } }
+        Button(item.isOwner(app.user?.id) && !item.variables.isEmpty ? "Run Now…" : "Run Now", systemImage: "play") {
+            Task { await app.automations.requestRun(item, userId: app.user?.id, api: app.api) }
+        }
             .disabled(!item.canEdit)
         Button(item.isActive ? "Pause" : "Resume", systemImage: item.isActive ? "pause" : "arrow.clockwise") {
             Task { await app.automations.toggle(item.id, api: app.api) }
@@ -232,6 +292,12 @@ struct AutomationActions: View {
         .disabled(!item.canEdit)
         if let chat = item.lastRun?.openableChatId {
             Button("Open Last Chat", systemImage: "bubble.left") { app.selection = .chat(chat) }
+        }
+        if item.isOwner(app.user?.id), item.editableHere {
+            Button("Duplicate…", systemImage: "plus.square.on.square") { app.automations.editing = .duplicate(item) }
+        }
+        if item.canShare(userId: app.user?.id, role: app.user?.role), app.allows("sharing.automations") {
+            Button("Share…", systemImage: "person.badge.plus") { app.automations.sharing = item }
         }
         if item.userId == app.user?.id || item.userId.isEmpty {
             Divider()

@@ -70,11 +70,29 @@ final class ChatController: Identifiable {
     /// The tools on for a turn asked of these models: each model's own (Chat.svelte merges them across the
     /// selected models), less those switched off here, and the ones switched on here.
     func activeToolIds(models: [String]) -> Set<String> {
-        var defaults = Set(models.flatMap { id in app?.models.first { $0.id == id }?.toolIds ?? [] })
-        // Documents and slides in the side panel, on for every chat unless switched off here.
-        if DocumentTool.enabled, app?.documentsToolReady == true { defaults.insert(DocumentTool.id) }
-        return toolIds.union(defaults.subtracting(toolsOff))
+        let defaults = Set(models.flatMap { id in app?.models.first { $0.id == id }?.toolIds ?? [] })
+        var ids = toolIds.union(defaults.subtracting(toolsOff))
+        // Cua Driver's tool goes only with a chat whose screen is this Mac; never while Tether is the choice.
+        if usesThisMacsScreen { ids.insert(CuaTool.id) } else { ids.remove(CuaTool.id) }
+        return ids
     }
+
+    /// This chat's screen is this Mac (Screen under Runs On): Cua Driver is the choice and ready, and the Mac
+    /// is picked here. A new chat has no screen. See `ChatComputerUse.usesThisMac` for a chat from before the picker.
+    var usesThisMacsScreen: Bool {
+        guard app?.cuaActive == true else { return false }
+        return ChatComputerUse.usesThisMac(on: toolIds.contains(CuaTool.id), off: toolsOff.contains(CuaTool.id), usedBefore: usedThisMacsScreen)
+    }
+
+    /// One of this chat's replies used this Mac through Cua Driver.
+    private var usedThisMacsScreen: Bool {
+        let all = messages
+        if let cached = screenUsedCache { return cached }
+        let used = all.values.contains { $0.output.contains { DesktopTool.driver(of: $0) == .cua } }
+        screenUsedCache = used
+        return used
+    }
+    @ObservationIgnored private var screenUsedCache: Bool?
 
     func setTool(_ id: String, on: Bool) {
         if on { toolIds.insert(id); toolsOff.remove(id) } else { toolIds.remove(id); toolsOff.insert(id) }
@@ -82,7 +100,8 @@ final class ChatController: Identifiable {
     /// The machine this chat's code and terminal tools run on (Open Terminal), or nil for none.
     var machineId: String? { didSet { saveTools() } }
 
-    /// UserDefaults key for the last machine picked; a new chat starts on it, as in Open WebUI's web app.
+    /// UserDefaults key for the last machine picked; a new chat starts on it, as in Open WebUI's web app
+    /// (see `MachineDefault` for "No Machine" and for a chat with no pick).
     static let lastMachineKey = "machines.last"
 
     /// Picks the chat's machine from the machine picker: remembered for new chats, and saved on the
@@ -90,8 +109,7 @@ final class ChatController: Identifiable {
     func selectMachine(_ id: String?) {
         machinePicks += 1
         machineId = id
-        if let id { UserDefaults.standard.set(id, forKey: Self.lastMachineKey) }
-        else { UserDefaults.standard.removeObject(forKey: Self.lastMachineKey) }
+        MachineDefault.store(id.map { .machine($0) } ?? .none)
         if let chatId, let api = app?.api {
             machineSaves += 1
             Task {
@@ -108,17 +126,20 @@ final class ChatController: Identifiable {
             }
         }
     }
+    /// A new chat with no pick made in it starts on the default machine (`MachineDefault`). Asked again
+    /// when the server's list loads, which can be after the chat was made, and when the setting changes.
+    /// A folder that runs on its own machine keeps it.
+    func takeDefaultMachine() {
+        guard let app, chatId == nil, isEmpty, machinePicks == 0 else { return }
+        if let folder = newChatFolderId, app.folders.first(where: { $0.id == folder })?.machineId?.isEmpty == false { return }
+        let machine = MachineDefault.forNewChat(pick: MachineDefault.stored(), setting: MachineDefault.setting(), machines: app.machines, available: app.machinesAvailable)
+        if machineId != machine { machineId = machine }
+    }
     /// Picks made here, and saves of them still going, so a chat copy read before one is saved doesn't put
     /// the earlier machine back.
     @ObservationIgnored private var machinePicks = 0
     @ObservationIgnored private var machineSaves = 0
     @ObservationIgnored private var machineUnsaved = false
-    /// Skills switched on for this chat from the + menu; each reply loads them (`skill_ids`).
-    var skillIds: Set<String> = [] { didSet { saveTools() } }
-
-    func setSkill(_ id: String, on: Bool) {
-        if on { skillIds.insert(id) } else { skillIds.remove(id) }
-    }
     var filterIds: Set<String> = [] { didSet { saveTools() } }
     /// The model's default filters the person switched off in this chat.
     var filtersOff: Set<String> = [] { didSet { saveTools() } }
@@ -181,8 +202,7 @@ final class ChatController: Identifiable {
     private func saveTools() {
         guard let chatId, !restoringTools else { return }
         ChatTools.save(chatId, ChatTools(webSearch: webSearch, imageGeneration: imageGeneration, toolIds: toolIds, toolsOff: toolsOff,
-                                         machineId: machineId, filterIds: filterIds, filtersOff: filtersOff,
-                                         skillIds: skillIds))
+                                         machineId: machineId, filterIds: filterIds, filtersOff: filtersOff))
     }
 
     private func restoreTools() {
@@ -195,7 +215,6 @@ final class ChatController: Identifiable {
         machineId = saved.machineId
         filterIds = saved.filterIds
         filtersOff = saved.filtersOff ?? []
-        skillIds = saved.skillIds ?? []
         restoringTools = false
         #if DEBUG
         if ProcessInfo.processInfo.environment["LINDA_TOOLS_LOG"] != nil {
@@ -210,10 +229,16 @@ final class ChatController: Identifiable {
     /// Tools the person allowed for the rest of this chat; their calls are approved without asking.
     private(set) var allowedTools: Set<String> = []
     private var resolvingCalls: Set<String> = []
+    /// Replies the person let use this Mac's screen, replies they didn't, and the calls waiting on the card.
+    private var screenAllowed: Set<String> = []
+    private var screenDenied: Set<String> = []
+    private var screenWaiters: [String: [(Bool) -> Void]] = [:]
     /// Replies the person stopped.
     private(set) var stopped: Set<String> = []
     /// Replies whose end arrived here; a reload that hasn't caught up doesn't make them run again.
     private var finished: Set<String> = []
+    /// When this Mac saw each reply end, for the time its steps line shows.
+    var finishedAt: [String: Date] = [:]
     /// Messages sent from here that the server hasn't returned in a load yet.
     private var unsynced: Set<String> = []
     /// Replies of turns the server didn't take, kept on screen with their error, each with the message the
@@ -247,17 +272,9 @@ final class ChatController: Identifiable {
     private(set) var todos: [TodoItem] = []
     private(set) var messages: [String: ChatMessage] = [:] {
         // Any change but a streamed one to a message's content may move the visible branch.
-        didSet { if !changingContentOnly { pathCache = nil } }
+        didSet { if !changingContentOnly { pathCache = nil; screenUsedCache = nil } }
     }
     private(set) var currentId: String?
-    /// Edits the person saved to the chat's documents in the side panel (stored in the chat on the server).
-    var documentEdits: [PersonDocumentEdit] = []
-    /// The versions the Linda Artifacts tool stored in the chat on the server.
-    var artifactStore = ArtifactStore()
-    /// Stored versions already asked for again (ArtifactStore.missing), so each is fetched once.
-    @ObservationIgnored var requestedArtifacts: Set<String> = []
-    /// Markdown decks being made HTML (convertMarkdownDecks), by the version converted.
-    @ObservationIgnored var convertingDecks: Set<String> = []
     /// A first message the server didn't take, for the split pane's composer to put back (the main column's
     /// goes through AppModel.pendingComposerText).
     struct HandedBack: Equatable { var text: String; var attachments: [Attachment] }
@@ -270,24 +287,6 @@ final class ChatController: Identifiable {
                !machine.isEmpty { machineId = machine }
         }
     }
-    /// Edits on their way to the server, kept through a reload that reads the chat before they land.
-    @ObservationIgnored var savingDocumentEdits: [PersonDocumentEdit] = []
-    /// Counts document edits saved here, and the recent ones with the count they were saved at, so a copy of
-    /// the chat read before a save (and answering after it) doesn't take the saved edit away.
-    @ObservationIgnored private(set) var documentSaves = 0
-    @ObservationIgnored var savedDocumentEdits: [(count: Int, edit: PersonDocumentEdit)] = []
-    /// The document whose text the person is typing in (a field open on its page or slides, or its Markdown) in
-    /// the side panel, which the model's next document doesn't replace.
-    @ObservationIgnored var documentBeingEdited: String?
-    /// The document the side panel is editing in this chat, whose edits are saved before a request is sent, so the
-    /// model sees the documents as the person left them.
-    @ObservationIgnored weak var liveDocumentEdit: DocumentLiveEdit?
-    /// The comments on the chat's documents (DocumentComments), made when first asked for.
-    @ObservationIgnored var documentCommentStore: DocumentComments?
-    /// Document tool calls whose panel was already opened as they started streaming.
-    @ObservationIgnored var announcedDocumentCalls: Set<String> = []
-    /// The documents last built from the branch, and what they were built from.
-    @ObservationIgnored var documentCache: (key: DocumentCacheKey, documents: [ChatDocument])?
     /// The visible branch's ids for `current`, so streamed content doesn't walk the tree again.
     @ObservationIgnored private var pathCache: (current: String?, ids: [String])?
     @ObservationIgnored private var changingContentOnly = false
@@ -295,13 +294,39 @@ final class ChatController: Identifiable {
     /// or the chat's first load filled it. Not on a version switch or a deletion.
     private(set) var scrollToEndToken = 0
     private(set) var isLoading = false
+    #if os(macOS)
+    /// The reply being written whose use of the machine's screen has been shown (the live card or the Stop bar).
+    @ObservationIgnored private var desktopNoted: Set<String> = []
+
+    /// A reply being written uses the machine's screen: show it, or the Stop bar when the machine is this Mac.
+    private func noteDesktopUse(_ id: String) {
+        guard !desktopNoted.contains(id), id == streamingMessageId || streamingPeers.contains(id) else { return }
+        desktopNoted.insert(id)
+        app?.desktop.replyUsedDesktop(chat: self, messageId: id)
+    }
+
+    /// A call for Cua Driver arrived for a reply being written here: the Stop bar and the border come up with
+    /// the call itself. A reply's steps don't always arrive as such (Open WebUI's Legacy function calling
+    /// shows none while it runs), and the Mac is never used without the border.
+    func noteCuaCall(_ id: String) {
+        guard id == streamingMessageId || streamingPeers.contains(id), let app else { return }
+        desktopNoted.insert(id)
+        app.desktop.replyUsedCua(chat: self, app: app, messageId: id)
+    }
+    #endif
+
     private(set) var streamingMessageId: String? {
         didSet {
             if streamingMessageId == nil {
                 streamWatchdog?.cancel()
                 streamWatchdog = nil
+                #if os(macOS)
+                desktopNoted = []
+                app?.desktop.replyEnded(chat: self)
+                #endif
             } else if streamingMessageId != oldValue {
                 lastStreamEvent = Date()
+                beginTurnLimit()
                 startStreamWatchdog()
                 // A reply may hand work to sub-agents: watch the chat's threads while it runs.
                 if app?.subAgentsEnabled == true { watchChildren() }
@@ -314,6 +339,99 @@ final class ChatController: Identifiable {
     /// Which version each column of a question asked of several models shows when it isn't the one
     /// followed ("question id:column" to reply id), as Open WebUI's columns keep their place.
     @ObservationIgnored private var columnPicks: [String: String] = [:]
+    /// The running reply's count toward `TurnLimit`: when Linda began following it, the steps it already had
+    /// (a continued reply keeps its earlier ones) and the context summaries since.
+    @ObservationIgnored private var turnBegan = Date()
+    @ObservationIgnored private var turnStepsBefore = 0
+    @ObservationIgnored private var turnSummaries = 0
+    /// The server compacted the chat's context while it was open: the message the summary starts from, and the
+    /// context number shown at that moment, which is from before it. Until a reply reports a new number the
+    /// ring shows an estimate of the smaller context instead (he asked for it to update when a chat compresses).
+    var compacted: (checkpoint: String, staleUsed: Int?)?
+    @ObservationIgnored private var turnLimitStopping = false
+    /// Replies Linda stopped at a limit, with what to say under each.
+    private(set) var limitNotices: [String: String] = [:]
+    /// Tests: the limits used instead of the saved ones.
+    @ObservationIgnored var turnLimitForTesting: TurnLimit?
+
+    /// Replies Linda is asking for again after an error, each with the number of the try, said under the reply.
+    private(set) var retrying: [String: Int] = [:]
+    /// The tries made for each reply, toward the number in Settings › General (`ReplyRetry`).
+    @ObservationIgnored private var retriesMade: [String: Int] = [:]
+    /// Tests: the number of tries and the wait used instead of the saved number and the real wait, and what
+    /// is called in place of asking the server.
+    @ObservationIgnored var retryLimitForTesting: Int?
+    @ObservationIgnored var retryDelayForTesting: Duration?
+    @ObservationIgnored var retryForTesting: ((ChatMessage) async -> Void)?
+    /// The number of tries allowed now.
+    var retryLimit: Int { retryLimitForTesting ?? ReplyRetry.saved() }
+
+    /// A reply that ended in an error is asked for again, in place, when `ReplyRetry` allows it: the error may
+    /// pass, tries are left and the reply used no tool. True when a try was started, and the reply isn't over.
+    private func retryAfterError(_ id: String) -> Bool {
+        guard let reply = messages[id], let error = reply.error, !reply.isUser, reply.done, reply.parentId != nil,
+              chatId != nil, failedTurns[id] == nil, !stopped.contains(id), limitNotices[id] == nil,
+              !isStreaming, path.last?.id == id, retrying[id] == nil else { return false }
+        let limit = retryLimit, made = retriesMade[id, default: 0]
+        guard ReplyRetry.retries(error: error, output: reply.output, made: made, limit: limit) else { return false }
+        let attempt = made + 1
+        retriesMade[id] = attempt
+        retrying[id] = attempt
+        Task { [weak self] in
+            try? await Task.sleep(for: self?.retryDelayForTesting ?? ReplyRetry.delay(beforeTry: attempt))
+            guard let self else { return }
+            // Something else happened meanwhile (a new message, another version, Stop, the chat reloaded
+            // without the reply): the try is dropped and the reply stays as it ended.
+            guard self.retrying[id] == attempt, !self.isStreaming, self.path.last?.id == id,
+                  !self.stopped.contains(id), let current = self.messages[id], current.error != nil else {
+                if self.retrying[id] == attempt { self.retrying[id] = nil }
+                return
+            }
+            if let retryForTesting = self.retryForTesting { await retryForTesting(current) }
+            else { await self.continueReply(current, codeInterpreter: self.lastCodeInterpreter) }
+            self.retrying[id] = nil
+            // The try couldn't be sent (no connection): the reply is over after all.
+            if !self.isStreaming, self.retryForTesting == nil { await self.replyEnded() }
+        }
+        return true
+    }
+
+    /// Whether Continue is put under a reply itself, beside its error: the reply failed, the server has it,
+    /// and Linda isn't already asking again.
+    func offersContinueAfterError(_ reply: ChatMessage, isLatest: Bool) -> Bool {
+        reply.error != nil && retrying[reply.id] == nil && offersContinue(reply, isLatest: isLatest)
+    }
+
+    /// Takes a failed reply's error off the server's copy before the reply is continued. The server keeps the
+    /// error it saved through a Continue, so a reply that then ends well would show it again on the next load.
+    private func clearStoredError(_ id: String) async {
+        guard let chatId, let api = app?.api, let record = try? await api.chat(chatId),
+              case .object(var stored)? = record.chat["history"]?["messages"]?[id], stored["error"] != nil else { return }
+        stored["error"] = nil
+        try? await api.saveHistory(chatId, messages: [id: .object(stored)], currentId: currentId)
+    }
+
+    private func beginTurnLimit() {
+        turnBegan = Date()
+        turnSummaries = 0
+        turnStepsBefore = streamingMessageId.flatMap { messages[$0] }.map { TurnLimit.steps(in: $0.output) } ?? 0
+        if let id = streamingMessageId { limitNotices[id] = nil }
+    }
+
+    /// Stops the running reply once it passes a limit, and notes why under it. True when it stopped one.
+    @discardableResult
+    func enforceTurnLimit(now: Date = Date()) async -> Bool {
+        guard let id = streamingMessageId, !turnLimitStopping, let reply = messages[id] else { return false }
+        let limit = turnLimitForTesting ?? TurnLimit.saved()
+        guard let reason = limit.reached(steps: max(0, TurnLimit.steps(in: reply.output) - turnStepsBefore),
+                                         seconds: now.timeIntervalSince(turnBegan), summaries: turnSummaries) else { return false }
+        turnLimitStopping = true
+        defer { turnLimitStopping = false }
+        limitNotices[id] = reason.notice
+        await stop()
+        return true
+    }
+
     /// When the streaming reply last heard from the server; a long silence means its end may have been missed.
     @ObservationIgnored private var lastStreamEvent = Date()
     @ObservationIgnored private var streamWatchdog: Task<Void, Never>?
@@ -350,8 +468,16 @@ final class ChatController: Identifiable {
         self.chatId = chatId
         if let chatId { onePassword = OnePasswordChats.isOn(chatId) }
         restoreTools()
-        if chatId == nil { machineId = UserDefaults.standard.string(forKey: Self.lastMachineKey) }
+        if chatId == nil {
+            machineId = MachineDefault.forNewChat(pick: MachineDefault.stored(), setting: MachineDefault.setting(), machines: app.machines,
+                                                   available: app.machinesAvailable)
+        }
         if chatId == nil, app.userSettings.webSearchByDefault, app.webSearchAvailable { webSearch = true }
+        #if os(macOS)
+        // A new chat opens with the cursor in its chat bar (he asked for it). Not on iPhone and iPad, where
+        // that would raise the keyboard each time.
+        if chatId == nil { composer.wantsFocus = true }
+        #endif
     }
 
     var isStreaming: Bool { streamingMessageId != nil }
@@ -675,6 +801,10 @@ final class ChatController: Identifiable {
     /// The chat's threads on the server (`children`), newest first: its sub-agents with how they're doing.
     private(set) var children: [ChatChild] = []
     @ObservationIgnored private var fetchedChildren: [ChatChild] = []
+    /// The model each sub-agent's chat ran on, by chat id, read once from the chat itself: the call may name
+    /// none, and the server then picks one that isn't always the lead's.
+    private(set) var childModels: [String: String] = [:]
+    @ObservationIgnored private var childModelsAsked: Set<String> = []
     @ObservationIgnored private var childrenWatch: Task<Void, Never>?
     #if DEBUG
     /// Tests: threads shown as if the server listed them.
@@ -697,6 +827,21 @@ final class ChatController: Identifiable {
               let list = try? await api.chatChildren(chatId) else { return }
         fetchedChildren = list
         setChildren()
+        for child in list where child.isSubAgent && !childModelsAsked.contains(child.id) {
+            childModelsAsked.insert(child.id)
+            guard let record: JSONValue = try? await api.get("/api/v1/chats/\(child.id)") else {
+                childModelsAsked.remove(child.id)
+                continue
+            }
+            if let model = Self.model(ofChatRecord: record) { childModels[child.id] = model }
+        }
+    }
+
+    /// The model a chat was made for (`chat.models`, else its last reply's), from `GET /api/v1/chats/{id}`.
+    nonisolated static func model(ofChatRecord record: JSONValue) -> String? {
+        if let model = record["chat"]?["models"]?.array?.compactMap(\.string).first(where: { !$0.isEmpty }) { return model }
+        let messages = record["chat"]?["history"]?["messages"]
+        return record["chat"]?["history"]?["currentId"]?.string.flatMap { messages?[$0]?["model"]?.string }
     }
 
     private var childrenNeedWatching: Bool { isStreaming || children.contains { $0.isSubAgent && $0.isActive } }
@@ -745,9 +890,8 @@ final class ChatController: Identifiable {
         defer { isLoading = false }
         do {
             let picks = machinePicks
-            let saves = documentSaves
             let record = try await api.chat(chatId)
-            apply(record, machineCurrent: picks == machinePicks && machineSaves == 0 && !machineUnsaved, documentSavesBefore: saves)
+            apply(record, machineCurrent: picks == machinePicks && machineSaves == 0 && !machineUnsaved)
         } catch {
             lastError = error.localizedDescription
         }
@@ -775,7 +919,7 @@ final class ChatController: Identifiable {
         }
     }
 
-    private func apply(_ record: ChatRecord, machineCurrent: Bool = true, documentSavesBefore: Int? = nil) {
+    private func apply(_ record: ChatRecord, machineCurrent: Bool = true) {
         title = record.title
         archived = record.archived
         branchPointMessageId = record.chat["branchPointMessageId"]?.string
@@ -788,18 +932,8 @@ final class ChatController: Identifiable {
             machineId = nil
         }
         chatParams = record.chat["params"]?.object ?? [:]
-        if let saved = record.chat["todos"]?.array { todos = TodoItem.list(saved) }
-        let savedEdits = PersonDocumentEdit.list(from: record.chat[PersonDocumentEdit.chatKey])
-        // Edits on their way, and those saved since this copy was read, aren't in it yet.
-        let savedSince = documentSavesBefore.map { before in savedDocumentEdits.filter { $0.count > before }.map(\.edit) } ?? []
-        var pending: [PersonDocumentEdit] = []
-        for e in savingDocumentEdits + savedSince where !savedEdits.contains(where: { $0.id == e.id }) && !pending.contains(where: { $0.id == e.id }) {
-            pending.append(e)
-        }
-        documentEdits = savedEdits + pending
-        // Versions that came by event since this copy was read stay.
-        artifactStore = ArtifactStore(json: record.chat[ArtifactStore.chatKey]).merging(artifactStore)
-        documentComments.load(from: record.chat[DocumentCommentStore.chatKey])
+        // The list as the server has it now, so one changed while this chat wasn't listening still shows right.
+        if let saved = record.todos?.array ?? record.chat["todos"]?.array { todos = TodoItem.list(saved) }
         var loaded: [String: ChatMessage] = [:]
         for (_, value) in record.chat["history"]?["messages"]?.object ?? [:] {
             if let message = ChatMessage(json: value) { loaded[message.id] = message }
@@ -861,6 +995,9 @@ final class ChatController: Identifiable {
               after reply: String? = nil) async -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
+        #if DEBUG
+        guard !sendsNothingForTesting else { return [] }
+        #endif
         // A reply started since the composer handed this over: send it after that one instead of dropping it.
         if isStreaming {
             enqueue(trimmed, attachments: attachments, model: model, also: also, codeInterpreter: codeInterpreter)
@@ -976,6 +1113,9 @@ final class ChatController: Identifiable {
         if let stopping { await stopping.value }
         // So does a stopped turn still being sent, whose run is cancelled once the server answers.
         if let turnRequest { await turnRequest.value }
+        #if DEBUG
+        guard !sendsNothingForTesting else { return }
+        #endif
         guard let app, let api = app.api, !isStreaming, let parent = reply.parentId, let user = messages[parent],
               chatId != nil, messages[reply.id] != nil, failedTurns[reply.id] == nil else { return }
         let model = reply.selectedModelId ?? reply.model ?? app.selectedModelId
@@ -990,10 +1130,12 @@ final class ChatController: Identifiable {
         await app.socket.waitUntilConnected()
         guard app.socket.sessionId != nil else {
             messages[reply.id]?.done = true
+            messages[reply.id]?.error = reply.error
             streamingMessageId = nil
             lastError = "Not connected to the server. Try again in a moment."
             return
         }
+        if reply.error != nil { await clearStoredError(reply.id) }
         var branch = path
         if let i = branch.firstIndex(where: { $0.id == reply.id }) { branch = Array(branch[...i]) }
         // A reply in a column beside the followed one: the conversation up to its question, then it.
@@ -1256,6 +1398,49 @@ final class ChatController: Identifiable {
         }
     }
 
+    /// Where the chat's terminal is, seen from the screen it can use: Tether's screen is its machine's own, and
+    /// Cua Driver's is this Mac's, which the machine is only when it is this Mac's own Tether.
+    private func terminalPlace(_ app: AppModel, cua: Bool) -> AgentGuide.Terminal {
+        guard let machineId else { return .none }
+        guard cua else { return .sameComputer }
+        #if os(macOS)
+        if Machine.isDevice(machineId), app.desktop.isThisMac(machineId, app: app) { return .sameComputer }
+        #endif
+        return .elsewhere(name: app.machines.first { $0.id == machineId }?.name ?? app.deviceNames[machineId] ?? "")
+    }
+
+    /// What the model is told about the Mac with Cua Driver chosen: to do the work itself, or to hand it to the
+    /// model chosen for desktop control.
+    private func cuaGuide(_ app: AppModel, task: String) -> String {
+        // The notes on apps (DesktopSkill) go with the request whose task calls for them, and only where the
+        // chat's own model does the steps they are written in.
+        DesktopSkill.told = []
+        if CuaEngine.chosen == .direct {
+            // Another model takes the whole job only where the person chose that without planning.
+            if app.desktopDelegates, let model = app.desktopModel, !app.desktopPlans {
+                return CuaTool.delegateGuide(model: model.name, withMachine: machineId != nil, planned: false,
+                                             screenOnly: app.desktopModelWorks == .uiTars, foreground: app.cuaForeground,
+                                             functions: app.cuaHasCommands)
+            }
+            DesktopSkill.told = Set(DesktopSkill.matching(task).map(\.id))
+            let skills = DesktopSkill.guide(for: task)
+            let guide = CuaTool.directGuide(withMachine: machineId != nil, foreground: app.cuaForeground,
+                                            delegate: app.desktopDelegates ? app.desktopModel?.name : nil)
+                + (skills.isEmpty ? "" : "\n" + skills)
+            return app.desktopModelId.isEmpty || app.desktopModel != nil || app.models.isEmpty ? guide
+                : guide + "\n" + CuaTool.goneGuide(model: app.desktopModelId)
+        }
+        if app.desktopDelegates, let model = app.desktopModel {
+            return CuaTool.delegateGuide(model: model.name, withMachine: machineId != nil, planned: app.desktopPlans,
+                                         screenOnly: app.desktopModelWorks == .uiTars, foreground: app.cuaForeground,
+                                         functions: app.cuaHasCommands)
+        }
+        let guide = CuaTool.guide(withMachine: machineId != nil, foreground: app.cuaForeground, functions: app.cuaHasCommands)
+        // Chosen but gone from the server: the chat's model does it, and says so.
+        return app.desktopModelId.isEmpty || app.desktopModel != nil || app.models.isEmpty ? guide
+            : guide + "\n" + CuaTool.goneGuide(model: app.desktopModelId)
+    }
+
     /// The request's `messages`: the stored branch, with 1Password's secrets and the person's own system
     /// prompt ahead of it.
     private func requestHistory(turn: [ChatMessage], user: ChatMessage) async -> [JSONValue] {
@@ -1275,20 +1460,19 @@ final class ChatController: Identifiable {
                 history.insert(["role": "system", "content": .string(personal)], at: 0)
             }
         }
-        // The chat's documents as they stand now (the person's edits included), for edits to quote from.
-        if DocumentTool.enabled {
-            await liveDocumentEdit?.flush()
-            if app.documentsToolReady { await convertMarkdownDecks() }
-            let docs = documents
-            let viewing = app.openDocument?.chat === self ? app.openDocument?.documentId : nil
-            let context = [DocumentTool.instructions(canEdit: app.documentsToolReady),
-                           DocumentTool.themesContext(app.userSettings.themes),
-                           DocumentTool.context(docs, viewing: viewing)].compactMap { $0 }.joined(separator: "\n\n")
-            if history.first?["role"]?.string == "system", let existing = history.first?["content"]?.string {
-                history[0] = ["role": "system", "content": .string(existing + "\n\n" + context)]
-            } else {
-                history.insert(["role": "system", "content": .string(context)], at: 0)
-            }
+        // How to write replies, and how to use the server's sub-agents and the machine's tools (AgentGuide).
+        let usesCua = usesThisMacsScreen
+        let withheld = AgentGuide.withholdsScreen(machineId: machineId)
+        // With a screen to use, the model is told to use it last (AgentGuide.screenLast), ahead of how to use it.
+        let tetherScreen = app.desktopDriver == .tether && !withheld && machineId.map(Machine.isDevice) == true
+        let guide = AgentGuide.text(subAgents: app.subAgentsEnabled, machine: machineId != nil, noScreen: withheld,
+                                    screen: usesCua ? false : tetherScreen ? true : nil,
+                                    terminal: terminalPlace(app, cua: usesCua))
+            + (usesCua ? "\n\n" + cuaGuide(app, task: user.content) : app.cuaUnfinished ? "\n\n" + CuaTool.unfinishedGuide : "")
+        if history.first?["role"]?.string == "system", let existing = history.first?["content"]?.string {
+            history[0] = ["role": "system", "content": .string(existing + "\n\n" + guide)]
+        } else {
+            history.insert(["role": "system", "content": .string(guide)], at: 0)
         }
         return history
     }
@@ -1343,7 +1527,6 @@ final class ChatController: Identifiable {
         }
         let filters = activeFilterIds(models: askedModels)
         if !filters.isEmpty { body["filter_ids"] = .array(filters.sorted().map { .string($0) }) }
-        Self.addSkillIds(skillIds, to: &body)
         if app.toolPermissionsEnabled {
             let mode = ToolApprovalMode.resolved(UserDefaults.standard.string(forKey: ToolApprovalMode.storageKey),
                                                  autoEnabled: app.toolAutoReviewEnabled)
@@ -1357,6 +1540,13 @@ final class ChatController: Identifiable {
             params["reasoning_effort"] = .string(effort)
             body["params"] = .object(params)
         }
+        #if DEBUG
+        // For comparing ways of working on the Mac: parameters given to a test build, for chats that use it.
+        if usesThisMacsScreen, let text = ProcessInfo.processInfo.environment["LINDA_DESKTOP_PARAMS"],
+           let extra = (try? JSONDecoder().decode(JSONValue.self, from: Data(text.utf8)))?.object {
+            body["params"] = .object((body["params"]?.object ?? [:]).merging(extra) { _, new in new })
+        }
+        #endif
         // Pictures reach the model with the message itself; the top-level list is for retrieval, as in the web app.
         let retrievalFiles = Self.requestFiles(branch: branch, current: files)
         if !retrievalFiles.isEmpty { body["files"] = .array(retrievalFiles) }
@@ -1508,13 +1698,6 @@ final class ChatController: Identifiable {
             "{{CURRENT_TIMEZONE}}": .string(timeZone.identifier),
             "{{USER_LANGUAGE}}": .string(region.map { "\(language)-\($0)" } ?? language),
         ]
-    }
-
-    /// The skills switched on for the chat, as Open WebUI's + › Skills sends them; left out when none
-    /// (the model's own skills are added by the server).
-    static func addSkillIds(_ ids: Set<String>, to body: inout [String: JSONValue]) {
-        guard !ids.isEmpty else { return }
-        body["skill_ids"] = .array(ids.sorted().map { .string($0) })
     }
 
     /// Action buttons running now, as "action id|message id".
@@ -1735,6 +1918,36 @@ final class ChatController: Identifiable {
         if stopping == task { stopping = nil }
     }
 
+    /// Stops the reply between two uses of the desktop: it waits while one runs (a call without its answer), so
+    /// an action isn't cut in half, but no longer than `DesktopSteer.longestWait`. False when no reply was running,
+    /// or it ended by itself (or the wait was cancelled) while waiting.
+    @discardableResult
+    func stopBetweenDesktopActions() async -> Bool {
+        let start = Date()
+        while !Task.isCancelled {
+            let ids = [streamingMessageId].compactMap { $0 } + streamingPeers
+            let running = ids.contains { DesktopTool.actionRunning(in: messages[$0]?.output ?? []) }
+            switch DesktopSteer.step(streaming: isStreaming, actionRunning: running, waited: Date().timeIntervalSince(start)) {
+            case .send: return false
+            case .wait: try? await Task.sleep(for: .milliseconds(50))
+            case .stop:
+                await stop()
+                return true
+            }
+        }
+        return false
+    }
+
+    /// A note for the model while it works (steering): the running reply is stopped between two uses of the
+    /// desktop and the note is sent as the next message, in the person's own words, so the model looks again
+    /// and goes on with it. With no reply running it is just sent. Nothing is sent when the wait is cancelled.
+    func steer(_ text: String) async {
+        guard let note = DesktopSteer.note(text) else { return }
+        await stopBetweenDesktopActions()
+        guard !Task.isCancelled else { return }
+        await send(note, attachments: [], model: composer.model, also: composer.also, codeInterpreter: composer.codeInterpreter)
+    }
+
     /// Asks Open WebUI to stop generating, as its web app does: every run in the chat, or the runs
     /// this reply started when the chat isn't saved yet. The reply ends and is saved where it stopped.
     private func cancelOnServer() async {
@@ -1811,6 +2024,8 @@ final class ChatController: Identifiable {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, !Task.isCancelled, self.isStreaming else { return }
+                // Its own task, as below: stopping the reply cancels this one.
+                Task { await self.enforceTurnLimit() }
                 if Date().timeIntervalSince(self.lastStreamEvent) > 20 {
                     self.lastStreamEvent = Date()
                     // Its own task: ending the reply cancels this one, which would cancel the reload.
@@ -1829,6 +2044,13 @@ final class ChatController: Identifiable {
            reply.output.contains(where: { ReplyContent.approvalStatuses.contains($0["status"]?.string ?? "") }) {
             return
         }
+        // Ended in an error Linda asks again about: not over yet.
+        if let id, retryAfterError(id) { return }
+        await replyEnded()
+    }
+
+    /// What follows a reply's end: a secret it asked for, the notice, the next queued message.
+    private func replyEnded() async {
         checkSecretRequest()
         onReplyFinished?(self)
         app?.replyFinished(self)
@@ -1837,22 +2059,30 @@ final class ChatController: Identifiable {
 
     #if DEBUG
     /// Tests: a chat with these messages, the last one current.
-    func seed(_ list: [ChatMessage], chatId: String) {
+    func seed(_ list: [ChatMessage], chatId: String?) {
         self.chatId = chatId
         for message in list { messages[message.id] = message }
         currentId = list.last?.id
     }
 
-    /// Tests: applies a chat as the server returned it.
-    func applyForTesting(_ record: ChatRecord, documentSavesBefore: Int? = nil) { apply(record, documentSavesBefore: documentSavesBefore) }
-    #endif
+    /// Tests: the reply's steps so far, as a completion event sets them.
+    func applyOutputForTesting(_ id: String, _ output: [JSONValue]) { updateContent(id) { $0.output = output } }
+    /// Tests: the running reply began this long ago and saw this many context summaries.
+    func turnForTesting(began: Date, summaries: Int) { turnBegan = began; turnSummaries = summaries }
+    /// Tests: the reply `id` counts as being written (nil ends it), with nothing asked of the server.
+    func streamForTesting(_ id: String?) { streamingMessageId = id }
+    /// A made-up conversation shown for a test (the automation hook's fakeDesktopReply): nothing of it is ever
+    /// sent to the server, whatever the test presses (Hand Back, a steering note, Continue).
+    @ObservationIgnored var sendsNothingForTesting = false
 
-    /// Remembers a document edit just saved, for reloads that read the chat before it.
-    func noteDocumentSaved(_ edit: PersonDocumentEdit) {
-        documentSaves += 1
-        savedDocumentEdits.append((documentSaves, edit))
-        if savedDocumentEdits.count > 20 { savedDocumentEdits.removeFirst(savedDocumentEdits.count - 20) }
-    }
+    /// Tests: the agent's to-do list, as the server's `chat:message:todos` event sets it.
+    func todosForTesting(_ list: [TodoItem]) { todos = list }
+
+    /// Tests: applies a chat as the server returned it.
+    func applyForTesting(_ record: ChatRecord) { apply(record) }
+    /// Tests: the reply `id` ended, as after its last event.
+    func finishForTesting(_ id: String) async { await finishReply(id) }
+    #endif
 
     // MARK: Socket events
 
@@ -1901,7 +2131,7 @@ final class ChatController: Identifiable {
         default: return false
         }
         let call = data["tool_call"]
-        if case .confirm = kind, let name = call?["name"]?.string, allowedTools.contains(name) || DocumentTool.isToolName(name) {
+        if case .confirm = kind, let name = call?["name"]?.string, allowedTools.contains(name) {
             reply(.bool(true))
             return true
         }
@@ -1915,6 +2145,30 @@ final class ChatController: Identifiable {
             toolName: call?["name"]?.string,
             reply: reply))
         return true
+    }
+
+    /// Asks once whether a reply may use this Mac's screen (Cua Driver), and answers every call of that reply
+    /// the same way: allowed for the reply, for the rest of the chat (until it is closed or Linda quits) when
+    /// `forChat` offers that, or denied. Nothing is done on the Mac while the card waits.
+    func askForScreen(messageId: String?, forChat: Bool, then: @escaping (Bool) -> Void) {
+        let key = messageId ?? ""
+        if screenAllowed.contains(key) || (forChat && allowedTools.contains(CuaTool.screenPermission)) { then(true); return }
+        if screenDenied.contains(key) { then(false); return }
+        // A second call of the same reply waits on the same card.
+        screenWaiters[key, default: []].append(then)
+        guard screenWaiters[key]?.count == 1 else { return }
+        questions.append(PendingQuestion(
+            messageId: messageId, interactionId: nil, kind: .confirm,
+            title: "Let this reply use this Mac's screen?",
+            message: "The model wants to operate apps on this Mac. Nothing happens there until you allow it. A border around the display shows while it works, and Stop ends it.",
+            arguments: nil,
+            toolName: forChat ? CuaTool.screenPermission : nil,
+            reply: { [weak self] value in
+                guard let self else { return }
+                let allowed = value.bool == true
+                if allowed { screenAllowed.insert(key) } else { screenDenied.insert(key) }
+                for waiter in screenWaiters.removeValue(forKey: key) ?? [] { waiter(allowed) }
+            }))
     }
 
     /// Cancels the questions that match, answering each the way its kind is cancelled.
@@ -1979,7 +2233,7 @@ final class ChatController: Identifiable {
         for (id, message) in messages {
             for item in message.output where item["type"]?.string == "function_call"
                 && item["status"]?.string == "pending" && item["approved"]?.bool != true {
-                guard let name = item["name"]?.string, allowedTools.contains(name) || DocumentTool.isToolName(name),
+                guard let name = item["name"]?.string, allowedTools.contains(name),
                       let callId = item["call_id"]?.string ?? item["id"]?.string,
                       !resolvingCalls.contains(callId) else { continue }
                 resolvingCalls.insert(callId)
@@ -2089,9 +2343,10 @@ final class ChatController: Identifiable {
             guard let id = messageId, messages[id] != nil else { return }
             if let output = data["output"]?.array {
                 updateContent(id) { $0.output = output }
+                #if os(macOS)
+                if DesktopTool.used(in: output) { noteDesktopUse(id) }
+                #endif
                 approveAllowedCalls()
-                announceDocuments(in: id)
-                refreshArtifactsIfNeeded()
             }
             updateContent(id) { $0.applyCompletion(data) }
             if let usage = data["usage"], !usage.isNull { updateContent(id) { $0.usage = usage } }
@@ -2104,12 +2359,24 @@ final class ChatController: Identifiable {
             if data["done"]?.bool == true {
                 messages[id]?.done = true
                 finished.insert(id)
+                if finishedAt[id] == nil { finishedAt[id] = Date() }
                 if streamingMessageId == id { endStreaming() } else if streamingPeers.contains(id) { endPeer(id) }
             }
         case "response:completion":
             guard let id = messageId, messages[id] != nil else { return }
             updateContent(id) { $0.apply(responseEvent: data) }
-            announceDocuments(in: id)
+            #if os(macOS)
+            // The steps of a running reply come this way: the screen or the bar shows with the first use, not at the end.
+            if !desktopNoted.contains(id), DesktopTool.used(in: messages[id]?.output ?? []) { noteDesktopUse(id) }
+            #endif
+        case "chat:tab:open":
+            // The model asked for the machine's screen to be shown (`open` on a desktop call).
+            #if os(macOS)
+            #if DEBUG
+            app?.desktop.trace.append("chat:tab:open \(DesktopCenter.text(data))")
+            #endif
+            if data["kind"]?.string == "desktop", let id = messageId ?? streamingMessageId { noteDesktopUse(id) }
+            #endif
         case "chat:title":
             if let title = data.string, !title.isEmpty {
                 self.title = title
@@ -2163,14 +2430,12 @@ final class ChatController: Identifiable {
         case "chat:message:todos":
             todos = TodoItem.list(data["todos"]?.array ?? [])
         case "context_compaction":
+            if isStreaming { turnSummaries += 1 }
             // The message the summary starts from is marked, as Open WebUI shows "Context compacted" there.
             if let checkpoint = data["checkpoint_message_id"]?.string, messages[checkpoint] != nil {
                 updateContent(checkpoint) { $0.contextSummary = data["context_summary"]?.string ?? "" }
+                compacted = (checkpoint, ChatContextRing.reported(path)?.used)
             }
-        case "linda:artifact":
-            receiveArtifact(data)
-        case "linda:comment":
-            documentComments.receive(data, chatId: chatId)
         case "chat:message:favorite":
             if let id = messageId, let favorite = data["favorite"]?.bool { updateContent(id) { $0.favorite = favorite } }
         case "chat:runs:cancel":
@@ -2387,8 +2652,6 @@ struct ChatTools: Codable {
     var filterIds: Set<String>
     /// Added later: saved switches from before it have none.
     var filtersOff: Set<String>?
-    /// Added later, like `filtersOff`.
-    var skillIds: Set<String>?
 
     static func load(_ chatId: String) -> ChatTools? {
         UserDefaults.standard.data(forKey: "chat.tools." + chatId).flatMap { try? JSONDecoder().decode(ChatTools.self, from: $0) }

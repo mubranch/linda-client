@@ -18,8 +18,6 @@ final class APIClient: Sendable {
         self.token = token
     }
 
-    func withToken(_ token: String?) -> APIClient { APIClient(baseURL: baseURL, token: token) }
-
     /// Posted (with this client as `object`) when a request that carried a token gets 401: the session expired or was revoked.
     static let unauthorizedNotification = Notification.Name("Linda.unauthorized")
 
@@ -49,7 +47,8 @@ final class APIClient: Sendable {
             }
             var message = HTTPURLResponse.localizedString(forStatusCode: status).capitalized
             if let json = try? JSONDecoder().decode(JSONValue.self, from: data) {
-                message = json["detail"]?.string ?? json["detail"]?[0]?["msg"]?.string ?? json["message"]?.string ?? message
+                message = json["detail"]?.string ?? json["detail"]?[0]?["msg"]?.string ?? json["message"]?.string
+                    ?? json["error"]?.string ?? message
             }
             throw APIError(status: status, message: message)
         }
@@ -75,9 +74,10 @@ final class APIClient: Sendable {
         try await decode(T.self, from: try await send(request("GET", path, query: query), reportsUnauthorized: reportsUnauthorized))
     }
 
+    /// `timeout` is how many seconds the server gets to answer, for a request the usual 60 are too short for.
     @discardableResult
-    func post<T: Decodable>(_ path: String, body: JSONValue? = nil, as: T.Type = T.self) async throws -> T {
-        try await decode(T.self, from: try await postRaw(path, body: body))
+    func post<T: Decodable>(_ path: String, body: JSONValue? = nil, as: T.Type = T.self, timeout: TimeInterval? = nil) async throws -> T {
+        try await decode(T.self, from: try await postRaw(path, body: body, timeout: timeout))
     }
 
     /// JSONValue responses (most of them, including the largest) are parsed off the main actor. Other types
@@ -91,8 +91,9 @@ final class APIClient: Sendable {
         try JSONValue.parse(data)
     }
 
-    private func postRaw(_ path: String, body: JSONValue?) async throws -> Data {
+    private func postRaw(_ path: String, body: JSONValue?, timeout: TimeInterval? = nil) async throws -> Data {
         var req = request("POST", path)
+        if let timeout { req.timeoutInterval = timeout }
         if let body {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.httpBody = try JSONEncoder().encode(body)
@@ -102,6 +103,11 @@ final class APIClient: Sendable {
 
     func delete(_ path: String) async throws {
         _ = try await send(request("DELETE", path))
+    }
+
+    @discardableResult
+    func patch<T: Decodable>(_ path: String, as: T.Type = T.self) async throws -> T {
+        try await decode(T.self, from: try await send(request("PATCH", path)))
     }
 
     private func multipart(_ path: String, fileURL: URL, fields: [String: String] = [:], query: [String: String] = [:]) async throws -> Data {
@@ -184,6 +190,36 @@ final class APIClient: Sendable {
         req.url = req.url.flatMap { URL(string: $0.absoluteString + "/\(escaped)/files/cwd") }
         req.timeoutInterval = 6
         return (try? await send(req, reportsUnauthorized: false)) != nil
+    }
+
+    /// A machine's address under Open WebUI's proxy (`/api/v1/machines/<id>/<path>`), the id escaped once.
+    private func machineURL(_ id: String, _ path: String) -> URL? {
+        let escaped = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/", ":"])) ?? id
+        let base = request("GET", "/api/v1/machines").url?.absoluteString ?? ""
+        return URL(string: base + "/\(escaped)/\(path)")
+    }
+
+    /// A machine's desktop as Open Terminal describes it (`GET /desktop`): the picture's size, how it is sent
+    /// (`transport`: `frames` for a real screen, `vnc` for a virtual Linux one), and whether the picture has the
+    /// pointer in it. Starts the desktop when it isn't running. A 401 or 403 here is the machine's (a missing
+    /// macOS permission answers 403), so it doesn't sign out.
+    func machineDesktop(_ id: String, chatId: String?) async throws -> JSONValue {
+        guard let url = machineURL(id, "desktop") else { throw APIError(status: 0, message: "Couldn't reach the machine") }
+        var req = request("GET", "/api/v1/machines")
+        req.url = url
+        req.timeoutInterval = 30
+        if let chatId { req.setValue(chatId, forHTTPHeaderField: "X-Session-Id") }
+        let data = try await send(req, reportsUnauthorized: false)
+        return try await Self.parseJSON(data)
+    }
+
+    /// The websocket a machine's screen is watched and driven through (`/desktop/stream`). The session goes
+    /// in the first message, not in the address or a header.
+    func machineDesktopStream(_ id: String) -> URL? {
+        guard let url = machineURL(id, "desktop/stream"),
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        components.scheme = components.scheme == "http" ? "ws" : "wss"
+        return components.url
     }
 
     /// Saves the chat's machine on the server, where Open WebUI's web app keeps it (`chat.machine_id`).
@@ -433,6 +469,16 @@ final class APIClient: Sendable {
     func renameFolder(_ id: String, name: String) async throws {
         let _: JSONValue = try await post("/api/v1/folders/\(id)/update", body: ["name": .string(name)])
     }
+    /// One folder with its settings (`data`), which the list leaves out.
+    func folder(_ id: String) async throws -> JSONValue { try await get("/api/v1/folders/\(id)") }
+    /// Changes a folder's name and settings. The server merges `data` into what it has.
+    func updateFolder(_ id: String, name: String, data: [String: JSONValue]) async throws {
+        let _: JSONValue = try await post("/api/v1/folders/\(id)/update", body: ["name": .string(name), "data": .object(data)])
+    }
+    /// Moves a folder into another one, or to the top with nil. The server refuses a move into itself or a subfolder.
+    func moveFolder(_ id: String, toParent parentId: String?) async throws {
+        let _: JSONValue = try await post("/api/v1/folders/\(id)/update/parent", body: ["parent_id": parentId.map { .string($0) } ?? .null])
+    }
     func setFolderExpanded(_ id: String, _ expanded: Bool) async throws {
         let _: JSONValue = try await post("/api/v1/folders/\(id)/update/expanded", body: ["is_expanded": .bool(expanded)])
     }
@@ -444,10 +490,6 @@ final class APIClient: Sendable {
     /// Moves a chat into a folder, or out of any folder with nil.
     func moveChat(_ id: String, toFolder folderId: String?) async throws {
         let _: JSONValue = try await post("/api/v1/chats/\(id)/folder", body: ["folder_id": folderId.map { .string($0) } ?? .null])
-    }
-    /// Sets top-level fields of a chat's stored data; the server keeps the rest.
-    func updateChatFields(_ id: String, _ fields: [String: JSONValue]) async throws {
-        let _: JSONValue = try await post("/api/v1/chats/\(id)", body: ["chat": .object(fields)])
     }
     func markAllChatsRead() async throws { let _: JSONValue = try await post("/api/v1/chats/read") }
     func markChatUnread(_ id: String) async throws { let _: JSONValue = try await post("/api/v1/chats/\(id)/unread") }
@@ -531,9 +573,6 @@ final class APIClient: Sendable {
     func saveFeedback(_ feedback: JSONValue, id: String?) async throws -> JSONValue {
         if let id { return try await post("/api/v1/evaluations/feedback/\(id)", body: feedback) }
         return try await post("/api/v1/evaluations/feedback", body: feedback)
-    }
-    func updateMessageContent(_ messageId: String, inChat id: String, content: String) async throws {
-        let _: JSONValue = try await post("/api/v1/chats/\(id)/messages/\(messageId)", body: ["content": .string(content)])
     }
 
     // MARK: Valves
@@ -835,7 +874,8 @@ extension ChatRecord {
         }
         let sequences = json["stream_sequences"]?.object?.compactMapValues(\.int)
         self.init(id: id, title: title, chat: chat, pinned: pinned, archived: archived, runIds: runIds,
-                  streamSequences: sequences?.isEmpty == false ? sequences : nil)
+                  streamSequences: sequences?.isEmpty == false ? sequences : nil,
+                  todos: json["todos"].flatMap { $0.array == nil ? nil : $0 })
     }
 }
 

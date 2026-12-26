@@ -1,3 +1,4 @@
+#if os(macOS)
 import XCTest
 
 /// XCUITest route for the Mac app. Needs Automation Mode, which this Mac asks a person to authorize
@@ -29,3 +30,4 @@ final class SmokeUITests: XCTestCase {
         XCTAssertTrue(copy.waitForExistence(timeout: 120), "the reply never finished (no Copy under it)")
     }
 }
+#endif

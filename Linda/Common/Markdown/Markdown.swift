@@ -1,8 +1,8 @@
 import Foundation
 
-/// Linda's Markdown: one dialect for chat replies, docs and slides, read by one parser.
-/// Chat, the doc reader, the doc editor and slides all classify lines with `Markdown.line(_:)` and
-/// read inline marks with `Markdown.inline(_:)`, so whatever a model writes looks the same everywhere.
+/// Linda's Markdown: one dialect, read by one parser.
+/// Everything that shows Markdown classifies lines with `Markdown.line(_:)` and reads inline marks with
+/// `Markdown.inline(_:)`, so whatever a model writes looks the same everywhere.
 ///
 /// Blocks
 ///     # Heading … ###### Heading
@@ -13,7 +13,7 @@ import Foundation
 ///     ```lang … ```  or ~~~           code, closed by the same mark at least as long; ```mermaid draws a diagram
 ///     $$ … $$  or \[ … \]             display math
 ///     | a | b |  then |---|:--:|      a table (alignment from the colons)
-///     ---  ***  ___                   a rule (in a deck, a line of --- starts the next slide)
+///     ---  ***  ___                   a rule
 ///     a blank line                    ends a paragraph
 ///
 /// Inline: **bold**, *italic*, ~~strike~~, `code`, [link](url), ==highlight==, $math$ or \( math \),
@@ -220,6 +220,16 @@ enum Markdown {
                         text += "\n" + lines[index].trimmingCharacters(in: .whitespaces)
                         index += 1
                     }
+                    // So do paragraphs indented under it after a blank line; "\n\n" parts them in the item's text.
+                    while let next = paragraphUnderItem(item) {
+                        index = next
+                        var part: [String] = []
+                        while index < lines.count, kinds[index] == .text, Self.indent(of: lines[index]) > item.indent {
+                            part.append(lines[index].trimmingCharacters(in: .whitespaces))
+                            index += 1
+                        }
+                        text += "\n\n" + part.joined(separator: "\n")
+                    }
                     while let last = listIndents.last, last > item.indent { listIndents.removeLast() }
                     if listIndents.last != item.indent { listIndents.append(item.indent) }
                     add(.bullet(text, ordered: item.ordered ? item.marker.replacingOccurrences(of: ")", with: ".") : nil,
@@ -249,6 +259,18 @@ enum Markdown {
                 }
             }
             return nodes
+        }
+
+        static func indent(of line: String) -> Int { line.prefix { $0 == " " || $0 == "\t" }.count }
+
+        /// Where a paragraph that belongs to `item` starts: after blank lines, text indented past the item's
+        /// marker (not a table or display math, which stand on their own).
+        func paragraphUnderItem(_ item: Item) -> Int? {
+            var next = index
+            while next < lines.count, kinds[next] == .blank { next += 1 }
+            guard next > index, next < lines.count, kinds[next] == .text, Self.indent(of: lines[next]) > item.indent,
+                  !Self.opensMath(lines[next]), !Self.startsTable(lines, at: next) else { return nil }
+            return next
         }
 
         static func opensMath(_ line: String) -> Bool {
@@ -323,6 +345,66 @@ enum Markdown {
     }
 
     static let citationScheme = "linda-cite"
+
+    private static let rangeDash = try! NSRegularExpression(pattern: #"(?<=\d)([–-])(?=[$€£]?\d)"#)
+
+    /// The text with a word joiner on both sides of the dash in a range of figures ("$3,000–$6,000", "10-15"),
+    /// so a line never ends at the dash.
+    static func keepingRangesTogether(_ text: String) -> String {
+        guard text.contains("–") || text.contains("-") else { return text }
+        return rangeDash.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..., in: text),
+                                                  withTemplate: "\u{2060}$1\u{2060}")
+    }
+
+    /// The text of a block that is still arriving, with the marks it has opened closed (or a mark that has only
+    /// just arrived left out), so a streaming reply shows bold, italic, code and links as they will be instead of
+    /// their asterisks, backticks and brackets until the closing mark comes.
+    static func closingOpenMarks(_ text: String) -> String {
+        var out = text
+        // A link whose address is still arriving shows as its text.
+        if let open = out.range(of: #"\[([^\]\n]*)\]\([^)\n]*$"#, options: .regularExpression) {
+            let label = out[open].dropFirst().prefix { $0 != "]" }
+            out.replaceSubrange(open, with: label)
+        }
+        // Marks count outside code; an open code span takes everything after it.
+        var marks: [String] = []
+        var codeOpen = false
+        var index = out.startIndex
+        while index < out.endIndex {
+            let character = out[index]
+            if character == "`" {
+                codeOpen.toggle()
+                index = out.index(after: index)
+                continue
+            }
+            guard !codeOpen, character == "*" || character == "~" else { index = out.index(after: index); continue }
+            let run = out[index...].prefix { $0 == character }
+            let end = out.index(index, offsetBy: run.count)
+            defer { index = end }
+            let mark = String(run.prefix(character == "~" ? 2 : 3))
+            if character == "~", run.count < 2 { continue }
+            if let last = marks.last, last == mark {
+                marks.removeLast()
+            } else if end < out.endIndex, !out[end].isWhitespace {
+                // Opens only when text follows it directly, as in "2 * 3" it doesn't.
+                marks.append(mark)
+            } else if end == out.endIndex {
+                // The start of a mark with its text still to come, or the first half of a closing one.
+                out.removeSubrange(index..<end)
+                return closing(out, marks, codeOpen)
+            }
+        }
+        return closing(out, marks, codeOpen)
+    }
+
+    private static func closing(_ text: String, _ marks: [String], _ codeOpen: Bool) -> String {
+        var out = text
+        if codeOpen { out += "`" }
+        // A mark closes against text, not a space.
+        if !marks.isEmpty { while out.last == " " { out.removeLast() } }
+        for mark in marks.reversed() { out += mark }
+        return out
+    }
 
     /// Marks ==highlighted== text.
     enum Highlight: AttributedStringKey {
@@ -405,8 +487,10 @@ enum Markdown {
     /// Adjacent references like [1#52][1#72] or [3], [38] become one marker. With `known`, a marker
     /// none of whose numbers is a known source stays as written.
     static func linkCitations(_ text: String, known: Set<Int>? = nil) -> String {
+        let text = pillSourceSentences(text)
         guard text.contains("["), text.contains(where: \.isNumber) else { return text }
         var out = ""
+        // (A link's address is never split here: a backtick in one would be percent-encoded.)
         for (i, segment) in text.components(separatedBy: "`").enumerated() {
             if i > 0 { out += "`" }
             guard i % 2 == 0 else { out += segment; continue }
@@ -415,10 +499,67 @@ enum Markdown {
         return out
     }
 
+    /// "Sources: [PUBG](https://…), [Manor Lords](https://…), and [WARDOGS](https://…)." closing a line, with
+    /// plain links and no citation numbers: the label, the marks between and the full stop go, and each link
+    /// is a pill with the link's own words (he asked for pills in place of source links, without the word).
+    private static let sourceSentence = try! NSRegularExpression(
+        pattern: #"(?<=^|[ \t])[*_]{0,2}(?:Sources?|References?)[*_]{0,2}[ \t]*:[*_]{0,2}[ \t]*((?:\[[^\]\n\u200A][^\]\n]*\]\(https?://[^)\s]+\)(?:[ \t]*[;,][ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+)?)+)\.?[ \t]*$"#,
+        options: [.anchorsMatchLines, .caseInsensitive])
+    private static let plainLink = try! NSRegularExpression(pattern: #"\[([^\]\n]+)\]\((https?://[^)\s]+)\)"#)
+
+    static func pillSourceSentences(_ text: String) -> String {
+        guard text.contains("](http"), text.range(of: "source", options: .caseInsensitive) != nil
+                || text.range(of: "reference", options: .caseInsensitive) != nil else { return text }
+        let ns = text as NSString
+        var out = ""
+        var last = 0
+        func encoded(_ value: String) -> String { value.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? value }
+        for match in sourceSentence.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: last, length: match.range.location - last))
+            last = NSMaxRange(match.range)
+            let links = ns.substring(with: match.range(at: 1)) as NSString
+            out += plainLink.matches(in: links as String, range: NSRange(location: 0, length: links.length)).map {
+                let name = links.substring(with: $0.range(at: 1)).trimmingCharacters(in: CharacterSet(charactersIn: "*_` "))
+                return "[\u{200A}source](\(sourceLinkScheme):\(encoded(links.substring(with: $0.range(at: 2))))/\(encoded(name)))"
+            }.joined(separator: " ")
+        }
+        return out + ns.substring(from: last)
+    }
+
+    /// A link the model wrote to a page and then cited, as in "[Wikipedia](https://…) [1]": the source twice.
+    private static let citedLinkPattern = try! NSRegularExpression(
+        pattern: #"\[[^\]\n]+\]\((https?://[^)\s]+)\)[ \u00A0]?(\[(\d+(?:#[^,\]\s]+)?(?:,\s*\d+(?:#[^,\]\s]+)?)*)\](?!\())"#)
+    /// A page shown as a pill of its own: the address, percent-encoded, after this scheme.
+    static let sourceLinkScheme = "linda-source"
+
+    /// A cited link shows once, as a pill: the citation alone when the reply has that source, and otherwise
+    /// (a source of an earlier reply, or sources that have not arrived yet) a pill of the page itself, so
+    /// neither the link's words nor a bare "[1]" is left beside it.
+    static func mergeCitedLinks(_ segment: String, known: Set<Int>?) -> String {
+        guard segment.contains("](") else { return segment }
+        let ns = segment as NSString
+        var out = ""
+        var last = 0
+        for match in citedLinkPattern.matches(in: segment, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: last, length: match.range.location - last))
+            last = NSMaxRange(match.range)
+            let numbers = ns.substring(with: match.range(at: 3)).split(separator: ",")
+                .compactMap { Int($0.split(separator: "#").first?.trimmingCharacters(in: .whitespaces) ?? "") }
+            if let known, numbers.contains(where: known.contains) {
+                out += ns.substring(with: match.range(at: 2))
+            } else {
+                let page = ns.substring(with: match.range(at: 1))
+                out += "[\u{200A}source](\(sourceLinkScheme):\(page.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? page))"
+            }
+        }
+        return out + ns.substring(from: last)
+    }
+
     private static func linkSegment(_ segment: String, known: Set<Int>?) -> String {
+        let segment = mergeCitedLinks(segment, known: known)
         let ns = segment as NSString
         let matches = citationPattern.matches(in: segment, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return segment }
+        guard !matches.isEmpty else { return dropPillSeparators(segment) }
         func number(_ id: String) -> Int? { Int(id.split(separator: "#").first?.trimmingCharacters(in: .whitespaces) ?? "") }
         func fits(_ regex: NSRegularExpression, _ gap: String) -> Bool {
             regex.firstMatch(in: gap, range: NSRange(location: 0, length: (gap as NSString).length)) != nil
@@ -454,8 +595,36 @@ enum Markdown {
             out += "[\u{200A}\(label)](\(citationScheme):\(encoded))"
         }
         out += ns.substring(from: last)
-        return out
+        return dropPillSeparators(out)
     }
+
+    /// A semicolon or comma between two pills, as in "[Wikipedia](…) [1]; [Thomas Cook](…) [2]": the pills
+    /// stand apart on their own, so the mark between them goes.
+    private static let pillSeparator = try! NSRegularExpression(
+        pattern: #"(\]\((?:linda-cite|linda-source):[^)\s]*\))\s*[;,]\s*(?=\[\u200A)"#)
+    private static func dropPillSeparators(_ text: String) -> String {
+        guard text.contains(citationScheme) || text.contains(sourceLinkScheme) else { return text }
+        let joined = pillSeparator.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: (text as NSString).length),
+                                                            withTemplate: "$1 ")
+        // A closing "Sources: A; B." line is only its pills: no label and no full stop (he asked for both gone).
+        let ns = joined as NSString
+        var out = ""
+        var last = 0
+        for match in sourcesLine.matches(in: joined, range: NSRange(location: 0, length: ns.length)) {
+            out += ns.substring(with: NSRange(location: last, length: match.range.location - last))
+            last = NSMaxRange(match.range)
+            let pills = ns.substring(with: match.range(at: 1))
+            out += pillLink.matches(in: pills, range: NSRange(location: 0, length: (pills as NSString).length))
+                .map { (pills as NSString).substring(with: $0.range) }.joined(separator: " ")
+        }
+        return out + ns.substring(from: last)
+    }
+
+    private static let pillLink = try! NSRegularExpression(pattern: #"\[\u200A[^\]]*\]\((?:linda-cite|linda-source):[^)\s]*\)"#)
+    /// A line that is a "Sources" label and then nothing but pills.
+    private static let sourcesLine = try! NSRegularExpression(
+        pattern: #"^[ \t]*(?:[-*] )?[*_]{0,2}(?:Sources?|References?)[*_]{0,2}[ \t]*:?[*_]{0,2}[ \t]*((?:\[\u200A[^\]]*\]\((?:linda-cite|linda-source):[^)\s]*\)(?:[ \t;,.]|and\b)*)+)$"#,
+        options: [.anchorsMatchLines, .caseInsensitive])
 }
 
 /// A value an `NSCache` can hold.

@@ -274,80 +274,13 @@ final class StubServer: URLProtocol {
         let chat = ChatController(app: app)
         chat.seed([], chatId: "c")
         // selectMachine remembers the pick for new chats; the app's own value is put back after.
-        let remembered = UserDefaults.standard.string(forKey: ChatController.lastMachineKey)
-        defer { UserDefaults.standard.set(remembered, forKey: ChatController.lastMachineKey) }
+        let remembered = MachineDefault.stored()
+        defer { MachineDefault.store(remembered) }
         let load = Task { await chat.load() }
         while !chat.isLoading { await Task.yield() }
         chat.selectMachine("new")
         await load.value
         #expect(chat.machineId == "new")
-    }
-
-    /// Saving a document edit keeps the edits another device saved since this one read the chat: the server
-    /// replaces the whole list, so it's merged with the server's copy first.
-    @Test @MainActor func aDocumentEditKeepsAnotherDevicesEdits() async throws {
-        URLProtocol.registerClass(StubServer.self)
-        defer { URLProtocol.unregisterClass(StubServer.self) }
-        let theirs = #"{"id":"edit-a","documentId":"d","basedOn":"v1","title":"T","content":"From the Mac","date":1}"#
-        StubServer.routes = [
-            "GET /api/v1/chats/c": (200, #"{"id":"c","title":"T","archived":false,"chat":{"linda_documents":["# + theirs + #"],"history":{"messages":{}}}}"#),
-            "POST /api/v1/chats/c": (200, #"{"id":"c","title":"T","archived":false,"chat":{}}"#),
-        ]
-        StubServer.bodies = [:]
-        let app = AppModel()
-        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
-        let chat = ChatController(app: app)
-        chat.seed([], chatId: "c")
-        try await chat.saveDocumentEdit(documentId: "d", basedOn: "v1", title: "T", content: "From the iPhone")
-        let posted = try JSONDecoder().decode(JSONValue.self, from: StubServer.bodies["POST /api/v1/chats/c"] ?? Data())
-        let ids = posted["chat"]?["linda_documents"]?.array?.compactMap { $0["id"]?.string } ?? []
-        #expect(ids.contains("edit-a"))
-        #expect(ids.count == 2)
-        #expect(chat.documentEdits.contains { $0.id == "edit-a" })
-    }
-
-    /// A reload of the chat while a document edit is being saved (a reply ending) keeps the edit, on the server and here.
-    @Test @MainActor func aReloadDuringADocumentSaveKeepsTheEdit() async throws {
-        URLProtocol.registerClass(StubServer.self)
-        defer { URLProtocol.unregisterClass(StubServer.self) }
-        let get = "GET /api/v1/chats/c"
-        let record = #"{"id":"c","title":"T","archived":false,"chat":{"linda_documents":[],"history":{"messages":{}}}}"#
-        StubServer.routes = [get: (200, record), "POST /api/v1/chats/c": (200, #"{"id":"c","title":"T","archived":false,"chat":{}}"#)]
-        StubServer.bodies = [:]
-        StubServer.held = [get]
-        let app = AppModel()
-        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
-        let chat = ChatController(app: app)
-        chat.seed([], chatId: "c")
-        let save = Task { try await chat.saveDocumentEdit(documentId: "d", basedOn: "v1", title: "T", content: "Mine") }
-        while !StubServer.isWaiting(get) { await Task.yield() }
-        chat.applyForTesting(try JSONDecoder().decode(ChatRecord.self, from: Data(record.utf8)))
-        StubServer.release(get)
-        try await save.value
-        StubServer.held = []
-        let posted = try JSONDecoder().decode(JSONValue.self, from: StubServer.bodies["POST /api/v1/chats/c"] ?? Data())
-        #expect(posted["chat"]?["linda_documents"]?.array?.count == 1)
-        #expect(chat.documentEdits.map(\.content) == ["Mine"])
-    }
-
-    /// A reload that read the chat before a document edit was saved, and answers after the save: the edit stays.
-    @Test @MainActor func aReloadReadBeforeADocumentSaveKeepsTheEdit() async throws {
-        URLProtocol.registerClass(StubServer.self)
-        defer { URLProtocol.unregisterClass(StubServer.self) }
-        let record = #"{"id":"c","title":"T","archived":false,"chat":{"linda_documents":[],"history":{"messages":{}}}}"#
-        StubServer.routes = ["GET /api/v1/chats/c": (200, record), "POST /api/v1/chats/c": (200, #"{"id":"c","title":"T","archived":false,"chat":{}}"#)]
-        let app = AppModel()
-        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
-        let chat = ChatController(app: app)
-        chat.seed([], chatId: "c")
-        let readAt = chat.documentSaves
-        try await chat.saveDocumentEdit(documentId: "d", basedOn: "v1", title: "T", content: "Mine")
-        chat.applyForTesting(try JSONDecoder().decode(ChatRecord.self, from: Data(record.utf8)), documentSavesBefore: readAt)
-        #expect(chat.documentEdits.map(\.content) == ["Mine"])
-        // A copy read after the save no longer needs it kept: the server's list is the truth then.
-        chat.applyForTesting(try JSONDecoder().decode(ChatRecord.self, from: Data(record.utf8)), documentSavesBefore: chat.documentSaves)
-        #expect(chat.documentEdits.isEmpty)
-        StubServer.bodies = [:]
     }
 
     /// An archived chat opened from search (in none of the loaded lists) is known as archived, so its menu says
@@ -544,8 +477,8 @@ final class StubServer: URLProtocol {
         await app.accessUpdated()
         #expect(app.user?.role == "user")
         // Signing out locally forgets the last machine picked: the real value is put back after.
-        let lastMachine = UserDefaults.standard.object(forKey: ChatController.lastMachineKey)
-        defer { UserDefaults.standard.set(lastMachine, forKey: ChatController.lastMachineKey) }
+        let lastMachine = MachineDefault.stored()
+        defer { MachineDefault.store(lastMachine) }
         // Demoted to pending: no access any more, so the signed-in window goes (the saved session stays, as the
         // web keeps its token and shows the pending page).
         StubServer.routes = ["GET /api/v1/auths/": (200, #"{"id":"u","name":"N","email":"e@x.test","role":"pending"}"#)]
@@ -640,58 +573,5 @@ final class StubServer: URLProtocol {
         await send.value
         #expect(app.draft.composer.text.contains("Typed"))
         #expect(app.draft.composer.text.contains("Lost?"))
-    }
-}
-
-extension StubServerTests {
-    /// Linda writes the comments (merged with the server's copy) while the tool appends the model's reply: the write
-    /// that read the server before the reply landed is followed by one with the reply, once its event arrives.
-    @MainActor @Test func aCommentWriteNeverDropsTheToolsReply() async throws {
-        URLProtocol.registerClass(StubServer.self)
-        defer { URLProtocol.unregisterClass(StubServer.self); StubServer.held = []; StubServer.bodies = [:] }
-        func record(_ threads: [DocCommentThread]) -> String {
-            let chat: JSONValue = ["id": "c1", "title": "T", "archived": false, "chat": ["linda_comments": DocumentCommentStore.json(threads)]]
-            return String(decoding: try! JSONEncoder().encode(chat), as: UTF8.self)
-        }
-        let person = DocComment(id: "c1", author: .person, text: "Source?", date: 1)
-        let original = DocCommentThread(id: "thread-1", documentId: "orbits", anchor: DocCommentAnchor(quote: "q", prefix: "", suffix: ""),
-                                        comments: [person], created: 1, updated: 1)
-        var replied = original
-        replied.comments.append(DocComment(id: "comment-m", author: .model("Fable"), text: "Added it.", date: 5))
-        replied.updated = 5
-        StubServer.routes = ["GET /api/v1/chats/c1": (200, record([original])), "POST /api/v1/chats/c1": (200, "{}")]
-        StubServer.held = ["GET /api/v1/chats/c1"]
-        let app = AppModel()
-        app.useForTesting(api: APIClient(baseURL: URL(string: "https://stub.linda.test")!, token: "t"))
-        let chat = ChatController(app: app)
-        chat.seed([ChatMessage(id: "u1", parentId: nil, role: "user", content: "hi", done: true)], chatId: "c1")
-        let comments = chat.documentComments
-        comments.load(from: DocumentCommentStore.json([original]))
-        // The person resolves the thread: Linda reads the server's copy (no reply yet)…
-        comments.setResolved("thread-1", true)
-        for _ in 0..<200 where !StubServer.isWaiting("GET /api/v1/chats/c1") { try await Task.sleep(for: .milliseconds(10)) }
-        #expect(StubServer.isWaiting("GET /api/v1/chats/c1"))
-        // …the tool appends its reply on the server meanwhile…
-        StubServer.routes["GET /api/v1/chats/c1"] = (200, record([replied]))
-        StubServer.held = []
-        // …and Linda's stale read answers, so its write leaves the reply out…
-        StubServer.release("GET /api/v1/chats/c1")
-        for _ in 0..<300 where StubServer.bodies["POST /api/v1/chats/c1"] == nil { try await Task.sleep(for: .milliseconds(10)) }
-        let stale = StubServer.bodies["POST /api/v1/chats/c1"].flatMap { try? JSONValue.parse($0) }
-        #expect(DocumentCommentStore.threads(from: stale?["chat"]?["linda_comments"]).first?.comments.count == 1)
-        StubServer.bodies["POST /api/v1/chats/c1"] = nil
-        // …until the reply's event arrives: the threads are written again, merged with the server's copy.
-        chat.handle(["chat_id": "c1", "message_id": "u1",
-                     "data": ["type": "linda:comment", "data": ["chat_id": "c1", "doc": "orbits", "thread": DocumentCommentStore.json(replied)]]])
-        var written: [DocCommentThread] = []
-        for _ in 0..<300 {
-            if let body = StubServer.bodies["POST /api/v1/chats/c1"], let json = try? JSONValue.parse(body) {
-                written = DocumentCommentStore.threads(from: json["chat"]?["linda_comments"])
-                if written.first?.comments.contains(where: { $0.id == "comment-m" }) == true { break }
-            }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        #expect(written.first?.comments.map(\.id) == ["c1", "comment-m"], "the stored copy keeps the tool's reply")
-        #expect(comments.thread("thread-1")?.comments.last?.author == .model("Fable"))
     }
 }

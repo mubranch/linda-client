@@ -37,11 +37,11 @@ struct ChatView: View {
             else { app.showSubAgents() }
         } label: {
             HStack(spacing: 3) {
-                Image(systemName: "text.append")
+                Image(systemName: "square.stack.3d.up")
                 if active > 0 { Text("\(active)").monospacedDigit() }
             }
         }
-        .help(active > 0 ? "Sub-agents (\(active) working)" : "Sub-agents")
+        .help(active > 0 ? "Show sub-agents (\(active) working)" : "Show sub-agents")
         .accessibilityLabel(active > 0 ? "Sub-agents, \(active) working" : "Sub-agents")
         .uiTestID("chat.subAgents")
     }
@@ -54,18 +54,18 @@ struct ChatView: View {
         // when the split closes some other way, as Open as Chat does).
         Button { app.toggleSplitView(onNewChat: chat.chatId == nil) } label: {
             Label("Split View", systemImage: "square.split.2x1")
-                .foregroundStyle(app.isSplit ? Color.accentColor : Palette.secondaryText)
+                .foregroundStyle(app.isSplit ? Palette.primary : Palette.secondaryText)
         }
         .accessibilityAddTraits(app.isSplit ? .isSelected : [])
         .help(app.isSplit ? "Close split view"
-              : chat.chatId == nil ? "Split view: two new chats side by side" : "Split view: drop a chat beside this one")
+              : chat.chatId == nil ? "Open two new chats side by side" : "Split window to show another chat beside this one")
         .uiTestID("chat.split")
     }
     #endif
 
     var body: some View {
         page
-        .navigationTitle(chat.chatId == nil ? "" : chat.title)
+        .pageTitle(chat.chatId == nil ? "" : chat.title)
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
         #endif
@@ -75,11 +75,17 @@ struct ChatView: View {
             }
         }
         .toolbar {
+            #if os(macOS)
+            ChatControls(app: app, chat: chat)
+            ToolbarGap()
+            ToolbarItemGroup(placement: .primaryAction) {
+                if !subAgentThreads.isEmpty { subAgentsButton }
+                splitButton
+            }
+            #else
             if !subAgentThreads.isEmpty {
                 ToolbarItem(placement: subAgentsPlacement) { subAgentsButton }
             }
-            #if os(macOS)
-            ToolbarItem(placement: .primaryAction) { splitButton }
             #endif
         }
         #if os(iOS)
@@ -147,14 +153,22 @@ struct ChatView: View {
     /// when the first Send turns the page into the conversation: the large bar in the middle becomes the
     /// bar under the transcript with the same text field, so its focus and what's typed carry over.
     private var page: some View {
+        #if os(macOS)
+        // On the Mac a new chat is a blank chat: an empty page with the same bar at the bottom as any conversation.
+        let empty = false
+        #else
         let empty = isEmptyPage
+        #endif
         return ZStack(alignment: .bottom) {
-            if empty {
+            if isEmptyPage {
                 Color.clear
             } else {
                 conversation
             }
             VStack(spacing: 0) {
+                #if os(macOS)
+                bar(empty: false)
+                #else
                 if empty {
                     // The greeting above the bar; it gives way when the keyboard leaves no room.
                     ViewThatFits(in: .vertical) {
@@ -178,6 +192,7 @@ struct ChatView: View {
                     }
                     .frame(maxHeight: .infinity, alignment: .top)
                 }
+                #endif
             }
             // Room on each side on a new chat: the composer never runs to the window's edges
             // (on a phone, the usual margin, so the composer and greeting keep their width).
@@ -186,19 +201,36 @@ struct ChatView: View {
         }
     }
 
+    /// The pane's width, for the bar's side margin.
+    @State private var paneWidth: CGFloat = 0
+
     /// The chat bar: large on a new chat, under the transcript once there's a conversation.
     private func bar(empty: Bool) -> some View {
         VStack(spacing: 6) {
             if !empty, let error = chat.lastError {
                 Text(error)
-                    .font(.caption)
+                    .textRole(.small)
                     .foregroundStyle(.red)
             }
-            ChatBar(style: empty ? .large : .inline, state: composer, chat: chat, onVoice: { showingVoice = true })
+            // The agent's to-dos while it works: in the chat's toolbar on the Mac (ChatControls), a pill of their
+            // own over the bar on the iPhone.
+            #if !os(macOS)
+            if !empty, chat.isStreaming, chat.pendingQuestion == nil, TodoItem.hasActive(chat.todos) {
+                TodoListView(todos: chat.todos)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 21.5)
+                    .transition(.opacity)
+            }
+            #endif
+            ChatBar(style: empty ? .large : .inline, state: composer, chat: chat,
+                    placeholder: isEmptyPage ? "Message" : "Reply", onVoice: { showingVoice = true })
         }
         .frame(maxWidth: empty ? Look.newChatComposerWidth : look.composerWidth)
-        .padding(empty ? [] : [.horizontal, .bottom])
+        .padding(empty ? [] : .bottom)
+        // The bar keeps its 21.5 pt over the text column on each side as the column's margin grows with the pane.
+        .padding(.horizontal, empty ? 0 : max(16, Look.columnMargin(paneWidth) - 21.5))
         .frame(maxWidth: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { paneWidth = $0 }
         .background(empty ? Color.clear : Palette.canvas)
         // The transcript fades out above the bar instead of running into it.
         .background(alignment: .top) {
@@ -224,7 +256,8 @@ struct ChatView: View {
     /// The logo beside the greeting on one line, as on the Mac; when that doesn't fit (a phone, a long
     /// name) the logo sits above it, the greeting a little smaller and on at most two lines.
     private var greeting: some View {
-        let size: CGFloat = compact ? 30 : 40
+        // The greeting is the text's size, as all of Linda's own text is; the logo is a little over its line.
+        let size: CGFloat = 20
         let logo = look.showGreetingIcon
             ? Image("Logo").resizable().scaledToFit().frame(width: size * 1.1, height: size * 1.1).foregroundStyle(Palette.primaryStyle)
                 .accessibilityHidden(true)
@@ -232,11 +265,11 @@ struct ChatView: View {
         return ViewThatFits(in: .horizontal) {
             HStack(spacing: 12) {
                 logo
-                Text(app.greeting).font(look.display(size)).lineLimit(1).fixedSize()
+                Text(app.greeting).font(look.uiFont).lineLimit(1).fixedSize()
             }
             VStack(spacing: 12) {
                 logo
-                Text(app.greeting).font(look.display(size)).multilineTextAlignment(.center)
+                Text(app.greeting).font(look.uiFont).multilineTextAlignment(.center)
                     .lineLimit(2).minimumScaleFactor(0.7)
             }
         }
@@ -250,9 +283,8 @@ struct ChatView: View {
     }
 
     static let ideas: [Idea] = [
-        Idea(icon: DocumentKind.slides.icon, prompt: "Make a five-slide deck introducing a weekend hiking club"),
-        Idea(icon: DocumentKind.document.icon, prompt: "Write a one-page doc with a packing list for a camping trip"),
-        Idea(icon: "text.append", prompt: "Use sub-agents to compare three e-bikes under $2,000 in parallel"),
+        Idea(icon: "list.bullet", prompt: "Write a packing list for a camping trip"),
+        Idea(icon: "square.stack.3d.up", prompt: "Use sub-agents to compare three e-bikes under $2,000 in parallel"),
         Idea(icon: "alarm", prompt: "Every weekday at 8 AM, brief me on the top tech news"),
         Idea(icon: "server.rack", prompt: "On my machine, find the five largest files in my home folder"),
     ]
@@ -408,7 +440,7 @@ struct RowHoverButtonStyle: ButtonStyle {
         var body: some View {
             configuration.label
                 .background(configuration.isPressed ? Palette.pressed : hovering ? Palette.hover : .clear,
-                            in: RoundedRectangle(cornerRadius: 8))
+                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .onHover { hovering = $0 }
         }
     }
@@ -428,7 +460,7 @@ struct PillButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(.callout)
+                .textRole(.small)
                 .foregroundStyle(Palette.primaryStyle)
                 .padding(.horizontal, compact ? 0 : 14).padding(.vertical, compact ? 0 : 7)
                 .background(configuration.isPressed ? Palette.pressed : hovering ? Palette.hover : .clear, in: Capsule())

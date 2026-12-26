@@ -15,6 +15,12 @@ struct ChainStep: Identifiable {
     var link: URL?
     var detail: Detail?
     var running = false
+    /// The step did not work: the tool said so, or returned an error.
+    var failed = false
+    /// The target is the first line of the detail (a thought, text written between steps), so an open row shows only the detail.
+    var previewsDetail = false
+    /// The screenshots a desktop step returned, as addresses to load.
+    var screenshots: [String] = []
     /// The present tense, for the summary line while the step runs ("Searching the web").
     var activeVerb: String
     /// The phrase this step adds to the collapsed summary ("searched the web", "read a page").
@@ -26,9 +32,44 @@ struct ChainStep: Identifiable {
         func text(_ count: Int) -> String { count == 1 ? singular : plural.replacingOccurrences(of: "#", with: "\(count)") }
     }
 
+    /// What finished steps did, in one short line that is true to all of them (he asked for that, where the
+    /// line used to name only the last thing): "Thought, searched the web and read 3 pages". Each kind of
+    /// step is named once, in the order it first happened, with its count; more than three kinds of tool use
+    /// read as "used 7 tools".
+    static func summary(of steps: [ChainStep]) -> String {
+        let thought = steps.contains { $0.phrase.singular == "thought" }
+        let actions = steps.filter { !["thought", "wrote"].contains($0.phrase.singular) }
+        guard !actions.isEmpty else { return "Thought process" }
+        var kinds: [Phrase] = []
+        for step in actions where !kinds.contains(step.phrase) { kinds.append(step.phrase) }
+        var parts = thought ? ["thought"] : []
+        if kinds.count > 3 {
+            parts.append("used \(actions.count) tools")
+        } else {
+            parts += kinds.map { kind in kind.text(actions.filter { $0.phrase == kind }.count) }
+        }
+        let text = parts.count > 1 ? parts.dropLast().joined(separator: ", ") + " and " + parts[parts.count - 1] : parts[0]
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+
     /// Steps for a reply's output items; tool outputs are folded into their calls, and thinking that
     /// comes in several blocks in a row reads as one thought.
-    static func steps(_ items: [JSONValue]) -> [ChainStep] {
+    ///
+    /// A thought with a later step after it is finished, whatever its status says: the server leaves a
+    /// thought "in_progress" when the model moves on without closing it. Tool calls can run side by side,
+    /// so those keep their status. `settled` says that the reply has gone on past these steps, or has
+    /// ended: then none of them is running.
+    static func steps(_ items: [JSONValue], settled: Bool = false) -> [ChainStep] {
+        let lastStep = items.lastIndex { $0["type"]?.string != "function_call_output" }
+        return rawSteps(items.enumerated().map { index, item in
+            guard item["status"]?.string == "in_progress", var object = item.object else { return item }
+            guard settled || (item["type"]?.string == "reasoning" && index != lastStep) else { return item }
+            object["status"] = .string("completed")
+            return .object(object)
+        })
+    }
+
+    private static func rawSteps(_ items: [JSONValue]) -> [ChainStep] {
         var steps: [ChainStep] = []
         var lastWasThought = false
         for (index, item) in items.enumerated() {
@@ -81,7 +122,7 @@ struct ChainStep: Identifiable {
         guard !text.isEmpty || running else { return nil }
         let first = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         return ChainStep(id: id, verb: running ? "Thinking" : "Thought", target: first.trimmingCharacters(in: CharacterSet(charactersIn: "*# ")),
-                         detail: text.isEmpty ? nil : .text(text), running: running, activeVerb: "Thinking",
+                         detail: text.isEmpty ? nil : .text(text), running: running, previewsDetail: true, activeVerb: "Thinking",
                          phrase: Phrase(singular: "thought", plural: "thought"))
     }
 
@@ -91,7 +132,7 @@ struct ChainStep: Identifiable {
         guard !text.isEmpty else { return nil }
         let first = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? ""
         return ChainStep(id: id, verb: "Wrote", target: first.trimmingCharacters(in: CharacterSet(charactersIn: "*# ")),
-                         detail: .text(text), activeVerb: "Writing", phrase: Phrase(singular: "wrote", plural: "wrote"))
+                         detail: .text(text), previewsDetail: true, activeVerb: "Writing", phrase: Phrase(singular: "wrote", plural: "wrote"))
     }
 
     private static func code(_ item: JSONValue, id: Int) -> ChainStep {
@@ -102,7 +143,7 @@ struct ChainStep: Identifiable {
         let running = item["status"]?.string == "in_progress"
         return ChainStep(id: id, verb: running ? "Running code" : "Ran code", target: language,
                          detail: .code(code: item["code"]?.string ?? "", language: language, output: text.isEmpty ? nil : text),
-                         running: running, activeVerb: "Running code", phrase: Phrase(singular: "ran code", plural: "ran code # times"))
+                         running: running, failed: ["failed", "error"].contains(item["status"]?.string ?? ""), activeVerb: "Running code", phrase: Phrase(singular: "ran code", plural: "ran code # times"))
     }
 
     private static func tool(_ item: JSONValue, id: Int, outputs: [JSONValue]) -> ChainStep {
@@ -110,6 +151,7 @@ struct ChainStep: Identifiable {
         let args = SubAgent.json(item["arguments"])
         let output = SubAgent.output(for: item, in: outputs)
         let running = item["status"]?.string == "in_progress"
+        let failed = Self.failed(item, output: output)
         // An id says nothing to a reader: use the title the tool returned instead, when there is one.
         var target = Self.target(args)
         if UUID(uuidString: target) != nil || target.range(of: #"^[0-9a-f-]{20,}$"#, options: .regularExpression) != nil {
@@ -117,9 +159,21 @@ struct ChainStep: Identifiable {
         }
         let key = name.lowercased()
 
+        if DesktopTool.isCall(item) {
+            // One row for the call: what it did on the screen, and the screenshot it got back under it.
+            let actions = DesktopTool.actions(of: item)
+            let one = actions.count == 1 ? actions.first : nil
+            return ChainStep(id: id, verb: one?.verb ?? "Used the desktop",
+                             target: one?.target ?? actions.map(\.text).joined(separator: ", "),
+                             detail: DesktopTool.note(of: item, in: outputs).map { .text($0) }, running: running, failed: failed,
+                             screenshots: DesktopTool.screenshots(of: item, in: outputs),
+                             activeVerb: one?.active ?? "Using the desktop",
+                             phrase: Phrase(singular: "used the desktop", plural: "used the desktop"))
+        }
+
         func step(_ verb: String, _ active: String, _ phrase: Phrase, target: String = target, link: URL? = nil, detail: Detail? = nil) -> ChainStep {
             ChainStep(id: id, verb: verb, target: target, link: link, detail: detail ?? output.map { .text($0) },
-                      running: running, activeVerb: active, phrase: phrase)
+                      running: running, failed: failed, activeVerb: active, phrase: phrase)
         }
 
         switch true {
@@ -131,6 +185,15 @@ struct ChainStep: Identifiable {
             let host = url?.host()?.replacingOccurrences(of: "www.", with: "")
             return step(host.map { "Read \($0)" } ?? "Read a page", "Reading \(host ?? "a page")",
                         Phrase(singular: "read a page", plural: "read # pages"), target: url?.absoluteString ?? target, link: url, detail: .none)
+        case key.contains("read_file") || key.contains("view_file") || key.contains("get_file") || key.contains("open_file"):
+            // The file by its name ("Read notes.md"), from the call or from what came back; never by an offset or an id.
+            let named = ["path", "file_path", "filepath", "filename", "file_name", "file", "name", "title"]
+            let result = output.flatMap { SubAgent.json(.string($0)) }
+            let file = named.lazy.compactMap { args?[$0]?.string ?? result?[$0]?.string ?? result?["file"]?[$0]?.string }
+                .first(where: Self.says)
+                .map { ($0 as NSString).lastPathComponent }
+            return step(file.map { "Read \($0)" } ?? "Read a file", file.map { "Reading \($0)" } ?? "Reading a file",
+                        Phrase(singular: "read a file", plural: "read # files"), target: "")
         case key.contains("knowledge"):
             let reading = key.hasPrefix("view") || key.hasPrefix("get")
             return reading
@@ -167,14 +230,31 @@ struct ChainStep: Identifiable {
         }
     }
 
-    /// The argument that says what a tool acted on: a query, a URL, a title.
+    /// A call that did not work: its status says so, or its result is an error ("Error: …", or JSON with an `error`).
+    static func failed(_ item: JSONValue, output: String?) -> Bool {
+        if ["failed", "error"].contains(item["status"]?.string ?? "") { return true }
+        guard let text = output?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return false }
+        if text.range(of: #"^(error|exception|traceback)\b"#, options: [.regularExpression, .caseInsensitive]) != nil { return true }
+        if let error = SubAgent.json(.string(text))?.object?["error"], !error.isNull, error.bool != false, error.string != "" { return true }
+        return false
+    }
+
+    /// The argument that says what a tool acted on: a query, a URL, a title. Never a bare number or an id,
+    /// which say nothing to the person; a call that carries only those has no target.
     private static func target(_ args: JSONValue?) -> String {
-        guard let object = args?.object else { return args?.string ?? "" }
-        for key in ["query", "queries", "q", "search", "url", "title", "name", "content", "prompt", "chat_id", "id"] {
-            if let text = object[key]?.string, !text.isEmpty { return text }
-            if let list = object[key]?.array?.compactMap(\.string), !list.isEmpty { return list.joined(separator: ", ") }
+        guard let object = args?.object else { return args?.string.flatMap { says($0) ? $0 : nil } ?? "" }
+        for key in ["query", "queries", "q", "search", "url", "path", "file_path", "filename", "file_name", "title", "name", "content", "prompt"] {
+            if let text = object[key]?.string, says(text) { return text }
+            if let list = object[key]?.array?.compactMap(\.string).filter(says), !list.isEmpty { return list.joined(separator: ", ") }
         }
-        return object.values.compactMap(\.string).first ?? ""
+        return object.sorted { $0.key < $1.key }.compactMap(\.value.string).first(where: says) ?? ""
+    }
+
+    /// Whether a value reads as words: not empty, not a number, and not an id (a UUID or a long run of hex).
+    static func says(_ text: String) -> Bool {
+        let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, Double(text) == nil else { return false }
+        return text.range(of: #"^[0-9a-fA-F]{8}-[0-9a-fA-F-]{27}$|^[0-9a-fA-F]{16,}$"#, options: .regularExpression) == nil
     }
 
     /// Search results as links, when the output is a JSON list of them.
@@ -194,16 +274,49 @@ private extension String {
 
 /// The reasoning chain: one quiet line ("Searched the web ›") that opens
 /// into a single bordered card with one row per step.
+/// How long a reply took, as the steps line shows it: "12s", "1m 12s", "1h 3m".
+enum ReplyDuration {
+    static func text(from start: Date, to end: Date) -> String? {
+        let seconds = Int(end.timeIntervalSince(start).rounded(.down))
+        // A time before the start or longer than a day is not a real one (clocks that disagree, an old reply).
+        guard seconds >= 1, seconds < 86_400 else { return nil }
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3600 { return "\(seconds / 60)m \(seconds % 60)s" }
+        return "\(seconds / 3600)h \(seconds % 3600 / 60)m"
+    }
+
+    /// When the last of a reply's steps ended, from the times the server keeps on them.
+    static func lastStepEnd(_ items: [JSONValue]) -> Date? {
+        items.compactMap { $0["ended_at"]?.double }.max().map { Date(timeIntervalSince1970: $0) }
+    }
+
+    static func withoutDots(_ text: String) -> String {
+        var text = text.trimmingCharacters(in: .whitespaces)
+        while text.hasSuffix("…") || text.hasSuffix(".") { text.removeLast() }
+        return text
+    }
+}
+
 struct ReasoningChainView: View {
     @Environment(Look.self) private var look
     let items: [JSONValue]
     /// Set while the reply works: its current status ("Reading 10 pages…"), or empty when it has none.
     var live: String?
+    /// The reply has gone on past these steps, or has ended: none of them is still running.
+    var settled = false
     /// The reply is paused on a question or an approval for the person: it reads as waiting, not working.
     var waiting = false
+    /// When the reply began and, once it has ended, when: the line counts up beside its words while the reply
+    /// runs and keeps the total after (he asked for how long the thought took). Nil shows no time.
+    var started: Date?
+    var ended: Date?
     @State private var expanded: Bool
 
-    init(items: [JSONValue], live: String? = nil, waiting: Bool = false) {
+    init(items: [JSONValue], live: String? = nil, waiting: Bool = false, settled: Bool = false,
+         started: Date? = nil, ended: Date? = nil) {
+        self.started = started
+        self.ended = ended
+        self.settled = settled
         self.items = items
         self.live = live
         self.waiting = waiting
@@ -216,19 +329,34 @@ struct ReasoningChainView: View {
         #endif
     }
 
-    private var steps: [ChainStep] { ChainStep.steps(items) }
+    private var steps: [ChainStep] { ChainStep.steps(items, settled: settled) }
 
     private var summary: String {
         let steps = steps
         if waiting { return "Waiting for your answer" }
-        if let live, !live.isEmpty { return live.hasSuffix("…") || live.hasSuffix("...") ? live : live + "…" }
-        if let running = steps.last(where: \.running) { return running.activeVerb + "…" }
-        if live != nil { return steps.isEmpty ? "Thinking…" : "Working…" }
-        // Done: one short phrase, like "Searched the web": the last thing it did besides thinking.
-        let actions = steps.filter { !["thought", "wrote"].contains($0.phrase.singular) }
-        guard let last = actions.last else { return "Thought process" }
-        let text = last.phrase.text(actions.filter { $0.phrase == last.phrase }.count)
-        return text.prefix(1).uppercased() + text.dropFirst()
+        // No "…" after a running step's name: the spinner and the count beside it say it is going (he asked
+        // for the dots to go).
+        if let live, !live.isEmpty { return ReplyDuration.withoutDots(live) }
+        if let running = steps.last(where: \.running) { return running.activeVerb }
+        // Between steps the server names nothing: "Thinking" every time (he asked what "Working" meant).
+        if live != nil { return "Thinking" }
+        return ChainStep.summary(of: steps)
+    }
+
+    /// The time beside the words: a count each second while the reply works, the total once it has ended.
+    @ViewBuilder private func time(working: Bool) -> some View {
+        if working, let started {
+            TimelineView(.periodic(from: started, by: 1)) { context in
+                if let text = ReplyDuration.text(from: started, to: context.date) { Text(text).monospacedDigit() }
+            }
+        }
+    }
+
+    /// A finished reply's total, after a comma in the same sentence as its steps (he asked for a comma, no dot).
+    private func total(working: Bool) -> String {
+        guard !working, !waiting, let started, let ended,
+              let text = ReplyDuration.text(from: started, to: ended) else { return "" }
+        return ", " + text
     }
 
     var body: some View {
@@ -247,20 +375,24 @@ struct ReasoningChainView: View {
                             Image(systemName: "hourglass").font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
                                 .frame(width: 12, height: 12)
                         }
-                        Text(summary)
+                        Text(summary + total(working: working))
                             .lineLimit(1).truncationMode(.tail)
                             .modifier(Shimmer(active: working))
-                        if !steps.isEmpty {
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 10, weight: .medium))
-                                .rotationEffect(.degrees(expanded ? 0 : -90))
-                        }
+                        time(working: working)
+                            .lineLimit(1).fixedSize()
                     }
-                    // Body size, like the reply text under it.
-                    .font(Look.font(look.bodySize, weight: Look.textWeight))
+                    // Smaller than the reply under it, as everything that is not a reply's body.
+                    .font(look.labelFont)
                 }
                 .buttonStyle(SummaryButtonStyle())
                 .disabled(steps.isEmpty)
+                .uiTestID("chain.summary")
+
+                // Folded: the screenshots the steps took, small, in a row.
+                if !expanded {
+                    let shots = steps.flatMap(\.screenshots)
+                    if !shots.isEmpty { DesktopShotStrip(links: shots) }
+                }
 
                 if expanded && !steps.isEmpty {
                     VStack(spacing: 0) {
@@ -274,8 +406,7 @@ struct ReasoningChainView: View {
                             }
                         }
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
+                    .chatCard()
                     .transition(.opacity.combined(with: .move(edge: .top)))
                 }
             }
@@ -312,11 +443,16 @@ private struct ChainRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if step.detail != nil {
-                Button { withAnimation(.snappy(duration: 0.2)) { open.toggle() } } label: { line }
-                    .buttonStyle(.plain)
-                    .background(Palette.text.opacity(hovering ? 0.05 : 0))
+                // Not a Button: the system gives a plain button a rounded highlight of its own on hover. The fill
+                // is the row's own square one, edge to edge; the card's clip rounds it at the card's top and bottom.
+                line
+                    .background(hovering ? Palette.hover : .clear)
                     .onHover { hovering = $0 }
+                    .onTapGesture { withAnimation(.snappy(duration: 0.2)) { open.toggle() } }
                     .animation(.easeOut(duration: 0.12), value: hovering)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityAction { open.toggle() }
             } else {
                 line
             }
@@ -324,6 +460,15 @@ private struct ChainRow: View {
                 DetailView(detail: detail)
                     .padding(.horizontal, 16).padding(.bottom, 12)
                     .transition(.opacity)
+            }
+            if !step.screenshots.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(Array(step.screenshots.enumerated()), id: \.offset) { _, link in
+                        DesktopShot(link: link, maxHeight: 220, siblings: step.screenshots)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16).padding(.bottom, 12)
             }
         }
     }
@@ -336,12 +481,15 @@ private struct ChainRow: View {
                 .modifier(Shimmer(active: step.running))
             if let link = step.link {
                 ChainLink(title: step.target, url: link)
-            } else if !step.target.isEmpty {
+            } else if !step.target.isEmpty, !(open && step.previewsDetail) {
                 Text(step.target)
-                    .foregroundStyle(Palette.text)
+                    .foregroundStyle(Palette.secondaryText)
                     .lineLimit(1).truncationMode(.tail)
             }
             Spacer(minLength: 8)
+            if step.failed {
+                Label("Failed", systemImage: "exclamationmark.triangle").foregroundStyle(.red).fixedSize()
+            }
             if step.detail != nil {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 10, weight: .semibold))
@@ -350,8 +498,8 @@ private struct ChainRow: View {
             }
         }
         .font(look.labelFont)
-        .padding(.horizontal, 16)
-        .frame(minHeight: 36)
+        .padding(.horizontal, ChatCard.inset)
+        .frame(maxWidth: .infinity, minHeight: 36)
         .contentShape(Rectangle())
     }
 }
@@ -366,7 +514,7 @@ private struct ChainLink: View {
         Link(destination: url) {
             Text(title)
                 .underline()
-                .foregroundStyle(hovering ? Palette.text : Palette.text.opacity(0.85))
+                .foregroundStyle(hovering ? Palette.text : Palette.secondaryText)
                 .lineLimit(1).truncationMode(.middle)
         }
         .buttonStyle(.plain)
@@ -411,7 +559,7 @@ private struct DetailView: View {
                 if !code.isEmpty { CodeBlock(code: code, language: language) }
                 if let output {
                     Text(output)
-                        .font(.system(.callout, design: .monospaced))
+                        .textRole(.smallCode)
                         .foregroundStyle(Palette.secondaryText)
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)

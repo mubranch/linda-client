@@ -64,11 +64,11 @@ private struct NoticeToast: View {
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
-            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hovering ? Palette.hover : .clear)
+                RoundedRectangle(cornerRadius: Radius.card, style: .continuous).fill(hovering ? Palette.hover : .clear)
             }
-            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
+            .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.hairline))
             .shadow(color: .black.opacity(0.1), radius: 10, y: 3)
             .contentShape(Rectangle())
         }
@@ -171,8 +171,8 @@ struct EmbedView: View {
             EmbedWebView(source: source, args: args, height: $height, onMessage: onMessage)
                 .frame(height: min(max(height, 40), 2400))
                 .frame(maxWidth: .infinity)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.hairline))
                 .fullScreenArtifact(Self.title(source)) { FullScreenEmbed(source: source, args: args, onMessage: onMessage) }
         }
     }
@@ -363,7 +363,7 @@ struct ReplyFilesView: View {
                 }
             }
             if !others.isEmpty {
-                FlowLayout(spacing: 6) {
+                FlowLayout(spacing: 6, leading: true) {
                     ForEach(Array(others.enumerated()), id: \.offset) { _, file in
                         let name = file["name"]?.string ?? "File"
                         Button {
@@ -432,7 +432,7 @@ struct AuthorizedImage: View {
             }
         }
         .frame(maxWidth: 520, maxHeight: 520, alignment: .leading)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
         .task(id: url) { await load() }
     }
 
@@ -464,6 +464,44 @@ struct AuthorizedImage: View {
 // MARK: - Follow-ups
 
 /// Suggested next questions under the latest reply; a click sends one.
+/// How many follow-ups show under a reply, kept on this device (Settings › General).
+enum FollowUpLimit {
+    static let key = "followUps.limit"
+    static let all = 0
+    static let choices = [1, 2, 3, 4, 5, all]
+
+    static func title(_ limit: Int) -> String { limit == all ? "All" : "Up to \(limit)" }
+    static func shown(_ followUps: [String], limit: Int) -> [String] {
+        (limit > 0 ? Array(followUps.prefix(limit)) : followUps).map(FollowUpVoice.asUser)
+    }
+}
+
+/// A follow-up is sent as the person's own message, so it reads as something they would say. The server asks
+/// its model for that, and some models still write an offer in their own voice ("Would you like me to draft a
+/// guide?", "I can suggest a service."); such an offer is turned into the request it stands for ("Draft a
+/// guide", "Suggest a service"). Anything else is left as written (he found the offers confusing to send).
+enum FollowUpVoice {
+    private static let offer = try! NSRegularExpression(
+        pattern: #"^(?:(?:if you(?:'d| would)? (?:like|want|prefer)|if (?:that|it) helps|alternatively|also|or),?\s+)?(?:would you like me to|do you want me to|want me to|would you like for me to|should i|shall i|i can also|i could also|i can|i could|i'd be happy to|i would be happy to|i'm happy to|let me know if you(?:'d| would)? like me to|let me know if you want me to|let me)\s+(.+?)[\s.?!]*$"#,
+        options: [.caseInsensitive, .dotMatchesLineSeparators])
+    private static let swaps: [(NSRegularExpression, String)] = [
+        (#"\byour\b"#, "my"), (#"\byours\b"#, "mine"), (#"\b(for|to|with|give|show|tell|send) you\b"#, "$1 me"),
+        (#"\s+(?:if you(?:'d| would)? like|if you want|for you)$"#, ""),
+    ].map { (try! NSRegularExpression(pattern: $0.0, options: .caseInsensitive), $0.1) }
+
+    static func asUser(_ followUp: String) -> String {
+        let text = followUp.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "’", with: "'")
+        let ns = text as NSString
+        guard let match = offer.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return followUp }
+        var request = ns.substring(with: match.range(at: 1))
+        for (pattern, with) in swaps {
+            request = pattern.stringByReplacingMatches(in: request, range: NSRange(location: 0, length: (request as NSString).length), withTemplate: with)
+        }
+        guard let first = request.first else { return followUp }
+        return first.uppercased() + request.dropFirst()
+    }
+}
+
 struct FollowUpsView: View {
     @Environment(Look.self) private var look
     let followUps: [String]
@@ -489,12 +527,12 @@ private struct FollowUpRow: View {
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.turn.down.right").font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
-                Text(text).font(look.uiFont).foregroundStyle(hovering ? Palette.text : Palette.secondaryText)
+                Text(text).font(look.labelFont).foregroundStyle(hovering ? Palette.text : Palette.secondaryText)
                     .multilineTextAlignment(.leading)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 8).padding(.vertical, 6)
-            .background(hovering ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(hovering ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

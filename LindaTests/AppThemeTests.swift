@@ -89,10 +89,11 @@ struct AppThemeTests {
             #expect(look.accent == AppTheme.neon.accent)
             #expect(look.tint == AppTheme.neon.userBubble)
 
+            // Settings offers no color themes any more, so a launch doesn't apply a saved one.
             let next = Look()
-            #expect(next.themeID == "neon")
-            #expect(next.theme == AppTheme.neon)
-            #expect(ThemeStore.shared.theme?.id == "neon")
+            #expect(next.themeID == "")
+            #expect(next.theme == nil)
+            #expect(ThemeStore.shared.theme == nil)
 
             next.reset()
             #expect(next.themeID == "")
@@ -108,11 +109,12 @@ struct AppThemeTests {
             look.themeID = "dusk"
             let copy = look.transient()
             #expect(copy.themeID == "dusk")
+            // A copy never saves; and since a launch applies no saved theme, making one leaves none in use.
             copy.themeID = "tide"
-            #expect(ThemeStore.shared.theme?.id == "dusk")
+            #expect(ThemeStore.shared.theme == nil)
             #expect(UserDefaults.standard.string(forKey: "look.theme") == "dusk")
             copy.themeID = ""
-            #expect(ThemeStore.shared.theme?.id == "dusk")
+            #expect(UserDefaults.standard.string(forKey: "look.theme") == "dusk")
         }
     }
 

@@ -205,9 +205,10 @@ class Linda:
             r = u.call("testChats", prefix=prefix, poll=True)
             return r if "chats" in r else None
         return self.wait(done, timeout=timeout, interval=1, what="the test chat search")["chats"]
-    def create_chat(self, question, title=None, timeout=30):
-        """Saves a chat with one question and no reply (no model call); returns its id."""
-        self.call("createChat", question=question, title=title or question)
+    def create_chat(self, question, title=None, timeout=30, reply=None):
+        """Saves a chat with one question and no reply, or a made-up `reply` (no model call); returns its id."""
+        extra = {"reply": reply} if reply is not None else {}
+        self.call("createChat", question=question, title=title or question, **extra)
         def done(u):
             r = u.call("createChat", poll=True)
             return r if "id" in r else None
@@ -275,7 +276,8 @@ def _open_app(app_path, port, env=None):
     for k, v in (env or {}).items():
         args += ["--env", f"{k}={v}"]
     # The branch shows in the window's title, to tell this run's window from another checkout's.
-    args += ["--args", "-LindaAutomation", str(port), "-LindaBranch", _branch()]
+    # A saved state of "no windows" would launch Linda without one, and the hook starts with the main window.
+    args += ["--args", "-LindaAutomation", str(port), "-LindaBranch", _branch(), "-ApplePersistenceIgnoreState", "YES"]
     subprocess.run(args, check=True)
     for _ in range(100):
         new = _pids(app_path) - before

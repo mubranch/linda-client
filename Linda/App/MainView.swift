@@ -3,16 +3,44 @@ import SwiftUI
 struct MainView: View {
     @Environment(AppModel.self) private var app
     @State private var columns: NavigationSplitViewVisibility = .all
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
+    #endif
+    #if os(macOS)
+    /// The usable width of the screen the window is on, so the pane beside the page can't hold the window wider
+    /// than the screen (the inspector keeps the width it was dragged to, and the window can't go under it).
+    @State private var screenWidth: CGFloat = 0
+    /// The page and sidebar's least width beside the pane.
+    private static let pageRoom: CGFloat = 640
+    /// The page's width while no pane is open: what the two sides of a split share.
+    @State private var pageRoomNow: CGFloat = 0
+    /// A second chat opens on half of that; anything else (a source, settings) on its own 500 pt.
+    private var paneIdeal: CGFloat {
+        guard app.openSubAgents != nil, pageRoomNow > 0 else { return min(500, paneMax) }
+        return min(max(340, (pageRoomNow / 2).rounded()), paneMax)
+    }
+    private var paneMax: CGFloat { screenWidth > 0 ? max(340, screenWidth - Self.pageRoom) : 1400 }
+    #endif
     #if DEBUG
     @State private var debugValves: ValvesTarget?
     #endif
+
+    /// On the Mac an editor opened from Settings (a prompt, a skill) shows over the Settings window, not under it here.
+    private var editorShowsInSettings: Bool {
+        #if os(macOS)
+        app.showingSettings
+        #else
+        false
+        #endif
+    }
 
     var body: some View {
         @Bindable var app = app
         NavigationSplitView(columnVisibility: $columns) {
             SidebarView()
                 #if os(macOS)
-                .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 340)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 300, max: 360)
                 .environment(\.sidebarHidden, columns == .detailOnly)
                 #endif
         } detail: {
@@ -20,20 +48,26 @@ struct MainView: View {
                 detail
                     .background(Palette.canvas)
                     .themedToolbar()
+                    .bareWindowToolbar()
                     #if os(macOS)
                     // Pages that name themselves override this; otherwise the app's name would sit under the side pane's title.
                     .navigationTitle("")
                     .toolbar {
                         // The sidebar's Back and Forward, beside the sidebar button while the sidebar is hidden.
-                        if columns == .detailOnly {
-                            ToolbarItem(placement: .navigation) { BackForwardButtons() }
-                        }
+                        if columns == .detailOnly { BackForwardItems(placement: .navigation, gapAfter: false) }
                     }
                     #endif
             }
         }
         #if os(macOS)
+        // Search is in the page's part of the title bar, so it stays when the sidebar is hidden and when a pane
+        // is open (the page's toolbar places it). A page with its
+        // own search field (Automations) shows that one instead.
+        #if os(macOS)
+        .frame(minWidth: Self.pageRoom, minHeight: 480)
+        #else
         .frame(minWidth: 760, minHeight: 480)
+        #endif
         #endif
         #if DEBUG
         .task {
@@ -69,7 +103,6 @@ struct MainView: View {
             try? await Task.sleep(for: .seconds(2))
             switch show {
             case "new": app.selection = .newChat
-            case "search": app.selection = .search
             case "plugins": app.openSettings(.tools)
             case "firstchat":
                 try? await Task.sleep(for: .seconds(2))
@@ -122,34 +155,38 @@ struct MainView: View {
         }
         #endif
         .overlay {
-            if app.showingSearch {
-                SearchPalette().transition(.opacity)
-            }
-        }
-        .animation(.easeOut(duration: 0.12), value: app.showingSearch)
-        .overlay {
-            if let editor = app.workspaceEditor {
+            if let editor = app.workspaceEditor, !editorShowsInSettings {
                 WorkspaceEditorOverlay(editor: editor).transition(.opacity)
             }
         }
         .animation(.easeOut(duration: 0.12), value: app.workspaceEditor?.id)
-        .background {
-            Button("Search") { app.showingSearch.toggle() }
-                .keyboardShortcut("k", modifiers: .command)
-                .hidden()
+        #if os(macOS)
+        // Settings is a window of its own on the Mac (the "settings" scene in LindaApp).
+        .onChange(of: app.settingsRequests) { openWindow(id: "settings") }
+        .onChange(of: app.showingSettings) { _, shown in
+            if shown { openWindow(id: "settings") } else { dismissWindow(id: "settings") }
         }
+        #else
         .sheet(isPresented: $app.showingSettings) {
-            #if os(macOS)
-            SettingsView()
-            #else
             NavigationStack { SettingsView() }
-            #endif
         }
+        #endif
         #if os(iOS)
         .inspector(isPresented: Binding(get: { app.hasPanel },
-                                        set: { if !$0 { app.openSource = nil; app.openArtifact = nil; app.openSubAgents = nil; app.openDocument = nil } })) {
+                                        set: { if !$0 { app.openSource = nil; app.openArtifact = nil; app.openSubAgents = nil } })) {
             sidePanel.inspectorColumnWidth(min: 360, ideal: 450, max: 1400)
         }
+        #elseif os(macOS)
+        // The pane beside the page is the window's inspector, so the toolbar over it is its own: the page's
+        // buttons stay over the page and the pane's over the pane.
+        .inspector(isPresented: Binding(get: { app.hasPanel && !app.panelCollapsed },
+                                        set: { _ in })) {
+            // Filling the window, the pane is the page: it must not also be here, or its toolbar shows twice.
+            sidePanel.environment(\.inTitleBar, true)
+                .inspectorColumnWidth(min: 340, ideal: paneIdeal, max: paneMax)
+        }
+        .background(ScreenFit(screenWidth: $screenWidth, pane: app.hasPanel, need: Self.pageRoom + paneIdeal))
+        .background(HalfPane(open: app.openSubAgents != nil && !app.panelCollapsed))
         #endif
         #if DEBUG
         .sheet(item: $debugValves) { ValvesSheet(target: $0) }
@@ -163,6 +200,14 @@ struct MainView: View {
             Button("Cancel", role: .cancel) {}
         } message: { id in
             Text("This deletes \u{201C}\(app.chatSummary(id)?.title ?? app.loadedController(for: id)?.title ?? "this chat")\u{201D} and its threads. It can't be undone.")
+        }
+        .alert("Delete \(app.deleteAskMany?.count ?? 0) chats?", isPresented: Binding(
+            get: { app.deleteAskMany != nil }, set: { if !$0 { app.deleteAskMany = nil } }
+        ), presenting: app.deleteAskMany) { ids in
+            Button("Delete", role: .destructive) { Task { await app.delete(ids) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This deletes the selected chats and their threads. It can't be undone.")
         }
         .alert("Something went wrong", isPresented: Binding(
             get: { app.lastError != nil }, set: { if !$0 { app.lastError = nil } }
@@ -192,21 +237,9 @@ struct MainView: View {
         #if os(macOS)
         // The artifact or source beside the page. Its buttons are real toolbar items
         // (so they click in the title bar); a page wider than its share gives way instead of pushing.
-        PanelSplit(showing: app.hasPanel && !app.panelCollapsed, expanded: app.panelExpanded && app.openDocument != nil) {
-            pageDetail.frame(minWidth: 0).clipped()
-        } panel: {
-            sidePanel.environment(\.inTitleBar, true)
-        }
-        .toolbar {
-            if app.hasPanel && app.panelCollapsed {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { withAnimation(.snappy) { app.panelCollapsed = false } } label: {
-                        Label("Show Panel", systemImage: "sidebar.right")
-                    }
-                    .help("Show \(app.panelTitle)")
-                }
-            }
-        }
+        // A click in the main column makes it the one in use again (the sidebar marks its chat).
+        pageDetail.onClickInside { if app.splitFocused { app.splitFocused = false } }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { if !app.hasPanel { pageRoomNow = $0 } }
         #else
         pageDetail
         #endif
@@ -220,8 +253,15 @@ struct MainView: View {
             SourcePanel(selection: selection).id(selection.id)
         } else if let subAgents = app.openSubAgents {
             SubAgentPanel(state: subAgents)
-        } else if let document = app.openDocument {
-            DocumentPanel(state: document).id(document.panelId)
+        } else if app.chatSettingsShown {
+            #if os(macOS)
+            ChatSettingsPanel(chat: chatController)
+            #endif
+        } else if let folderId = app.folderSettingsShown {
+            // A folder's settings: a pane of their own, never the chat's.
+            #if os(macOS)
+            FolderSettingsPanel(folderId: folderId).id(folderId)
+            #endif
         }
     }
 
@@ -233,12 +273,12 @@ struct MainView: View {
 
     @ViewBuilder private var pageDetail: some View {
         switch app.selection {
-        case .search:
-            SearchView()
-        case .library:
-            LibraryView()
         case .automations:
             AutomationsView()
+        case .notifications:
+            NotificationsView()
+        case .folder(let id):
+            FolderPage(folderId: id).id(id)
         default:
             // One place for a chat, keyed by its controller: a new chat that gets its id stays the same
             // page (same composer, focus and scroll position) instead of being rebuilt mid-reply.
@@ -250,82 +290,132 @@ struct MainView: View {
 }
 
 #if os(macOS)
-/// The page and a panel beside it, split by a divider you can drag. The panel's width is remembered,
-/// and it gives way when the window narrows so the page keeps a readable width; it never holds the window open.
-private struct PanelSplit<Page: View, Panel: View>: View {
-    let showing: Bool
-    /// The panel takes the whole width, as when the window is too narrow for both.
-    var expanded = false
-    @ViewBuilder var page: Page
-    @ViewBuilder var panel: Panel
-    @AppStorage("panel.width") private var stored: Double = 560
-    @State private var dragStart: Double?
-    @State private var hoveringHandle = false
+/// Reports the usable width of the window's screen, and brings a window that is wider than its screen back onto it
+/// (one restored from, or moved off, a larger display).
+/// Opens a sub-agent's pane at half of the room beside the sidebar (he asked for 50/50 by default). The
+/// inspector takes its ideal width only the first time it shows and after that the width it last had, so
+/// the divider is moved here each time the pane opens; it can still be dragged afterwards.
+private struct HalfPane: NSViewRepresentable {
+    var open: Bool
 
-    private static var pageMin: CGFloat { 520 }
-    private static var panelMin: CGFloat { 340 }
+    func makeNSView(context: Context) -> Probe { Probe() }
 
-    var body: some View {
-        GeometryReader { geo in
-            let total = geo.size.width
-            let maxPanel = max(Self.panelMin, total - Self.pageMin)
-            let width = min(max(CGFloat(stored), Self.panelMin), maxPanel)
-            // Too narrow for both: the panel takes the whole width until the window grows again.
-            let onlyPanel = showing && (expanded || total < Self.pageMin + Self.panelMin)
-            HStack(spacing: 0) {
-                if !onlyPanel {
-                    page.frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
-                }
-                if showing {
-                    if !onlyPanel { handle(maxPanel: maxPanel) }
-                    panel
-                        .frame(width: onlyPanel ? total : width)
-                        .frame(maxHeight: .infinity)
-                        // Whatever the panel holds stays inside it: content wider than the panel (a wide picture)
-                        // must not spill over the page and cover the chat bar.
-                        .clipped()
-                        .transition(.move(edge: .trailing))
-                }
+    func updateNSView(_ view: Probe, context: Context) {
+        guard view.open != open else { return }
+        view.open = open
+        guard open else { return }
+        // Once the pane is in, and again when its slide has ended.
+        for delay in [0.05, 0.45] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak view] in view?.halve() }
+        }
+    }
+
+    final class Probe: NSView {
+        var open = false
+
+        func halve() {
+            guard open, let root = window?.contentView, let split = Self.widestSplit(in: root) else { return }
+            let panes = split.arrangedSubviews.filter { !$0.isHidden && $0.frame.width > 1 }
+            guard panes.count >= 2, let index = split.arrangedSubviews.firstIndex(of: panes[panes.count - 1]), index > 0 else { return }
+            let page = panes[panes.count - 2], pane = panes[panes.count - 1]
+            let middle = page.frame.minX + ((page.frame.width + pane.frame.width) / 2).rounded()
+            guard abs(pane.frame.minX - middle) > 2 else { return }
+            split.setPosition(middle, ofDividerAt: index - 1)
+        }
+
+        /// The window's split view with side-by-side panes that is widest: the one holding the page and its pane.
+        private static func widestSplit(in view: NSView) -> NSSplitView? {
+            var best: NSSplitView?
+            func walk(_ view: NSView) {
+                if let split = view as? NSSplitView, split.isVertical, split.arrangedSubviews.count >= 2,
+                   split.frame.width > (best?.frame.width ?? 0) { best = split }
+                view.subviews.forEach(walk)
+            }
+            walk(view)
+            return best
+        }
+    }
+}
+
+private struct ScreenFit: NSViewRepresentable {
+    @Binding var screenWidth: CGFloat
+    /// Whether a pane is open: opening one widens the window, which must stay on the screen.
+    var pane = false
+    /// The least window width that holds the page and the pane at the width it opens on.
+    var need: CGFloat = 0
+
+    func makeNSView(context: Context) -> Probe {
+        Probe(report: { width in
+            #if DEBUG
+            // Tests: LINDA_SCREEN_WIDTH stands in for a smaller screen.
+            if let fake = ProcessInfo.processInfo.environment["LINDA_SCREEN_WIDTH"].flatMap(Double.init) { screenWidth = fake; return }
+            #endif
+            screenWidth = width
+        })
+    }
+    func updateNSView(_ view: Probe, context: Context) {
+        view.need = need
+        if view.pane != pane {
+            view.pane = pane
+            if pane { view.settle(from: view.window?.frame.width ?? 0) }
+            view.fit()
+        }
+    }
+
+    final class Probe: NSView {
+        let report: (CGFloat) -> Void
+        var pane = false
+        var need: CGFloat = 0
+        private var observers: [NSObjectProtocol] = []
+        init(report: @escaping (CGFloat) -> Void) { self.report = report; super.init(frame: .zero) }
+        required init?(coder: NSCoder) { fatalError() }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers = []
+            guard let window else { return }
+            for name in [NSWindow.didChangeScreenNotification, NSApplication.didChangeScreenParametersNotification] {
+                let object: Any? = name == NSWindow.didChangeScreenNotification ? window : nil
+                observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: .main) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.fit() }
+                })
+            }
+            fit()
+        }
+
+        /// A pane that opens in a narrow window makes it grow by the pane's whole width. It only needs to grow as
+        /// far as the page and the pane need, so it comes back to that (or to the width it had, if that was more).
+        func settle(from before: CGFloat) {
+            // Twice: a pane that loads first widens the window a moment later.
+            for delay in [0.35, 1.2] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.pane, let window = self.window, !window.styleMask.contains(.fullScreen), before > 0 else { return }
+                let target = max(before, self.need)
+                guard window.frame.width > target + 1 else { return }
+                var frame = window.frame
+                frame.size.width = target
+                window.setFrame(frame, display: true, animate: true)
+            } }
+        }
+
+        func fit() {
+            guard let window, let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+            let width = visible.width
+            DispatchQueue.main.async { [report] in report(width) }
+            // After the pane has taken its new limit, so the window's least width lets it come back.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak window] in
+                guard let window, !window.styleMask.contains(.fullScreen),
+                      let visible = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+                var frame = window.frame
+                guard frame.width > visible.width || frame.maxX > visible.maxX else { return }
+                frame.size.width = min(frame.width, visible.width)
+                frame.origin.x = max(visible.minX, min(frame.minX, visible.maxX - frame.width))
+                window.setFrame(frame, display: true, animate: false)
             }
         }
-        .animation(.snappy(duration: 0.25), value: showing)
-        .animation(.snappy(duration: 0.25), value: expanded)
-    }
-
-    private func handle(maxPanel: CGFloat) -> some View {
-        Rectangle()
-            .fill(Palette.hairline)
-            .frame(width: 1)
-            .frame(maxHeight: .infinity)
-            .overlay {
-                Color.clear.frame(width: 9).contentShape(Rectangle())
-                    .onHover { inside in
-                        hoveringHandle = inside
-                        if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
-                    }
-                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
-                        .onChanged { value in
-                            let start = dragStart ?? min(stored, Double(maxPanel))
-                            dragStart = start
-                            stored = min(max(start - value.translation.width, Double(Self.panelMin)), Double(maxPanel))
-                        }
-                        .onEnded { _ in dragStart = nil })
-                    .onTapGesture(count: 2) { stored = 560 }
-            }
     }
 }
-#endif
 
-#if os(macOS)
-/// The window's title while a pane fills it (the chat, which names the window otherwise, is set aside).
-private struct ExpandedPanelTitle: ViewModifier {
-    let active: Bool
-    let title: String
-    let subtitle: String?
-    func body(content: Content) -> some View {
-        if active { content.navigationTitle(title).navigationSubtitle(subtitle ?? "") } else { content }
-    }
-}
 #endif
 
 extension EnvironmentValues {
@@ -341,51 +431,53 @@ struct PanelToolbar<Actions: ToolbarContent>: ViewModifier {
     let icon: String
     let title: String
     var subtitle: String? = nil
-    /// How many of the pane's own buttons sit in the toolbar over the title, so the title stops short of them.
-    var actionCount = 0
     var close: () -> Void
     @ToolbarContentBuilder var actions: () -> Actions
 
     func body(content: Content) -> some View {
         #if os(macOS)
         if inTitleBar {
-            VStack(spacing: 0) {
-                // Level with the window controls; the pane's buttons are toolbar items above it.
-                // Filling the window, the pane is under the window's own title, which then says what it shows.
-                HStack(spacing: 6) {
-                    if !app.panelExpanded {
-                        Image(systemName: icon).foregroundStyle(Palette.secondaryText)
-                        Text(title).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
-                        if let subtitle { Text(subtitle).font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1) }
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.leading, 16)
-                .padding(.trailing, 16 + CGFloat(actionCount + 2) * 38)
-                .frame(height: 52)
-                .allowsHitTesting(false)
-                Divider()
-                content
-            }
-            .toolbar {
-                if !app.panelCollapsed {
+            // The pane's part of the title bar is its own: its buttons, then Close at the far end. No title, as on
+            // every page of the main window.
+            content
+                .toolbar {
                     actions()
-                    ToolbarItemGroup {
-                        Button { withAnimation(.snappy) { app.panelCollapsed = true } } label: { Label("Hide Panel", systemImage: "sidebar.right") }
-                            .help("Hide panel")
+                    ToolbarItem { Spacer() }
+                    ToolbarItem {
                         Button(action: close) { Label("Close", systemImage: "xmark") }
-                            .help("Close")
+                            .help("Close \(title)")
                             .uiTestID("panel.close")
                     }
                 }
-            }
-            .ignoresSafeArea(.container, edges: .top)
-            .modifier(ExpandedPanelTitle(active: app.panelExpanded, title: title, subtitle: subtitle))
         } else {
             content
         }
         #else
         content
         #endif
+    }
+}
+
+
+extension View {
+    /// A page's title. On the Mac the main window's toolbar shows no title on any page, so its buttons float on
+    /// their own; the iPhone and iPad keep it in the navigation bar.
+    func pageTitle(_ title: String) -> some View {
+        #if os(macOS)
+        navigationTitle("")
+        #else
+        navigationTitle(title)
+        #endif
+    }
+}
+
+/// A gap between two groups of toolbar buttons, so each group is a capsule of its own.
+struct ToolbarGap: ToolbarContent {
+    var body: some ToolbarContent {
+        if #available(macOS 26, iOS 26, visionOS 26, *) {
+            ToolbarSpacer(.fixed)
+        } else {
+            ToolbarItem { Color.clear.frame(width: 4) }
+        }
     }
 }

@@ -17,8 +17,17 @@ extension ChatMessage {
                 return ReplyContent.items(fromText: text, finished: done || item["status"]?.string == "completed", allowThink: false)
             }
         }
-        // Documents written into the text become items of their own (a card, and the side panel).
-        items = DocumentTags.expand(items, messageId: id, done: done)
+        // A document from when Linda had them reads as part of the reply.
+        items = items.map { item in
+            guard item["type"]?.string == "message", let parts = item["content"]?.array,
+                  parts.contains(where: { ($0["text"]?.string ?? "").contains("<document") }), var copy = item.object else { return item }
+            copy["content"] = .array(parts.map { part in
+                guard let text = part["text"]?.string, var object = part.object else { return part }
+                object["text"] = .string(OldDocumentTags.plain(text))
+                return .object(object)
+            })
+            return .object(copy)
+        }
         return done ? ReplyContent.settled(items) : items
     }
 

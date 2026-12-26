@@ -257,12 +257,17 @@ private struct ThemedSidebarRow: ViewModifier {
             if sizeClass == .compact { return false }
             return app.selection == item
             #else
+            // Several chats picked together are all filled, and the open chat only if it is one of them.
+            if app.sidebarPicked.count > 1 {
+                if case .chat(let id) = item { return app.sidebarPicked.contains(id) }
+                return false
+            }
             return (app.selection ?? .newChat) == item
             #endif
         }
 
         var body: some View {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous)
                 .fill(selected ? (ThemeStore.shared.theme?.selection ?? .clear) : .clear)
         }
     }

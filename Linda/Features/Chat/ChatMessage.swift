@@ -92,10 +92,15 @@ struct ChatMessage: Identifiable, Hashable {
     /// Tokens in the conversation as of this reply: what was sent plus what came back.
     var contextTokens: Int? {
         guard let usage, !usage.isNull else { return nil }
+        // The last model call's own counts first. For a reply that took several calls (tool use), Open WebUI adds
+        // every call's tokens into `input_tokens`, `output_tokens` and `total_tokens`, which read as far more
+        // than the chat holds (512K of a 262K window), while `prompt_tokens` and `completion_tokens` stay the
+        // last call's: the context as it is now.
+        let prompt = usage["prompt_tokens"]?.int ?? usage["prompt_eval_count"]?.int ?? usage["input_tokens"]?.int ?? 0
+        let output = usage["completion_tokens"]?.int ?? usage["eval_count"]?.int ?? usage["output_tokens"]?.int ?? 0
+        if prompt + output > 0 { return prompt + output }
         if let total = usage["total_tokens"]?.int, total > 0 { return total }
-        let prompt = usage["prompt_tokens"]?.int ?? usage["input_tokens"]?.int ?? usage["prompt_eval_count"]?.int ?? 0
-        let output = usage["completion_tokens"]?.int ?? usage["output_tokens"]?.int ?? usage["eval_count"]?.int ?? 0
-        return prompt + output > 0 ? prompt + output : nil
+        return nil
     }
 
     /// A message the server posted on the user's behalf, such as a finished sub-agent's report.

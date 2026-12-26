@@ -23,7 +23,7 @@ struct SubAgentThreadList: View {
                 Divider()
             }
             if threads.isEmpty {
-                ContentUnavailableView("No sub-agents yet", systemImage: "text.append",
+                ContentUnavailableView("No sub-agents yet", systemImage: "square.stack.3d.up",
                                        description: Text("When a reply hands work to a sub-agent, its thread shows up here."))
                     .frame(maxHeight: .infinity)
             } else {
@@ -39,7 +39,7 @@ struct SubAgentThreadList: View {
                                 if thread.isActive, thread.hasChat, let stop {
                                     Button("Stop") { stop(thread) }
                                         .buttonStyle(SoftFieldButtonStyle())
-                                        .tip("Stop this sub-agent")
+                                        .tip("Stop sub-agent")
                                         .uiTestID("subagents.stop.\(thread.id)")
                                 }
                             }
@@ -91,7 +91,7 @@ struct SubAgentStatusIcon: View {
     let status: SubAgentThread.Status
 
     var body: some View {
-        Image(systemName: "text.append")
+        Image(systemName: "square.stack.3d.up")
             .font(.system(size: 15, weight: .light))
             .foregroundStyle(Palette.secondaryText)
             .frame(width: 20, height: 20)

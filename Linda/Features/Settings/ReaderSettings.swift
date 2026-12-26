@@ -59,7 +59,7 @@ struct ReaderSettings: View {
         .foregroundStyle(theme.isDark ? Color.white.opacity(0.88) : Color.black.opacity(0.85))
         .padding(16)
         .frame(maxWidth: .infinity, minHeight: 110, alignment: .topLeading)
-        .background(theme.page, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.hairline))
+        .background(theme.page, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.hairline))
     }
 }

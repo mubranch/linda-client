@@ -21,12 +21,28 @@ extension EnvironmentValues {
     @Entry var sidebarActions = SidebarActions()
 }
 
-/// A chat dragged in the sidebar travels as this text, so other dropped text isn't taken for a chat.
+/// A chat or a folder dragged in the sidebar travels as this text, so other dropped text isn't taken for one.
 enum SidebarDrag {
     static let prefix = "linda-chat:"
+    static let folderPrefix = "linda-folder:"
     static func payload(_ chatId: String) -> String { prefix + chatId }
-    static func chatIds(_ items: [String]) -> [String] {
+    static func folderPayload(_ folderId: String) -> String { folderPrefix + folderId }
+    static func chatIds(_ items: [String]) -> [String] { ids(items, prefix) }
+    static func folderIds(_ items: [String]) -> [String] { ids(items, folderPrefix) }
+    private static func ids(_ items: [String], _ prefix: String) -> [String] {
         items.compactMap { $0.hasPrefix(prefix) ? String($0.dropFirst(prefix.count)) : nil }.filter { !$0.isEmpty }
+    }
+
+    /// Chats and folders dropped where no folder is: the chats leave their folders, the folders go to the top.
+    @MainActor static func dropOutside(_ items: [String], app: AppModel) -> Bool {
+        let chats = chatIds(items)
+        let folders = folderIds(items).filter { app.canMoveFolder($0, toParent: nil) }
+        guard !chats.isEmpty || !folders.isEmpty else { return false }
+        Task {
+            for id in chats { await app.moveChat(id, toFolder: nil) }
+            for id in folders { await app.moveFolder(id, toParent: nil) }
+        }
+        return true
     }
 }
 
@@ -37,9 +53,6 @@ struct SidebarChatRow: View {
     @Environment(\.sidebarActions) private var actions
     let chat: ChatSummary
     var now: Date = .now
-    #if os(macOS)
-    @State private var hover = SidebarRowHover()
-    #endif
 
     private var dot: SidebarChatDot.Kind? {
         if chat.pendingApproval == true { return .approval }
@@ -52,26 +65,17 @@ struct SidebarChatRow: View {
         let age = SidebarOrganization.shortAge(of: chat.updatedDate, now: now)
         let isWorking = app.isWorking(chat.id)
         // An unread or approval dot before the title, only on a row that has one (the others stay flush left); on
-        // the right the spinner while it works, else the age (on the Mac the ⋯ menu under the pointer).
+        // the right the spinner while it works, else the age.
         HStack(spacing: 6) {
             if let dot, !isWorking {
                 SidebarChatDot(kind: dot)
             }
             Text(title)
                 .lineLimit(1)
+                .sidebarRowText()
             Spacer(minLength: 4)
-            #if os(macOS)
-            if hover.showsMenuButton {
-                SidebarMenuButton(title: "More", debugName: "chat", onOpenChange: { hover.menuOpen = $0 }) {
-                    ChatActions(chatId: chat.id, title: chat.title, onRename: { actions.renameChat(chat) })
-                }
-                .frame(height: 14)
-            } else {
-                status(isWorking: isWorking, age: age)
-            }
-            #else
+            // No ⋯ button on the row: its menu is the row's right-click menu (he asked for the buttons to go).
             status(isWorking: isWorking, age: age)
-            #endif
         }
         // A row's title, dot and status change at once, never animated: a section folding or opening animates the
         // list, and a row view the list hands to another chat (or a chat renamed or set working) during it faded
@@ -80,15 +84,24 @@ struct SidebarChatRow: View {
         .tag(SidebarItem.chat(chat.id))
         .themedSidebarRow(.chat(chat.id))
         .uiTestID("sidebar.chat.\(chat.id)")
-        .contextMenu {
-            ChatActions(chatId: chat.id, title: chat.title, onRename: { actions.renameChat(chat) })
+        .iconContextMenu {
+            // A right-click on one of several picked chats acts on them all.
+            if app.sidebarPicked.count > 1, app.sidebarPicked.contains(chat.id) {
+                let ids = Array(app.sidebarPicked)
+                Button("Archive \(ids.count) Chats", systemImage: "archivebox") { Task { await app.archive(ids) } }
+                    .disabled(ids.allSatisfy { app.isArchived($0) })
+                Divider()
+                Button("Delete \(ids.count) Chats…", systemImage: "trash", role: .destructive) { app.deleteAskMany = ids }
+                    .uiTestID("menu.deleteMany")
+            } else {
+                ChatActions(chatId: chat.id, title: chat.title, onRename: { actions.renameChat(chat) })
+            }
         }
         #if os(macOS)
-        .sidebarRowHover($hover)
         .draggable(SidebarDrag.payload(chat.id)) {
             Label(title, systemImage: "bubble.left")
                 .padding(.horizontal, 10).padding(.vertical, 6)
-                .background(Palette.panel, in: RoundedRectangle(cornerRadius: 8))
+                .background(Palette.panel, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         }
         .help(title)
         #else
@@ -108,7 +121,7 @@ struct SidebarChatRow: View {
             ) {
                 Task { await app.togglePin(chat.id) }
             }
-            .tint(.orange)
+            .tint(.gray)
         }
         #endif
     }
@@ -117,7 +130,10 @@ struct SidebarChatRow: View {
         if isWorking {
             SidebarWorkingIndicator().uiTestID("sidebar.working")
         } else {
+            // The Mac's rows show no age: the day headings already say when.
+            #if !os(macOS)
             SidebarAgeText(text: age)
+            #endif
         }
     }
 }
@@ -128,13 +144,12 @@ struct SidebarUnreadBadge: View {
 
     var body: some View {
         Text(SidebarOrganization.badge(count))
-            .font(.caption2)
-            .fontWeight(.semibold)
+            .textRole(.title)
             .monospacedDigit()
             .foregroundStyle(SidebarChatDot.unreadColor)
             .padding(.horizontal, 4)
             .frame(minWidth: 16, minHeight: 16)
-            .background(SidebarChatDot.unreadColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+            .background(SidebarChatDot.unreadColor.opacity(0.12), in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
             .fixedSize()
             .help("Unread or waiting for approval")
             .accessibilityLabel("\(count) unread")
@@ -143,14 +158,13 @@ struct SidebarUnreadBadge: View {
 
 // MARK: - Folders
 
-/// A folder, and while it's open its subfolders and its chats.
+/// A folder, and while it's open its subfolders and its chats, as in Open WebUI's sidebar. Its row is picked as
+/// any other row is, which opens the folder's page; the chevron opens and closes it in place.
 struct SidebarFolderRow: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.sidebarActions) private var actions
     let node: FolderNode
     var now: Date = .now
-    #if os(macOS)
-    @State private var hover = SidebarRowHover()
-    #endif
 
     private var isExpanded: Binding<Bool> {
         Binding(get: { node.folder.isExpanded }, set: { app.setFolderExpanded(node.id, $0) })
@@ -166,48 +180,56 @@ struct SidebarFolderRow: View {
         } label: {
             HStack(spacing: 6) {
                 Label {
-                    Text(node.folder.name).lineLimit(1)
+                    Text(node.folder.name).lineLimit(1).sidebarRowText()
                 } icon: {
-                    // The label colour, set on the icon: the sidebar list tints row icons with the accent.
-                    Image(systemName: node.folder.symbol).foregroundStyle(Palette.primary)
+                    Image(systemName: node.folder.symbol)
                 }
                 Spacer(minLength: 4)
                 if node.folder.unreadCount > 0 {
                     SidebarUnreadBadge(count: node.folder.unreadCount)
                 }
-                #if os(macOS)
-                if hover.showsMenuButton {
-                    SidebarMenuButton(title: "Folder actions", onOpenChange: { hover.menuOpen = $0 }) {
-                        FolderActions(folder: node.folder)
-                    }
-                        .frame(height: 14)
-                }
-                #endif
             }
             .contentShape(Rectangle())
             // As a chat row: its name and badge change at once, never faded into each other while the list animates.
             .transaction { $0.animation = nil }
-            .contextMenu { FolderActions(folder: node.folder) }
+            .tag(SidebarItem.folder(node.id))
+            .themedSidebarRow(.folder(node.id))
+            #if os(iOS)
+            // The iPhone's list opens and closes a folder from its chevron; a tap on the name opens its page.
+            .onTapGesture { app.openFolder(node.id) }
+            #endif
+            .accessibilityAddTraits(.isButton)
+            .accessibilityHint("Opens the folder's page")
+            .iconContextMenu { FolderActions(folder: node.folder) }
             .uiTestID("sidebar.folderRow.\(node.id)")
             #if os(macOS)
-            .sidebarRowHover($hover)
+            .draggable(SidebarDrag.folderPayload(node.id)) {
+                Label(node.folder.name, systemImage: node.folder.symbol)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Palette.panel, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            }
             .dropDestination(for: String.self) { items, _ in drop(items) }
+            .help(node.folder.name)
             #endif
         }
         .uiTestID("sidebar.folder.\(node.id)")
     }
 
-    /// Chats dropped on a folder move into it, and the folder opens to show them.
+    /// Chats and folders dropped on a folder move into it, and the folder opens to show them.
     private func drop(_ items: [String]) -> Bool {
-        let ids = SidebarDrag.chatIds(items)
-        guard !ids.isEmpty, node.folder.takesChats else { return false }
+        let chats = node.folder.takesChats ? SidebarDrag.chatIds(items) : []
+        let folders = SidebarDrag.folderIds(items).filter { app.canMoveFolder($0, toParent: node.id) }
+        guard !chats.isEmpty || !folders.isEmpty else { return false }
         if !node.folder.isExpanded { app.setFolderExpanded(node.id, true) }
-        Task { for id in ids { await app.moveChat(id, toFolder: node.id) } }
+        Task {
+            for id in chats { await app.moveChat(id, toFolder: node.id) }
+            for id in folders { await app.moveFolder(id, toParent: node.id) }
+        }
         return true
     }
 }
 
-/// A folder's ⋯ menu and context menu.
+/// A folder's context menu.
 struct FolderActions: View {
     @Environment(AppModel.self) private var app
     @Environment(\.sidebarActions) private var actions
@@ -215,17 +237,45 @@ struct FolderActions: View {
 
     var body: some View {
         let offered = folder.actions
+        if folder.takesChats {
+            Button("New Chat in Folder", systemImage: "square.and.pencil") { app.newChat(inFolder: folder.id) }
+        }
+        Button("Folder Settings…", systemImage: "gearshape") { app.openFolderSettings(folder.id) }
+            .uiTestID("menu.folderSettings")
+        MenuDivider()
         if offered.contains(.newSubfolder) {
             Button("New Subfolder…", systemImage: "folder.badge.plus") { actions.newFolder(folder.id) }
         }
         if offered.contains(.rename) {
             Button("Rename…", systemImage: "pencil") { actions.renameFolder(folder) }
         }
+        MoveFolderMenu(folder: folder)
         Button("Mark All as Read", systemImage: "checkmark") { Task { await app.markFolderRead(folder.id) } }
             .disabled(folder.unreadCount == 0)
         if offered.contains(.delete) {
             MenuDivider()
             Button("Delete…", systemImage: "trash", role: .destructive) { actions.deleteFolder(folder) }
+        }
+    }
+}
+
+/// Where a folder can go: into another of the person's folders, or out to the top, as Open WebUI's Move.
+struct MoveFolderMenu: View {
+    @Environment(AppModel.self) private var app
+    let folder: ChatFolder
+
+    var body: some View {
+        let targets = MoveToFolderMenu.paths(app.folders).filter { app.canMoveFolder(folder.id, toParent: $0.id) }
+        if !folder.isShared, !targets.isEmpty || folder.parentId != nil {
+            PanelSubmenu("Move to Folder", systemImage: "folder") {
+                ForEach(targets) { entry in
+                    Button(entry.path, systemImage: "folder") { Task { await app.moveFolder(folder.id, toParent: entry.id) } }
+                }
+                if folder.parentId != nil {
+                    if !targets.isEmpty { MenuDivider() }
+                    Button("Move to Top Level", systemImage: "arrow.up.to.line") { Task { await app.moveFolder(folder.id, toParent: nil) } }
+                }
+            }
         }
     }
 }

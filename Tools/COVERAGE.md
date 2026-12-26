@@ -20,9 +20,9 @@ work from "Not yet covered" rather than repeating covered scenarios.
 | Sidebar spinner while replying on the right, unread dot before the title, cleared on open | test_sidebar_unread_dot_on_the_right | pass (2026-12-17) |
 | Sidebar rows and headers never overlap and each header shows once while chats are saved, renamed, deleted and a folder made | test_sidebar_rows_stay_apart_while_chats_change | pass (2026-12-17) |
 | Sidebar rows keep one row view each while sections fold and open as chats are saved and renamed | test_sidebar_rows_stay_apart_while_sections_fold | pass (2026-12-18) |
-| Sidebar search field (`.searchable`) shows matching chats in place of the sections | test_sidebar_search_field | pass (2026-12-17) |
+| No Search row; a chat is in Spotlight by its message's text and opens when picked | test_spotlight_finds_and_opens_a_chat | not run yet (written 2026-12-24) |
 | Plugins in Settings: Prompts, Skills, Tools; for admins Functions and Integrations; no Plugins row in the sidebar | test_settings_has_the_plugins_panes | pass (2026-12-17) |
-| Chats in folders in Recents and Search | test_folder_chats_in_recents_and_search | pass (2026-12-17) |
+| Chats in folders in Recents | test_folder_chats_in_recents_and_search | pass (2026-12-17) |
 | Folders: create, Move to Folder, inside, Remove offered, rename, delete | test_folders_create_move_rename_delete | pass (2026-12-17) |
 | Markdown (headings, emphasis, nested lists, tasks, code in a list, nested quote, footnote, aligned table with code, code block) renders; code full screen | test_rendering_markdown | pass (2026-12-17) |
 | KaTeX block, Mermaid, image render; each opens full screen and shows; HTML preview panel on a white page | test_rendering_visuals, test_rendering_html | pass (2026-12-17) |

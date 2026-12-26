@@ -12,7 +12,7 @@ struct SidebarWorkingIndicator: View {
     var body: some View {
         ProgressView()
             .controlSize(.mini)
-            .help("Working…")
+            .help("Working")
             .accessibilityLabel("Working")
     }
 }
@@ -23,7 +23,7 @@ struct SidebarAgeText: View {
 
     var body: some View {
         Text(text)
-            .font(.caption2)
+            .textRole(.small)
             .monospacedDigit()
             .foregroundStyle(Palette.tertiaryStyle)
             .lineLimit(1)
@@ -47,4 +47,24 @@ struct SidebarChatDot: View {
             .accessibilityLabel(kind == .approval ? "Waiting for approval" : "Unread")
             .uiTestID(kind == .approval ? "sidebar.approvalDot" : "sidebar.unreadDot")
     }
+}
+
+/// A sidebar row's title in the chat's own text (font, size and weight). Its color is the list's own, as is a
+/// picked row's: Linda sets only the tint (he said not to manipulate color by hand).
+/// Set on the title itself: the Mac's sidebar list gives its rows the system's font whatever the list is given.
+private struct SidebarRowText: ViewModifier {
+    @Environment(Look.self) private var look
+
+    func body(content: Content) -> some View {
+        #if os(macOS)
+        content
+            .font(look.sidebarFont)
+        #else
+        content
+        #endif
+    }
+}
+
+extension View {
+    func sidebarRowText() -> some View { modifier(SidebarRowText()) }
 }

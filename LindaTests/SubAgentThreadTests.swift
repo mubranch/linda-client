@@ -181,4 +181,35 @@ struct SplitViewTests {
         app.openSubAgents = nil
         #expect(app.splitDraft == nil)
     }
+
+    /// A thread shows the model its own chat ran on, whatever the call named.
+    @Test func threadsTakeTheModelTheirChatRanOn() {
+        let threads = [SubAgentThread(id: "s1", title: "Scan", status: .done, modelId: "lead"),
+                       SubAgentThread(id: "s2", title: "Read", status: .running, modelId: nil)]
+        let shown = SubAgentThread.withModels(threads, ran: ["s1": "glimmer"])
+        #expect(shown.map(\.modelId) == ["glimmer", nil])
+        #expect(SubAgentThread.withModels(threads, ran: [:]) == threads)
+    }
+
+    @Test func aChatRecordNamesItsModel() {
+        let made: JSONValue = ["chat": ["models": ["glimmer"], "history": ["currentId": "a", "messages": ["a": ["model": "other"]]]]]
+        #expect(ChatController.model(ofChatRecord: made) == "glimmer")
+        let older: JSONValue = ["chat": ["history": ["currentId": "a", "messages": ["a": ["model": "nemo"]]]]]
+        #expect(ChatController.model(ofChatRecord: older) == "nemo")
+        #expect(ChatController.model(ofChatRecord: ["chat": [:]]) == nil)
+    }
+
+    /// The guide Linda sends with a turn: how to write a reply always, sub-agents only where the server has them, the
+    /// machine's tools only on a machine.
+    @Test func agentGuideFollowsTheChat() {
+        // Every chat gets the part on laying out a reply, and only that when it has no sub-agents or machine.
+        #expect(AgentGuide.text(subAgents: false, machine: false) == AgentGuide.writing)
+        #expect(AgentGuide.writing.contains("plain paragraphs") && AgentGuide.writing.contains("bold line as a heading"))
+        let lead = AgentGuide.text(subAgents: true, machine: false)
+        #expect(lead.hasPrefix(AgentGuide.writing))
+        #expect(lead.contains("background to false") && lead.contains("model_id") && lead.contains("header line"))
+        #expect(!lead.contains("display_file"))
+        let machine = AgentGuide.text(subAgents: false, machine: true)
+        #expect(machine.contains("display_file") && machine.contains("PageDown") && !machine.contains("delegate_task"))
+    }
 }

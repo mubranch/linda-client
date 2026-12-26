@@ -9,21 +9,20 @@ import SwiftUI
 
 enum SidebarItem: Hashable {
     case newChat
-    case search
-    case library
     case automations
+    case notifications
     case chat(String)
+    /// A folder's page: its overview, chats and knowledge, with a chat bar that starts chats in it.
+    case folder(String)
 
-    /// The rows above the chats: New and Library. Search is the sidebar's search field (⌘K still opens the Search palette); the
+    /// The rows above the chats: New, Automations and Notifications (Open WebUI's bell). Chats and automations are found in Spotlight; the
     /// plugins, prompts and skills are in Settings, as in Open WebUI's Workspace and Admin Panel.
-    static let defaultItems: [SidebarItem] = [.newChat, .library, .automations]
+    static let defaultItems: [SidebarItem] = [.newChat, .automations, .notifications]
 
     var shortcut: KeyboardShortcut? {
         switch self {
         case .newChat:
             .init("n", modifiers: .command)
-        case .search:
-            .init("k", modifiers: .command)
         default: nil
         }
     }
@@ -32,12 +31,10 @@ enum SidebarItem: Hashable {
         switch self {
         case .newChat:
             "New"
-        case .search:
-            "Search"
-        case .library:
-            "Library"
         case .automations:
             "Automations"
+        case .notifications:
+            "Notifications"
         default: nil
         }
     }
@@ -46,12 +43,10 @@ enum SidebarItem: Hashable {
         switch self {
         case .newChat:
             "plus"
-        case .search:
-            "magnifyingglass"
-        case .library:
-            "square.stack"
         case .automations:
             "alarm"
+        case .notifications:
+            "bell"
         default: nil
         }
     }

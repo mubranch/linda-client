@@ -16,7 +16,6 @@ enum SheetMetrics {
     static let headingGap: CGFloat = 4      // section heading to its first row
     static let contentTop: CGFloat = 8      // divider to first row
     static let contentBottom: CGFloat = 18
-    static let controlHeight: CGFloat = 30  // both header buttons (PrimaryPillStyle's value)
 }
 
 /// A sheet's width: three sizes rather than one per sheet.
@@ -191,7 +190,7 @@ struct SheetHeader<Accessory: View>: View {
     var body: some View {
         HStack(spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(title).font(Look.font(Look.baseUISize + 1, weight: 500)).foregroundStyle(Palette.text)
+                Text(title).textRole(.title).foregroundStyle(Palette.text)
                     .layoutPriority(1)
                 if let subtitle {
                     Text(subtitle).font(look.uiFont).foregroundStyle(Palette.secondaryText)
@@ -310,32 +309,6 @@ struct SheetField<Control: View, Below: View>: View {
 extension SheetField where Below == EmptyView {
     init(_ label: String, detail: String? = nil, @ViewBuilder control: () -> Control) {
         self.init(label, detail: detail, control: control, below: { EmptyView() })
-    }
-}
-
-/// A number with a stepper on a row, written once: `format` says the number in words ("day", "3 days").
-struct SheetStepper: View {
-    let label: String
-    @Binding var value: Int
-    let range: ClosedRange<Int>
-    var step = 1
-    let format: (Int) -> String
-
-    init(_ label: String, value: Binding<Int>, in range: ClosedRange<Int>, step: Int = 1, format: @escaping (Int) -> String) {
-        self.label = label
-        _value = value
-        self.range = range
-        self.step = step
-        self.format = format
-    }
-
-    var body: some View {
-        SheetField(label) {
-            HStack(spacing: 8) {
-                Text(format(value)).monospacedDigit()
-                Stepper(label, value: $value, in: range, step: step)
-            }
-        }
     }
 }
 

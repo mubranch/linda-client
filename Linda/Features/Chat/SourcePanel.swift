@@ -210,7 +210,7 @@ private struct PassageList: View {
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Palette.citationHighlight.opacity(0.5), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Palette.citationHighlight.opacity(0.5), in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                 }
             }
             .padding(16)
@@ -231,7 +231,7 @@ private struct HighlightedTextView: View {
         ScrollView {
             if let attributed {
                 Text(attributed)
-                    .font(.system(size: look.bodySize * 0.9, design: .monospaced))
+                    .font(look.smallCodeFont)
                     .foregroundStyle(Palette.text)
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)

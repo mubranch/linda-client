@@ -4,8 +4,8 @@ import Observation
 /// The person's Open WebUI settings (`/api/v1/users/user/settings`, its `ui` object), shared with the
 /// web app: a change here shows up there and the other way round. A save posts only the keys Linda changed
 /// (a removed one as null): Open WebUI merges `ui` key by key (models/users.py update_user_settings_by_id:
-/// "omission keeps a value; null resets it"), so a key someone else changed meanwhile, such as the themes the
-/// model's save_theme writes into `linda_themes`, is never overwritten with Linda's older copy. The server
+/// "omission keeps a value; null resets it"), so a key someone else changed meanwhile
+/// is never overwritten with Linda's older copy. The server
 /// answers with the merged settings, which Linda takes for every key it isn't changing. A server that
 /// replaces `ui` instead (its answer lacks keys Linda didn't send) gets the whole object again.
 /// An admin's Default Interface Settings (/api/config's `ui.default_interface_settings`, set in `defaults`) are read under the
@@ -14,19 +14,12 @@ import Observation
 @Observable
 final class UserSettings {
     /// What Linda shows: the admin's defaults with the person's own settings over them.
-    private(set) var ui: [String: JSONValue] = [:] {
-        didSet { if syncsThemes { SlideThemeStore.shared.update(themes) } }
-    }
+    private(set) var ui: [String: JSONValue] = [:]
     /// The person's own settings, as saved on the server.
     @ObservationIgnored private var personal: [String: JSONValue] = [:] { didSet { ui = Self.withDefaults(defaults, personal) } }
     /// The admin's Default Interface Settings, from the server's config (AppModel.refreshAll).
     @ObservationIgnored var defaults: [String: JSONValue] = [:] {
         didSet { if defaults != oldValue { ui = Self.withDefaults(defaults, personal) } }
-    }
-    /// Whether these are the signed-in person's settings, whose saved themes every slide is drawn with.
-    /// Settings not loaded yet have no themes to tell: the store keeps what it has until they load.
-    @ObservationIgnored var syncsThemes = false {
-        didSet { if syncsThemes, isLoaded { SlideThemeStore.shared.update(themes) } }
     }
     private(set) var isLoaded = false
     var lastError: String?
@@ -312,23 +305,8 @@ final class UserSettings {
         set { set("responseAutoPlayback", .bool(newValue)) }
     }
 
-    // MARK: Themes
-
-    /// The saved slide and document themes and the default ones (`linda_themes`).
-    var themes: ThemeLibrary { ThemeLibrary(json: ui[ThemeLibrary.key]) }
-
     /// Keys changed here and not yet saved, for tests.
     var unsavedKeys: Set<String> { changed }
-
-    /// Saves the theme library, keeping keys of it this version doesn't know.
-    func setThemes(_ library: ThemeLibrary) { set(ThemeLibrary.key, library.json) }
-
-    /// Changes the theme library as it stands now and saves it.
-    func updateThemes(_ change: (inout ThemeLibrary) -> Void) {
-        var library = themes
-        change(&library)
-        setThemes(library)
-    }
 
     // MARK: Notifications
 

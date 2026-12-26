@@ -80,7 +80,7 @@ struct AutomationTests {
         let page = try JSONValue.parse(Data(#"{"items":[{"id":"a","name":"A","is_active":true,"data":{"triggers":[],"action":{"type":"code","code":"x","model_id":"m"}}},{"name":"no id"}],"total":2}"#.utf8))
         let items = AutomationItem.list(from: page)
         #expect(items.map(\.id) == ["a"])
-        #expect(items[0].action == .code(modelId: "m") && !items[0].editableHere && items[0].schedules.isEmpty)
+        #expect(items[0].action == .code(modelId: "m") && items[0].editableHere && items[0].code == "x" && items[0].schedules.isEmpty)
         let run = AutomationRun(json: try JSONValue.parse(Data(#"{"id":"r","automation_id":"a","chat_id":"channel:x","status":"success","created_at":1765000000000000000}"#.utf8)))
         #expect(run?.succeeded == true && run?.openableChatId == nil)
         let result = AutomationResult(json: try JSONValue.parse(Data(#"{"name":"A","status":"success","chat_id":"c","created_at":1765000000,"content":"Hi"}"#.utf8)))
@@ -183,8 +183,9 @@ struct AutomationTests {
     @Test func aNewAutomationStartsDailyAtTheNextHourWithTheOpenModel() {
         let now = Date(timeIntervalSince1970: 1_765_000_000)  // 05:46 UTC, Dec 6 2025
         let draft = AutomationDraft(nil, modelId: "m", now: now, calendar: utc)
-        #expect(draft.repeats == .daily && draft.schedule.hour == 6 && draft.schedule.minute == 0)
-        #expect(draft.form.modelId == "m" && draft.form.isActive && draft.form.newChatEachRun && !draft.expires)
+        #expect(draft.triggers.count == 1 && draft.triggers[0].kind == .schedule)
+        #expect(draft.triggers[0].schedule.frequency == .daily && draft.triggers[0].schedule.hour == 6 && draft.triggers[0].schedule.minute == 0)
+        #expect(draft.form.modelId == "m" && draft.form.isActive && draft.form.newChatEachRun && !draft.expires && draft.isOwner)
         #expect(!draft.canSave)  // no name or prompt yet
         var named = draft
         named.form.name = "Brief"; named.form.prompt = "News?"
@@ -193,32 +194,38 @@ struct AutomationTests {
     }
 
     @Test func theEditorReadsBackWhatItWroteAndKeepsWhatItCantShow() {
-        let weekly = item("w")
-        var draft = AutomationDraft(weekly, modelId: "x", calendar: utc)
-        #expect(draft.repeats == .daily && draft.form.modelId == "m" && draft.schedule.hour == 9)
-        draft.repeats = .weekly
-        #expect(!draft.canSave)  // a weekly one needs a day
-        draft.schedule.days = ["FR", "MO"]
+        var draft = AutomationDraft(item("w"), modelId: "x", calendar: utc)
+        #expect(draft.triggers.map(\.kind) == [.schedule] && draft.form.modelId == "m" && draft.triggers[0].schedule.hour == 9)
+        // A rule without a start shows the day it was made, and is written without one until a day is picked.
+        #expect(!draft.triggers[0].schedule.hasStart)
+        #expect(utc.dateComponents([.year, .month, .day], from: draft.triggers[0].schedule.start) == DateComponents(year: 2023, month: 11, day: 14))
+        draft.triggers[0].schedule.frequency = .weekly
+        draft.triggers[0].schedule.days = ["FR", "MO"]
         #expect(draft.canSave)
         let rule = draft.finished(calendar: utc).schedule ?? ""
-        #expect(rule.hasSuffix("RRULE:FREQ=WEEKLY;BYDAY=MO,FR;BYHOUR=9;BYMINUTE=0"))
+        #expect(rule == "RRULE:FREQ=WEEKLY;BYDAY=MO,FR;BYHOUR=9;BYMINUTE=0")
         #expect(AutomationSchedule.summary(rule, calendar: utc, locale: en).replacingOccurrences(of: "\u{202F}", with: " ")
                 == "Every Monday and Friday at 9:00 AM")
-        // Monthly drops the days; by hand drops the schedule.
-        draft.repeats = .monthly
-        draft.schedule.monthDay = 15
+        // Every 2 weeks from a chosen day.
+        draft.triggers[0].schedule.interval = 2
+        draft.triggers[0].schedule.start = utc.date(from: DateComponents(year: 2026, month: 12, day: 28))!
+        draft.triggers[0].schedule.hasStart = true
+        #expect(draft.finished(calendar: utc).schedule == "DTSTART:20261228T090000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;BYHOUR=9;BYMINUTE=0")
+        // Monthly drops the days; no trigger is left to run it once they are removed.
+        draft.triggers[0].schedule.interval = 1
+        draft.triggers[0].schedule.frequency = .monthly
+        draft.triggers[0].schedule.monthDay = 15
         #expect(draft.finished(calendar: utc).schedule?.hasSuffix("RRULE:FREQ=MONTHLY;BYMONTHDAY=15;BYHOUR=9;BYMINUTE=0") == true)
-        draft.repeats = .manual
-        #expect(draft.finished(calendar: utc).schedule == nil)
+        draft.triggers.removeAll()
+        #expect(draft.finished(calendar: utc).schedule == nil && draft.finished(calendar: utc).json["data"]?["triggers"]?.array?.isEmpty == true)
 
-        // A rule the editor can't show stays as written unless another is picked.
-        let custom = AutomationItem(json: .object([
-            "id": .string("c"), "user_id": .string("u"), "name": .string("Twice"), "is_active": .bool(true),
-            "data": .object(["triggers": .array([.object(["type": .string("schedule"), "rrule": .string("RRULE:FREQ=DAILY;BYHOUR=9,17")])]),
-                             "action": .object(["type": .string("prompt"), "prompt": .string("Hi"), "model_id": .string("m")])]),
-        ]))!
-        let kept = AutomationDraft(custom, modelId: "m", calendar: utc)
-        #expect(kept.repeats == .custom && kept.finished(calendar: utc).schedule == "RRULE:FREQ=DAILY;BYHOUR=9,17")
+        // A rule the fields can't show is a custom one, as written, and can be rewritten.
+        var kept = AutomationDraft(scheduled("RRULE:FREQ=DAILY;BYHOUR=9,17"), modelId: "m", calendar: utc)
+        #expect(kept.triggers[0].kind == .custom && kept.finished(calendar: utc).schedule == "RRULE:FREQ=DAILY;BYHOUR=9,17")
+        kept.triggers[0].customRule = "  RRULE:FREQ=MINUTELY;INTERVAL=30 \n"
+        #expect(kept.finished(calendar: utc).schedule == "RRULE:FREQ=MINUTELY;INTERVAL=30")
+        kept.triggers[0].customRule = " "
+        #expect(!kept.canSave && kept.missing == "Write the custom schedule's rule.")
     }
 
     private func scheduled(_ rule: String) -> AutomationItem {
@@ -226,37 +233,53 @@ struct AutomationTests {
             "id": .string("s"), "user_id": .string("u"), "name": .string("Brief"), "is_active": .bool(true),
             "data": .object(["triggers": .array([.object(["type": .string("schedule"), "rrule": .string(rule)])]),
                              "action": .object(["type": .string("prompt"), "prompt": .string("Hi"), "model_id": .string("m")])]),
+            "created_at": .number(1.7e18),
         ]))!
     }
 
-    /// Renaming an automation must not change when it runs, for rules the editor has no fields for.
-    @Test func savingWithoutTouchingTheScheduleKeepsItsDaysAndHours() {
+    /// Renaming an automation must not change when it runs: a schedule nobody touched goes back exactly as stored,
+    /// with its start (zone and seconds included) and without parts added to it.
+    @Test func savingWithoutTouchingTheScheduleSendsItAsStored() {
         for rule in ["DTSTART:20261218T100000\nRRULE:FREQ=DAILY;BYDAY=SA,SU;BYHOUR=10;BYMINUTE=0",
                      "DTSTART:20261218T000000\nRRULE:FREQ=HOURLY;BYDAY=MO,TU,WE,TH,FR;BYMINUTE=15",
                      "DTSTART:20261218T000000\nRRULE:FREQ=HOURLY;BYHOUR=9;BYMINUTE=15",
                      "DTSTART:20261218T090000\nRRULE:FREQ=MONTHLY;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
-                     "DTSTART:20261218T090000\nRRULE:FREQ=DAILY;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0"] {
+                     "DTSTART:20261218T090000\nRRULE:FREQ=DAILY;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0",
+                     "DTSTART:20261218T090000\nRRULE:FREQ=WEEKLY;BYHOUR=9;BYMINUTE=0",
+                     "DTSTART:20261218T090000\nRRULE:FREQ=MONTHLY;BYHOUR=9;BYMINUTE=0",
+                     "DTSTART;TZID=Europe/Berlin:20261217T080012\nRRULE:FREQ=DAILY;INTERVAL=1;BYHOUR=8;BYMINUTE=0",
+                     "DTSTART:20261218T090000\nRRULE:FREQ=DAILY;COUNT=1",
+                     "RRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0"] {
             var draft = AutomationDraft(scheduled(rule), modelId: "m", calendar: utc)
             draft.form.name = "Renamed"
-            let sent = AutomationSchedule.parse(draft.finished(calendar: utc).schedule ?? "").parts
-            #expect(sent == AutomationSchedule.parse(rule).parts, "\(rule)")
+            #expect(draft.canSave)
+            #expect(draft.finished(calendar: utc).schedule == rule, "\(rule)")
         }
     }
 
-    /// A weekly rule with no BYDAY runs on its start's weekday; the editor shows that day and can save.
-    @Test func aWeeklyRuleWithoutDaysCanBeSaved() {
+    /// A weekly rule with no day runs on its start's weekday and a monthly one on its start's day: the fields show that.
+    @Test func aRuleWithoutDaysShowsItsStartsDay() {
         // Dec 18, 2026 is a Friday.
-        var draft = AutomationDraft(scheduled("DTSTART:20261218T090000\nRRULE:FREQ=WEEKLY;BYHOUR=9;BYMINUTE=0"), modelId: "m", calendar: utc)
-        draft.form.name = "Renamed"
-        #expect(draft.canSave)
-        #expect(draft.finished(calendar: utc).schedule?.hasSuffix("RRULE:FREQ=WEEKLY;BYDAY=FR;BYHOUR=9;BYMINUTE=0") == true)
-    }
+        var weekly = AutomationDraft(scheduled("DTSTART:20261218T090000\nRRULE:FREQ=WEEKLY;BYHOUR=9;BYMINUTE=0"), modelId: "m", calendar: utc)
+        #expect(weekly.triggers[0].schedule.activeDays(calendar: utc) == ["FR"])
+        weekly.triggers[0].schedule.toggleDay("MO", calendar: utc)
+        #expect(weekly.finished(calendar: utc).schedule == "DTSTART:20261218T090000\nRRULE:FREQ=WEEKLY;BYDAY=MO,FR;BYHOUR=9;BYMINUTE=0")
+        // The last day can't be switched off, and the start's own day alone is written without days.
+        weekly.triggers[0].schedule.toggleDay("MO", calendar: utc)
+        weekly.triggers[0].schedule.toggleDay("FR", calendar: utc)
+        #expect(weekly.triggers[0].schedule.activeDays(calendar: utc) == ["FR"] && weekly.triggers[0].schedule.days.isEmpty)
 
-    /// A monthly rule without BYMONTHDAY runs on its start's day of the month, not the 1st.
-    @Test func aMonthlyRuleWithoutADayKeepsItsStartDay() {
-        var draft = AutomationDraft(scheduled("DTSTART:20261218T090000\nRRULE:FREQ=MONTHLY;BYHOUR=9;BYMINUTE=0"), modelId: "m", calendar: utc)
-        draft.form.name = "Renamed"
-        #expect(draft.finished(calendar: utc).schedule?.hasSuffix("RRULE:FREQ=MONTHLY;BYMONTHDAY=18;BYHOUR=9;BYMINUTE=0") == true)
+        var monthly = AutomationDraft(scheduled("DTSTART:20261218T090000\nRRULE:FREQ=MONTHLY;BYHOUR=9;BYMINUTE=0"), modelId: "m", calendar: utc)
+        #expect(monthly.triggers[0].schedule.monthDay == 18)
+        monthly.triggers[0].schedule.hour = 10
+        #expect(monthly.finished(calendar: utc).schedule == "DTSTART:20261218T100000\nRRULE:FREQ=MONTHLY;BYMONTHDAY=18;BYHOUR=10;BYMINUTE=0")
+
+        // A daily one runs on all days until some are switched off.
+        var daily = AutomationDraft(scheduled("DTSTART:20261218T090000\nRRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0"), modelId: "m", calendar: utc)
+        #expect(daily.triggers[0].schedule.activeDays(calendar: utc).count == 7)
+        daily.triggers[0].schedule.toggleDay("SA", calendar: utc)
+        daily.triggers[0].schedule.toggleDay("SU", calendar: utc)
+        #expect(daily.finished(calendar: utc).schedule == "DTSTART:20261218T090000\nRRULE:FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0")
     }
 
     @Test func expiryIsSentOnlyWhileItsSwitchIsOn() {
@@ -265,6 +288,166 @@ struct AutomationTests {
         #expect(draft.finished(calendar: utc).expiresAt == nil)
         draft.expires = true
         #expect(draft.finished(calendar: utc).expiresAt == Date(timeIntervalSince1970: 1_800_000_000))
+        #expect(draft.finished(calendar: utc).json["expires_at"]?.double == 1.8e18)
+    }
+
+    /// Everything Open WebUI's page sets, in one automation: two schedules and a webhook, code with its arguments
+    /// and tools, a machine with a directory, and a channel's ongoing thread.
+    private func full(owner: String = "u") throws -> AutomationItem {
+        let json = try JSONValue.parse(Data(#"""
+        {"id":"full","user_id":"\#(owner)","name":"Everything","is_active":true,"expires_at":1900000000000000000,
+         "created_at":1700000000000000000,"updated_at":1700000500000000000,"write_access":true,
+         "state":{"seen":3},
+         "data":{"triggers":[{"type":"schedule","rrule":"DTSTART:20261217T080000\nRRULE:FREQ=DAILY;BYHOUR=8;BYMINUTE=0"},
+                             {"type":"webhook","token":"tok","allow_get":true},
+                             {"type":"schedule","rrule":"DTSTART:20261217T180000\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;BYHOUR=18;BYMINUTE=0"}],
+                 "action":{"type":"code","code":"return 1","args":{"a":1},"tools":[{"namespace":"web","name":"search"}],
+                           "model_id":"m","machine":{"server_id":"m1","cwd":"/work","extra":true},
+                           "target":{"type":"channel","channel_id":"ch","new_thread":false,"thread_id":"th"}}}}
+        """#.utf8))
+        return try #require(AutomationItem(json: json))
+    }
+
+    @Test func savingKeepsEveryTriggerTheCodeTheMachineAndTheThread() throws {
+        let item = try full()
+        #expect(item.editableHere && item.tools == ["web.search"] && item.machineId == "m1" && item.machineDirectory == "/work")
+        #expect(item.webhookURL(base: URL(string: "https://s.test")!) == "https://s.test/api/v1/automations/hooks/full/tok")
+        #expect(item.state?["seen"]?.int == 3 && item.createdAt == Date(timeIntervalSince1970: 1_700_000_000))
+        var draft = AutomationDraft(item, modelId: "x", calendar: utc, userId: "u")
+        #expect(draft.isOwner && draft.expires && draft.triggers.map(\.kind) == [.schedule, .webhook, .schedule])
+        #expect(draft.triggers[2].schedule.interval == 2 && draft.triggers[1].allowGet)
+        #expect(draft.form.actionKind == .code && draft.form.code == "return 1" && draft.form.isChannel && draft.form.channelId == "ch")
+        #expect(!draft.form.newChatEachRun && draft.form.replyInThread && draft.form.machineId == "m1" && draft.form.machineDirectory == "/work")
+        draft.form.name = "Renamed"
+        let body = draft.finished(calendar: utc).json
+        #expect(body["data"]?["triggers"] == item.data["triggers"].map { stored in
+            // The token is the server's: it isn't sent back.
+            .array((stored.array ?? []).map { trigger in
+                guard trigger["type"]?.string == "webhook" else { return trigger }
+                return ["type": "webhook", "allow_get": true]
+            })
+        })
+        #expect(body["data"]?["action"] == item.data["action"])
+        #expect(body["folder_id"]?.isNull == true && body["expires_at"]?.double == 1.9e18 && body["name"]?.string == "Renamed")
+
+        // Changing what it does replaces only that.
+        draft.form.machineDirectory = ""
+        draft.form.newChatEachRun = true
+        draft.form.replyInThread = false
+        draft.triggers[1].allowGet = false
+        draft.triggers.remove(at: 0)
+        let changed = draft.finished(calendar: utc).json
+        #expect(changed["data"]?["action"]?["machine"] == ["server_id": "m1", "extra": true])
+        #expect(changed["data"]?["action"]?["target"]?["new_thread"]?.bool == true)
+        #expect(changed["data"]?["action"]?["target"]?["reply_in_thread"]?.bool == false)
+        #expect(changed["data"]?["action"]?["args"]?["a"]?.int == 1)
+        #expect((changed["data"]?["triggers"]?.array ?? []).map { $0["type"]?.string } == ["webhook", "schedule"])
+        #expect(changed["data"]?["triggers"]?.array?.first?["allow_get"]?.bool == false)
+
+        // A prompt in a folder's chat instead: nothing of the code or the channel is left.
+        draft.form.actionKind = .prompt
+        draft.form.prompt = "Hello"
+        draft.form.isChannel = false
+        draft.form.channelId = ""
+        draft.form.folderId = "f1"
+        draft.form.machineId = ""
+        let prompt = draft.finished(calendar: utc).json
+        #expect(prompt["data"]?["action"] == ["type": "prompt", "prompt": "Hello", "model_id": "m", "machine": .null,
+                                                "target": ["type": "chat", "new_chat": true]])
+        #expect(prompt["folder_id"]?.string == "f1")
+    }
+
+    @Test func aNewCodeAutomationInAChannelIsWrittenAsTheWebEditorWritesIt() {
+        var draft = AutomationDraft(nil, modelId: "m", now: Date(timeIntervalSince1970: 1_765_000_000), calendar: utc)
+        draft.form.name = "Coded"
+        draft.form.actionKind = .code
+        #expect(draft.missing == "Write its code.")
+        draft.form.code = "return 'hi'"
+        draft.form.isChannel = true
+        #expect(draft.missing == "Choose a channel.")
+        draft.form.channelId = "ch"
+        draft.form.machineId = "m1"
+        draft.form.machineDirectory = " /srv "
+        draft.triggers = [AutomationTriggerDraft(kind: .webhook)]
+        draft.triggers[0].allowGet = true
+        #expect(draft.canSave)
+        #expect(draft.finished(calendar: utc).json["data"] == [
+            "triggers": [["type": "webhook", "allow_get": true]],
+            "action": ["type": "code", "code": "return 'hi'", "tools": [], "model_id": "m", "machine": ["server_id": "m1", "cwd": "/srv"],
+                       "target": ["type": "channel", "channel_id": "ch", "new_thread": true]],
+        ])
+    }
+
+    @Test func aTriggerChangesKindAndOnlyOneIsAWebhook() throws {
+        let now = utc.date(from: DateComponents(year: 2026, month: 12, day: 24, hour: 16, minute: 10))!
+        var draft = AutomationDraft(nil, modelId: "m", now: now, calendar: utc)
+        #expect(draft.kinds(for: draft.triggers[0], webhooksAllowed: true) == [.schedule, .once, .custom, .webhook])
+        #expect(draft.kinds(for: draft.triggers[0], webhooksAllowed: false) == [.schedule, .once, .custom])
+        // A custom rule starts as the schedule it was.
+        var custom = draft.triggers[0]
+        custom.setKind(.custom, now: now, calendar: utc)
+        #expect(custom.customRule == "DTSTART:20261224T170000\nRRULE:FREQ=DAILY;BYHOUR=17;BYMINUTE=0")
+        // Once keeps a time still ahead, and takes one a few minutes from now when it has passed.
+        var once = draft.triggers[0]
+        once.setKind(.once, now: now, calendar: utc)
+        #expect(once.rule(calendar: utc) == "DTSTART:20261224T170000\nRRULE:FREQ=DAILY;COUNT=1")
+        once.schedule.hour = 9
+        once.setKind(.schedule, now: now, calendar: utc)
+        once.setKind(.once, now: now, calendar: utc)
+        #expect(once.rule(calendar: utc) == "DTSTART:20261224T161500\nRRULE:FREQ=DAILY;COUNT=1")
+        // A second webhook isn't offered, and someone it's shared with is offered none.
+        draft.triggers.append(AutomationTriggerDraft(kind: .webhook))
+        #expect(draft.kinds(for: draft.triggers[0], webhooksAllowed: true) == [.schedule, .once, .custom])
+        #expect(draft.kinds(for: draft.triggers[1], webhooksAllowed: true).contains(.webhook))
+        let shared = AutomationDraft(try full(owner: "someone"), modelId: "m", calendar: utc, userId: "u")
+        #expect(!shared.isOwner && !shared.kinds(for: shared.triggers[0], webhooksAllowed: true).contains(.webhook))
+        // A copy is the person's own, under a new name.
+        let copy = AutomationDraft(try full(owner: "someone"), modelId: "m", calendar: utc, userId: "u", copy: true)
+        #expect(copy.isOwner && copy.form.name == "Everything (Copy)" && copy.triggers.count == 3)
+    }
+
+    @Test func aScheduleInWordsSetsTheFirstScheduleOrAddsOne() {
+        var draft = AutomationDraft(nil, modelId: "m", calendar: utc)
+        draft.triggers = [AutomationTriggerDraft(kind: .webhook)]
+        guard case .schedule(let repeats, let schedule) = ScheduleReader.read(#"{"repeats":"weekly","interval":2,"days":["mo"],"hour":8,"minute":30}"#) else {
+            Issue.record("not read"); return
+        }
+        #expect(schedule.interval == 2)
+        let id = draft.setSchedule(repeats, schedule)
+        #expect(draft.triggers.map(\.kind) == [.schedule, .webhook] && draft.triggers[0].id == id)
+        #expect(draft.finished(calendar: utc).schedule?.hasSuffix("RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;BYHOUR=8;BYMINUTE=30") == true)
+    }
+
+    /// The server's refusals, under the setting they are about and in plain words.
+    @Test func aRefusalGoesToTheSettingItIsAbout() {
+        var form = AutomationForm()
+        func problem(_ status: Int, _ message: String) -> AutomationProblem { AutomationProblem(status: status, message: message, form: form) }
+        #expect(problem(400, "Schedule too frequent. Minimum interval is 3600 seconds.")
+                == AutomationProblem(status: 400, message: "Schedule too frequent. Minimum interval is 3600 seconds.", form: form))
+        #expect(problem(400, "Schedule too frequent. Minimum interval is 3600 seconds.").field == .triggers)
+        #expect(problem(400, "Schedule too frequent. Minimum interval is 3600 seconds.").text.contains("1 hour"))
+        #expect(problem(400, "Invalid RRULE: unknown parameter name").field == .triggers)
+        #expect(problem(400, "RRULE has no future occurrences").field == .triggers)
+        #expect(problem(400, "An automation has at most one webhook.").field == .triggers)
+        #expect(problem(400, "The expiry time is in the past.").field == .expires)
+        #expect(problem(400, "The automation expires before it first runs.").field == .expires)
+        #expect(problem(400, "Select a machine for the agent.").field == .machine)
+        #expect(problem(400, "The configured machine is unavailable for this automation.").field == .machine)
+        #expect(problem(400, "This machine requires a chat destination.").field == .destination)
+        #expect(problem(400, "Agent automations require a chat destination.").field == .destination)
+        #expect(problem(400, "Agent model is unavailable on the configured machine.").field == .model)
+        #expect(problem(403, "Automation limit reached (5)").text.contains("5 automations"))
+        #expect(problem(403, "Automation limit reached (5)").field == .general)
+        #expect(problem(500, "Something else").text == "Something else")
+        form.isChannel = true; form.channelId = "ch"
+        #expect(problem(404, "Not found").field == .destination && problem(403, "Unauthorized").field == .destination)
+        form.isChannel = false
+        form.triggers = [.webhook(token: nil, allowGet: false)]
+        #expect(problem(403, "Unauthorized").field == .triggers)
+        form.triggers = []
+        form.actionKind = .code
+        #expect(problem(400, "Automation code cannot use yield").field == .action)
+        #expect(AutomationProblem.duration(90) == "90 seconds" && AutomationProblem.duration(120) == "2 minutes" && AutomationProblem.duration(86400) == "1 day")
     }
 
     // MARK: Watching

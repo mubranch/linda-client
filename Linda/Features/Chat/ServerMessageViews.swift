@@ -88,12 +88,12 @@ struct ProcessReportView: View {
                 ServerMessageLine(expanded: binding(index)) {
                     Image(systemName: report.failed ? "exclamationmark.circle" : "terminal")
                     Text("\(report.label) · ").fixedSize()
-                    Text(report.command).font(.system(.callout, design: .monospaced)).lineLimit(1).truncationMode(.tail)
+                    Text(report.command).textRole(.smallCode).lineLimit(1).truncationMode(.tail)
                     if report.failed { Text(report.exitCode).monospacedDigit() }
                 } detail: {
                     ScrollView {
                         Text(report.output.isEmpty ? "No output" : String(report.output.suffix(20_000)))
-                            .font(.system(.caption, design: .monospaced))
+                            .textRole(.smallCode)
                             .foregroundStyle(Palette.secondaryText)
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)

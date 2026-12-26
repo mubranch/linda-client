@@ -22,19 +22,19 @@ struct VoiceModeView: View {
     var body: some View {
         VStack(spacing: 28) {
             HStack {
-                Text(app.modelName(model)).font(.callout).foregroundStyle(Palette.secondaryStyle)
+                Text(app.modelName(model)).textRole(.small).foregroundStyle(Palette.secondaryStyle)
                 Spacer()
                 Button("Done") { finish() }.keyboardShortcut(.cancelAction)
             }
             Spacer()
             ZStack {
                 Circle()
-                    .fill(look.accent.opacity(0.15))
+                    .fill(Palette.primary.opacity(0.15))
                     .frame(width: 220, height: 220)
                     .scaleEffect(1 + (stage == .listening ? recorder.level * 0.35 : 0))
                     .animation(.easeOut(duration: 0.12), value: recorder.level)
                 Circle()
-                    .fill(look.accent)
+                    .fill(Palette.primary)
                     .frame(width: 120, height: 120)
                     .overlay {
                         Image(systemName: icon).font(.system(size: 40, weight: .medium)).foregroundStyle(.white)
@@ -42,9 +42,9 @@ struct VoiceModeView: View {
                     }
             }
             .accessibilityHidden(true)
-            Text(statusText).font(look.display(24)).multilineTextAlignment(.center)
+            Text(statusText).font(look.uiFont).multilineTextAlignment(.center)
             if !heard.isEmpty {
-                Text(heard).font(.callout).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center).lineLimit(4)
+                Text(heard).textRole(.small).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center).lineLimit(4)
             }
             Spacer()
             HStack(spacing: 16) {

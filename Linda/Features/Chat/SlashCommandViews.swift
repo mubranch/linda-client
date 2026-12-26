@@ -264,8 +264,8 @@ extension SlashCommandList {
 private struct SlashListChrome: ViewModifier {
     func body(content: Content) -> some View {
         content
-            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
+            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.hairline))
             .shadow(color: .black.opacity(0.14), radius: 14, y: 5)
     }
 }
@@ -308,8 +308,8 @@ private struct SlashCommandRow: View {
         }
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-        .background(highlighted ? Palette.hover : hovering ? Palette.hover.opacity(0.5) : .clear,
-                    in: RoundedRectangle(cornerRadius: 8))
+        .background(highlighted || hovering ? Palette.hover : .clear,
+                    in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
         .onTapGesture(perform: pick)
@@ -364,19 +364,19 @@ struct SkillMentionChips: View {
             HStack(spacing: 8) {
                 ForEach(mentions) { mention in
                     HStack(spacing: 6) {
-                        Image(systemName: "wand.and.stars").font(.caption).foregroundStyle(look.accent)
-                        Text(mention.name).lineLimit(1).font(.callout)
+                        Image(systemName: "wand.and.stars").font(.caption).foregroundStyle(Palette.secondaryText)
+                        Text(mention.name).lineLimit(1).textRole(.small)
                         Button {
                             mentions.removeAll { $0.id == mention.id }
                         } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(HoverButtonStyle(inset: 2))
                             .foregroundStyle(Palette.secondaryStyle)
                             .accessibilityLabel("Remove \(mention.name)")
-                            .tip("Remove")
+                            .tip("Remove skill")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Palette.softFill, in: RoundedRectangle(cornerRadius: 10))
+                    .background(Palette.softFill, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                 }
             }
         }
@@ -387,12 +387,16 @@ struct SkillMentionChips: View {
 /// Insert stays off until every required field is filled.
 struct PromptVariablesForm: View {
     let pending: SlashCommandMenu.Pending
+    /// What the sheet's button does with them: Insert for a prompt, Run for an automation.
+    var action = "Insert"
     let insert: ([String: String]) -> Void
     let cancel: () -> Void
     @State private var values: [String: String] = [:]
 
-    init(pending: SlashCommandMenu.Pending, insert: @escaping ([String: String]) -> Void, cancel: @escaping () -> Void) {
+    init(pending: SlashCommandMenu.Pending, action: String = "Insert", insert: @escaping ([String: String]) -> Void,
+         cancel: @escaping () -> Void) {
         self.pending = pending
+        self.action = action
         self.insert = insert
         self.cancel = cancel
         let now = Date()
@@ -404,7 +408,7 @@ struct PromptVariablesForm: View {
 
     var body: some View {
         SheetContainer("Input Variables", width: .form, compact: pending.variables.count <= 4,
-                       primary: SheetAction(title: "Insert", isEnabled: canInsert) { insert(values) },
+                       primary: SheetAction(title: action, isEnabled: canInsert) { insert(values) },
                        onCancel: cancel, id: "promptVariables") {
             SheetSection {
                 ForEach(pending.variables, id: \.name) { variable in

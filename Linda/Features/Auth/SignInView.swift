@@ -8,8 +8,13 @@ struct SignInView: View {
     @State private var error: String?
     /// What the server at the typed address offers on its sign-in page (LDAP, single sign-on); nil until it answers.
     @State private var config: ServerConfig?
+    /// Whether the address in the field answered as an Open WebUI server; nil while it's being asked.
+    @State private var reached: Bool?
     /// LDAP in place of email and password; the web app starts there when the server has LDAP on.
     @State private var ldap = false
+    /// An API key in place of a name and password.
+    @State private var usingKey = false
+    @State private var key = ""
     /// The authenticator step the server asked for after the password.
     @State private var challenge: MFAChallenge?
     @State private var sso: SSOProvider?
@@ -23,10 +28,11 @@ struct SignInView: View {
 
     var body: some View {
         VStack(spacing: 24) {
-            Image("Logo").resizable().scaledToFit().frame(width: 56, height: 56)
-                .foregroundStyle(Palette.primaryStyle).accessibilityHidden(true)
-            Text("Welcome to Linda")
-                .font(Theme.display(34))
+            VStack(spacing: 10) {
+                Image("Logo").resizable().scaledToFit().frame(width: 56, height: 56)
+                    .foregroundStyle(Palette.primaryStyle).accessibilityHidden(true)
+                    .padding(.bottom, 6)
+            }
             if let challenge {
                 MFAStepView(challenge: challenge, account: email, issuer: config?.name ?? "Open WebUI") { self.challenge = nil }
                     .id(challenge)
@@ -51,88 +57,172 @@ struct SignInView: View {
         }
     }
 
-    @ViewBuilder private var signInForm: some View {
-        @Bindable var app = app
-        Form {
-            Section {
-                TextField("Server", text: $app.serverURLString)
-                    .textContentType(.URL)
-                    #if os(iOS)
-                    .keyboardType(.URL)
-                    .textInputAutocapitalization(.never)
-                    #endif
-                    .autocorrectionDisabled()
-                if formShown {
-                    TextField(ldap ? "Username" : "Email", text: $email)
-                        .textContentType(.username)
-                        #if os(iOS)
-                        .keyboardType(ldap ? .default : .emailAddress)
-                        .textInputAutocapitalization(.never)
-                        #endif
-                        .autocorrectionDisabled()
-                    SecureField("Password", text: $password)
-                        .textContentType(.password)
-                        .onSubmit(signIn)
-                }
-            } footer: {
-                Text(ldap ? "Uses your directory (LDAP) login. Your session is kept in the Keychain."
-                          : "Uses your Open WebUI login. Your session is kept in the Keychain.")
-            }
-            if let error {
-                Text(error).foregroundStyle(.red)
-            }
-        }
-        .formStyle(.grouped)
-        .frame(maxWidth: 440)
-        .scrollDisabled(true)
-        .scrollContentBackground(.hidden)
-        #if os(iOS)
-        .frame(height: formShown ? 260 : 150)
-        #else
-        .frame(height: formShown ? 190 : 110)
-        #endif
+    /// Whether the server takes API keys: it says so on newer versions, and older ones aren't ruled out.
+    private var keysOffered: Bool {
+        (config?.features?["enable_api_keys"]?.bool ?? config?.features?["enable_api_key"]?.bool) != false
+    }
 
-        VStack(spacing: 10) {
-            if formShown {
+    private var canSubmit: Bool { !working && (usingKey ? !key.isEmpty : !email.isEmpty && !password.isEmpty) }
+
+    private var signInForm: some View {
+        @Bindable var app = app
+        return VStack(spacing: 14) {
+            VStack(spacing: 0) {
+                row("Server") {
+                    HStack(spacing: 8) {
+                        TextField("Server", text: $app.serverURLString, prompt: Text("https://chat.example.com"))
+                            .textContentType(.URL)
+                            #if os(iOS)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+                        serverStatus
+                    }
+                }
+                if usingKey {
+                    Divider().padding(.leading, 14)
+                    row("API Key") {
+                        SecureField("API Key", text: $key, prompt: Text("sk-…")).onSubmit(signIn)
+                            .accessibilityIdentifier("signin.key")
+                    }
+                } else if formShown {
+                    Divider().padding(.leading, 14)
+                    row(ldap ? "Username" : "Email") {
+                        TextField(ldap ? "Username" : "Email", text: $email, prompt: Text(ldap ? "Username" : "you@example.com"))
+                            .textContentType(.username)
+                            #if os(iOS)
+                            .keyboardType(ldap ? .default : .emailAddress)
+                            .textInputAutocapitalization(.never)
+                            #endif
+                            .autocorrectionDisabled()
+                    }
+                    Divider().padding(.leading, 14)
+                    row("Password") {
+                        SecureField("Password", text: $password, prompt: Text("Required"))
+                            .textContentType(.password)
+                            .onSubmit(signIn)
+                    }
+                }
+            }
+            .textFieldStyle(.plain)
+            .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .textRole(.small).foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if formShown || usingKey {
                 Button(action: signIn) {
-                    if working { ProgressView().controlSize(.small) } else { Text(ldap ? "Sign In with LDAP" : "Sign In").frame(maxWidth: 200) }
+                    Group {
+                        if working { ProgressView().controlSize(.small) } else { Text("Sign In") }
+                    }
+                    .frame(maxWidth: .infinity)
                 }
                 .prominentButton()
                 .controlSize(.large)
                 .keyboardShortcut(.defaultAction)
-                .disabled(email.isEmpty || password.isEmpty || working)
+                .disabled(!canSubmit)
                 .accessibilityIdentifier("signin.submit")
             }
-            ForEach(providers) { provider in
-                Button { error = nil; sso = provider } label: { Text("Continue with \(provider.name)").frame(maxWidth: 200) }
-                    .controlSize(.large)
-                    .accessibilityIdentifier("signin.sso." + provider.id)
+
+            if !otherWays.isEmpty {
+                HStack(spacing: 10) {
+                    Rectangle().fill(Palette.hairline).frame(height: 1)
+                    Text("or").textRole(.small).foregroundStyle(Palette.secondaryText)
+                    Rectangle().fill(Palette.hairline).frame(height: 1)
+                }
+                ForEach(otherWays) { way in
+                    Button(action: way.action) { Label(way.title, systemImage: way.symbol).frame(maxWidth: .infinity) }
+                        .buttonStyle(.bordered)
+                        .controlSize(.large)
+                        .accessibilityIdentifier(way.id)
+                }
             }
-            // Both ways in are on: switch between them, as the web app's link does.
+
+            Text("Your session is kept in the Keychain.")
+                .textRole(.small).foregroundStyle(Palette.secondaryText)
+        }
+        .frame(maxWidth: 380)
+    }
+
+    private struct Way: Identifiable {
+        let id: String
+        let title: String
+        let symbol: String
+        let action: () -> Void
+    }
+
+    /// The ways in other than the one the form shows, and only those the server offers once it has answered.
+    private var otherWays: [Way] {
+        guard config != nil else { return [] }
+        var ways = providers.map { provider in
+            Way(id: "signin.sso." + provider.id, title: "Continue with \(provider.name)", symbol: "person.badge.key") { error = nil; sso = provider }
+        }
+        if usingKey, formShown {
+            ways.append(Way(id: "signin.password", title: "Use a Password", symbol: "rectangle.and.pencil.and.ellipsis") { usingKey = false; error = nil })
+        }
+        if !usingKey {
             if ldapOffered, config?.loginFormEnabled ?? true {
-                Button(ldap ? "Continue with Email" : "Continue with LDAP") { ldap.toggle(); error = nil }
-                    .buttonStyle(.borderless)
-                    .accessibilityIdentifier("signin.ldapToggle")
+                ways.append(Way(id: "signin.ldapToggle", title: ldap ? "Continue with Email" : "Continue with LDAP",
+                                symbol: ldap ? "envelope" : "building.2") { ldap.toggle(); error = nil })
             }
+            if keysOffered {
+                ways.append(Way(id: "signin.apiKey", title: "Use an API Key", symbol: "key") { usingKey = true; error = nil })
+            }
+        }
+        return ways
+    }
+
+    private func row<Field: View>(_ title: String, @ViewBuilder field: () -> Field) -> some View {
+        HStack(spacing: 12) {
+            Text(title).frame(width: 84, alignment: .leading).accessibilityHidden(true)
+            field().frame(maxWidth: .infinity)
+        }
+        .padding(.horizontal, 14)
+        .frame(minHeight: 44)
+    }
+
+    /// Beside the address: a check mark once an Open WebUI server answers there.
+    @ViewBuilder private var serverStatus: some View {
+        switch reached {
+        case true?:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                .help(config?.name.map { "Connected to \($0)" } ?? "Connected").accessibilityLabel("Server found")
+        case false?:
+            Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+                .help("No Open WebUI server answers at this address").accessibilityLabel("No server at this address")
+        case nil:
+            if app.serverURL?.host() != nil { ProgressView().controlSize(.mini) }
         }
     }
 
     /// Reads the sign-in options of the server at the typed address, a moment after typing stops.
     private func loadConfig() async {
+        reached = nil
+        config = nil
         try? await Task.sleep(for: .milliseconds(400))
         guard !Task.isCancelled, let url = app.serverURL, url.host() != nil else { return }
         let loaded = try? await APIClient(baseURL: url, token: nil).config()
         guard !Task.isCancelled else { return }
         config = loaded
+        reached = loaded != nil
         ldap = loaded?.feature("enable_ldap") ?? false
     }
 
     private func signIn() {
-        guard !email.isEmpty, !password.isEmpty else { return }
+        guard canSubmit else { return }
         working = true
         error = nil
         Task {
             do {
+                if usingKey {
+                    try await app.signIn(apiKey: key.trimmingCharacters(in: .whitespacesAndNewlines))
+                    working = false
+                    return
+                }
                 challenge = try await app.signIn(email: email, password: password, ldap: ldap)
                 if challenge != nil { password = "" }
             } catch { self.error = error.localizedDescription }
@@ -182,11 +272,11 @@ private struct MFAStepView: View {
     var body: some View {
         VStack(spacing: 14) {
             if let saved {
-                Text("Save your recovery codes").font(.headline)
+                Text("Save your recovery codes").textRole(.title)
                 Text("Each code signs you in once if you lose your authenticator. They aren't shown again.")
-                    .font(.callout).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center)
+                    .textRole(.small).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center)
                 Text(saved.codes.joined(separator: "\n"))
-                    .font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                    .textRole(.code).textSelection(.enabled)
                     .accessibilityIdentifier("mfa.recoveryCodes")
                 HStack {
                     Button("Copy") { Pasteboard.copy(saved.codes.joined(separator: "\n")) }
@@ -195,17 +285,17 @@ private struct MFAStepView: View {
                 }
                 .controlSize(.large)
             } else {
-                Text(title).font(.headline)
-                Text(hint).font(.callout).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center)
+                Text(title).textRole(.title)
+                Text(hint).textRole(.small).foregroundStyle(Palette.secondaryStyle).multilineTextAlignment(.center)
                 if challenge.kind == .enroll {
                     if let setupKey {
                         if let image = QRCode.image(MFASetup.uri(key: setupKey, account: account, issuer: issuer)) {
                             image.interpolation(.none).resizable().frame(width: 150, height: 150)
-                                .padding(8).background(.white, in: RoundedRectangle(cornerRadius: 8))
+                                .padding(8).background(.white, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                                 .accessibilityLabel("Authenticator setup code")
                         }
                         HStack(spacing: 8) {
-                            Text(setupKey).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
+                            Text(setupKey).textRole(.code).textSelection(.enabled)
                                 .accessibilityIdentifier("mfa.setupKey")
                             Button("Copy") { Pasteboard.copy(setupKey) }.controlSize(.small)
                         }
@@ -224,7 +314,7 @@ private struct MFAStepView: View {
                     .frame(maxWidth: 260)
                     .onSubmit(submit)
                     .accessibilityIdentifier("mfa.code")
-                if let error { Text(error).foregroundStyle(.red).font(.callout).multilineTextAlignment(.center) }
+                if let error { Text(error).foregroundStyle(.red).textRole(.small).multilineTextAlignment(.center) }
                 HStack {
                     Button("Cancel", action: cancel)
                     Button(action: submit) {

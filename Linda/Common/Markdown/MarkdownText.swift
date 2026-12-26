@@ -40,13 +40,14 @@ struct MarkdownText: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: look.density.blockSpacing) {
-            ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+        let block = look.density.blockSpacing
+        return VStack(alignment: .leading, spacing: 0) {
+            ForEach(Array(groups.enumerated()), id: \.offset) { at, group in
                 switch group {
                 case .text(let range):
-                    SelectableText(text: attributed(range))
+                    SelectableText(text: attributed(range)).padding(.top, at == 0 ? 0 : block)
                 case .other(let index):
-                    view(for: blocks[index])
+                    view(for: blocks[index]).padding(.top, at == 0 ? 0 : Self.spacing(beforeView: index, in: blocks, block: block))
                 }
             }
         }
@@ -62,7 +63,9 @@ struct MarkdownText: View {
         case .mathText(let text):
             WebSnippetView(kind: .mathParagraph(text))
         case .table(let table):
-            MarkdownTableView(table: table, inline: { inline($0) })
+            // The room in its first and last rows is not added to the space around it: a table is as far from
+            // the text over and under it as paragraphs are from each other.
+            MarkdownTableView(table: table, inline: { inline($0) }).padding(.vertical, -MarkdownTableView.cellInset)
         case .math(let tex):
             WebSnippetView(kind: .mathBlock(tex))
         case .heading(let level, let text):
@@ -108,34 +111,14 @@ struct MarkdownText: View {
         let builder = RichTextBuilder(look: look, citationScheme: Self.citationScheme, citationLabels: citationLabels,
                                       citationsPending: replyLive)
         let out = NSMutableAttributedString()
-        let spacing = look.density.blockSpacing
-        let bodyFont = builder.font(look.bodySize, weight: Look.textWeight, design: look.replyFont.design, family: look.family)
+        let bodyFont = builder.font(look.bodySize, weight: look.replyWeight, design: look.replyFont.design, family: look.replyFamily)
         let textColor = quoted ? RichTextBuilder.secondaryTextColor : RichTextBuilder.textColor
-        for index in range {
-            let first = index == range.lowerBound
-            let before: CGFloat = first ? 0 : (isListContinuation(index) ? 3 : spacing)
-            var piece: NSMutableAttributedString
-            var style: NSParagraphStyle
-            switch blocks[index] {
-            case .heading(let level, let text):
-                let size = look.headingSize(level)
-                piece = builder.inline(text, size: size, weight: Look.headingWeight, color: quoted ? textColor : nil)
-                style = builder.paragraphStyle(lineHeight: (size * 1.35).rounded(), spacingBefore: before)
-            case .bullet(let text, let ordered, let level, let checked):
-                let nest = CGFloat(level) * 22
-                let indent: CGFloat = 34 + nest
-                piece = NSMutableAttributedString(string: Self.marker(ordered, checked) + "\t",
-                                                  attributes: [.font: bodyFont, .foregroundColor: textColor])
-                piece.append(builder.inline(text, color: quoted ? textColor : nil))
-                style = builder.paragraphStyle(lineHeight: look.lineHeight, spacingBefore: before, indent: indent,
-                                               firstIndent: (ordered == nil ? 12 : 6) + nest, tab: indent)
-            case .paragraph(let text):
-                piece = builder.inline(text, color: quoted ? textColor : nil)
-                style = builder.paragraphStyle(lineHeight: look.lineHeight, spacingBefore: before)
-            default:
-                continue
-            }
-            if index < range.upperBound - 1 { piece.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont])) }
+        let color = quoted ? textColor : nil
+        /// One paragraph of the text view, on the lines its style gives it.
+        func add(_ piece: NSMutableAttributedString, _ style: NSParagraphStyle, last: Bool) {
+            // A line break inside a block stays in its paragraph, so the lines keep its indent and add no space.
+            piece.mutableString.replaceOccurrences(of: "\n", with: "\u{2028}", options: [], range: NSRange(location: 0, length: piece.length))
+            if !last { piece.append(NSAttributedString(string: "\n", attributes: [.font: bodyFont])) }
             let whole = NSRange(location: 0, length: piece.length)
             piece.addAttribute(.paragraphStyle, value: style, range: whole)
             // Centers the glyphs in the taller line, as SwiftUI's exact line height does.
@@ -145,12 +128,87 @@ struct MarkdownText: View {
             }
             out.append(piece)
         }
+        for index in range {
+            let before = Self.spacing(before: index, in: blocks, firstOfGroup: index == range.lowerBound,
+                                      block: look.density.blockSpacing)
+            let last = index == range.upperBound - 1
+            // The block a streaming reply is still writing shows its open marks as closed.
+            func text(_ text: String) -> String {
+                replyLive && index == blocks.count - 1 ? Markdown.closingOpenMarks(text) : text
+            }
+            switch blocks[index] {
+            case .heading(let level, let source):
+                let size = look.headingSize(level)
+                add(builder.inline(text(source), size: size, weight: look.replyHeadingWeight, color: color),
+                    builder.paragraphStyle(lineHeight: (size * 1.3).rounded(), spacingBefore: before), last: last)
+            case .bullet(let source, let ordered, let level, let checked):
+                let nest = CGFloat(level) * Self.listNest
+                let indent = Self.listIndent + nest
+                // An item's own paragraphs (after a blank line under it) sit at its text's indent.
+                let parts = text(source).components(separatedBy: "\n\n")
+                for (at, part) in parts.enumerated() {
+                    let piece = NSMutableAttributedString()
+                    if at == 0 {
+                        piece.append(NSAttributedString(string: Self.marker(ordered, checked) + "\t",
+                                                        attributes: [.font: bodyFont, .foregroundColor: textColor]))
+                    }
+                    piece.append(builder.inline(part, color: color))
+                    let style = builder.paragraphStyle(lineHeight: look.lineHeight, spacingBefore: at == 0 ? before : Self.itemParagraphGap,
+                                                       indent: indent, firstIndent: at == 0 ? (ordered == nil ? 8 : 4) + nest : indent,
+                                                       tab: indent)
+                    add(piece, style, last: last && at == parts.count - 1)
+                }
+            case .paragraph(let source):
+                add(builder.inline(text(source), color: color),
+                    builder.paragraphStyle(lineHeight: look.lineHeight, spacingBefore: before), last: last)
+            default:
+                continue
+            }
+        }
         return out
     }
 
-    private func isListContinuation(_ index: Int) -> Bool {
-        guard index > 0, case .bullet = blocks[index], case .bullet = blocks[index - 1] else { return false }
-        return true
+    /// The space over a block drawn as its own view (a table, code, math, a picture): the space between
+    /// paragraphs, or less under a heading, which belongs to what follows it.
+    static func spacing(beforeView index: Int, in blocks: [Block], block: CGFloat) -> CGFloat {
+        guard index > 0, case .heading = blocks[index - 1] else { return block }
+        return (block * 0.67).rounded()
+    }
+
+    /// Where a list item's text starts, and how much further each level of nesting is.
+    static let listIndent: CGFloat = 28
+    static let listNest: CGFloat = 24
+    /// Between an item's first line and a paragraph of its own under it.
+    static let itemParagraphGap: CGFloat = 4
+
+    /// The space over the text block at `index`, given the space between paragraphs (`block`). Blocks that belong
+    /// together sit closer than that and a heading stands further from what came before it:
+    /// - items of one list are 3 pt apart, or 8 pt when either runs over several lines or paragraphs;
+    /// - a list that follows a line ending in a colon, and whatever follows a heading, is half the space away;
+    /// - a heading has up to twice the space over it;
+    /// - a change of list kind at the same level (numbers, bullets, tasks) starts a new list, a full space away.
+    /// The first block of a text view has only what a heading needs beyond the space already left between views.
+    static func spacing(before index: Int, in blocks: [Block], firstOfGroup: Bool, block: CGFloat) -> CGFloat {
+        guard index > 0 else { return 0 }
+        var gap = block
+        switch (blocks[index - 1], blocks[index]) {
+        case (.heading, .heading):
+            gap = (block * 0.67).rounded()
+        case (_, .heading(let level, _)):
+            gap = (block * Look.headingLead(level)).rounded()
+        case (.heading, _):
+            gap = (block * 0.5).rounded()
+        case (.bullet(let above, let aboveOrdered, let aboveLevel, let aboveChecked), .bullet(let text, let ordered, let level, let checked)):
+            let sameKind = (aboveOrdered == nil) == (ordered == nil) && (aboveChecked == nil) == (checked == nil)
+            if level == aboveLevel, !sameKind { break }
+            gap = level == aboveLevel && (above.contains("\n") || text.contains("\n")) ? 8 : 3
+        case (.paragraph(let lead), .bullet):
+            if lead.trimmingCharacters(in: CharacterSet(charactersIn: "*_ \n")).hasSuffix(":") { gap = (block * 0.5).rounded() }
+        default:
+            break
+        }
+        // The views of a reply are already `block` apart.
+        return firstOfGroup ? max(0, gap - block) : gap
     }
 
     /// Inline Markdown. Bold renders semibold and inline code slightly smaller, matching desktop chat typography.
@@ -159,32 +217,44 @@ struct MarkdownText: View {
         let size = size ?? look.bodySize
         // Last to first, so replacing a citation leaves the earlier runs' ranges valid.
         for run in result.runs.reversed() {
-            if let cited = run.link, cited.scheme == Self.citationScheme {
-                guard let link = CitationPill.resolved(cited, scheme: Self.citationScheme, labels: citationLabels) else {
+            if let cited = run.link, cited.scheme == Self.citationScheme || cited.scheme == Markdown.sourceLinkScheme {
+                let link: URL
+                let parts: (name: String, more: Int)
+                if let page = CitationPill.page(cited) {
+                    (link, parts) = (page.url, (page.name, 0))
+                } else if let resolved = CitationPill.resolved(cited, scheme: Self.citationScheme, labels: citationLabels) {
+                    link = resolved
+                    // The source's name, small and grey on a soft fill; clicking opens the source panel.
+                    parts = CitationPill.parts(for: CitationPill.numbers(in: resolved, scheme: Self.citationScheme), labels: citationLabels)
+                } else {
                     result.removeSubrange(run.range)
                     continue
                 }
-                // The source's name, small and grey on a soft fill; clicking opens the source panel.
-                let title = CitationPill.title(for: CitationPill.numbers(in: link, scheme: Self.citationScheme), labels: citationLabels)
-                var pill = AttributedString("\u{2009}\(title)\u{2009}")
-                pill.link = link
-                pill.font = .system(size: (size * 0.78).rounded())
-                pill.foregroundColor = Palette.secondaryText
-                pill.backgroundColor = Palette.chipFill
+                let chip = { (text: String) -> AttributedString in
+                    var chip = AttributedString("\u{2009}\(text)\u{2009}")
+                    chip.link = link
+                    chip.font = Look.font(CitationPill.labelSize(in: size), weight: look.replyWeight, design: look.replyFont.design, family: look.replyFamily)
+                    chip.foregroundColor = Palette.text
+                    chip.backgroundColor = CitationPill.fill
+                    return chip
+                }
+                // The name and, beside it, how many more sources: two chips, as the drawn pills.
+                var pill = chip(parts.name)
+                if parts.more > 0 { pill += AttributedString("\u{200A}") + chip("+\(parts.more)") }
                 result.replaceSubrange(run.range, with: AttributedString(" ") + pill)
                 continue
             }
             let intent = run.inlinePresentationIntent ?? []
             if intent.contains(.code) {
-                result[run.range].font = .system(size: (size * 0.9).rounded(), design: .monospaced)
+                result[run.range].font = Font(look.platformCodeFont(size))
                 result[run.range].backgroundColor = Palette.text.opacity(0.07)
             } else if intent.contains(.stronglyEmphasized) || run[Markdown.Highlight.self] == true {
-                let bold = Look.font(size, weight: Look.strongWeight, design: look.replyFont.design, family: look.family)
+                let bold = Look.font(size, weight: look.replyStrongWeight, design: look.replyFont.design, family: look.replyFamily)
                 result[run.range].font = intent.contains(.emphasized) ? bold.italic() : bold
             }
-            if run[Markdown.Highlight.self] == true { result[run.range].foregroundColor = look.accent }
+            if run[Markdown.Highlight.self] == true { result[run.range].foregroundColor = Palette.text }
             if run[Markdown.Footnote.self] == true {
-                result[run.range].font = Look.font((size * 0.72).rounded(), weight: Look.textWeight, design: look.replyFont.design, family: look.family)
+                result[run.range].font = Look.font((size * 0.72).rounded(), weight: look.replyWeight, design: look.replyFont.design, family: look.replyFamily)
                 result[run.range].baselineOffset = (size * 0.38).rounded()
             }
         }
@@ -198,8 +268,9 @@ struct CodeBlock: View {
     @Environment(\.replyLive) private var replyLive
     let code: String
     let language: String?
+    /// A plain word for the header in place of the language's name, for a list that isn't code ("Secrets").
+    var title: String? = nil
     @State private var copied = false
-    @State private var fullScreen = false
 
     private var hasLanguage: Bool { !(language ?? "").isEmpty }
 
@@ -207,22 +278,22 @@ struct CodeBlock: View {
         VStack(alignment: .leading, spacing: 0) {
             if hasLanguage {
                 HStack(spacing: 6) {
-                    Text((language ?? "").lowercased())
+                    Text(title ?? Self.displayName(language ?? ""))
                     Spacer(minLength: 8)
                     buttons
                 }
-                .font(look.captionFont)
+                .textRole(.smallCode)
                 .foregroundStyle(Palette.secondaryText)
-                .padding(.leading, 14).padding(.trailing, 10)
-                .frame(height: 34)
+                .padding(.leading, 16).padding(.trailing, 12)
+                .frame(height: 36)
             }
             ScrollView(.horizontal) {
                 Text(highlighted)
                     .font(look.codeFont)
                     .lineSpacing(3)
                     .textSelection(.enabled)
-                    .padding(.horizontal, 14)
-                    .padding(.top, hasLanguage ? 2 : 14).padding(.bottom, 14)
+                    .padding(.horizontal, 16)
+                    .padding(.top, hasLanguage ? 0 : 14).padding(.bottom, 16)
                     .padding(.trailing, hasLanguage ? 0 : 40)
             }
             .scrollIndicators(.never)
@@ -231,21 +302,13 @@ struct CodeBlock: View {
         .overlay(alignment: .topTrailing) {
             if !hasLanguage {
                 HStack(spacing: 6) { buttons }
-                    .font(look.captionFont)
+                    .textRole(.smallCode)
                     .foregroundStyle(Palette.secondaryText)
-                    .padding(.trailing, 10).padding(.top, 9)
+                    .padding(.trailing, 12).padding(.top, 9)
             }
         }
-        .background(Palette.codeBackground, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.text.opacity(0.08)))
-        .fullScreenArtifactSheet(isPresented: $fullScreen, title: hasLanguage ? (language ?? "").lowercased() : "Code") {
-            ScrollView([.vertical, .horizontal]) {
-                Text(SyntaxHighlighter.highlight(code, language: language))
-                    .font(look.codeFont).lineSpacing(3).textSelection(.enabled)
-                    .padding(20)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        }
+        // A soft, borderless card with wide corners, as the system's own assistant draws code.
+        .background(Palette.codeBackground, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     @ViewBuilder private var buttons: some View {
@@ -256,17 +319,9 @@ struct CodeBlock: View {
                 Image(systemName: "play")
             }
             .buttonStyle(HoverButtonStyle())
-            .tip("Preview")
+            .tip("Open preview")
             .accessibilityLabel("Preview")
             .uiTestID("code.preview")
-        }
-        // Once the block is written: while the reply streams, the code is still growing.
-        if !replyLive {
-            Button { fullScreen = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
-                .buttonStyle(HoverButtonStyle())
-                .tip("Open Full Screen")
-                .accessibilityLabel("Open Full Screen")
-                .uiTestID("code.fullScreen")
         }
         Button {
             #if os(macOS)
@@ -278,13 +333,28 @@ struct CodeBlock: View {
             copied = true
             Task { try? await Task.sleep(for: .seconds(1.5)); copied = false }
         } label: {
-            Image(systemName: copied ? "checkmark" : "square.on.square")
-                .contentTransition(.symbolEffect(.replace))
+            // The word beside the symbol, as a small labelled button.
+            HStack(spacing: 6) {
+                Text(copied ? "Copied" : "Copy")
+                Image(systemName: copied ? "checkmark" : "square.on.square")
+                    .contentTransition(.symbolEffect(.replace))
+            }
         }
         .buttonStyle(HoverButtonStyle())
-        .tip(copied ? "Copied" : "Copy")
+        .tip("Copy code")
         .accessibilityLabel("Copy")
         .uiTestID("code.copy")
+    }
+
+    /// The language as a name: Python, JavaScript, JSON. Unknown ones are capitalized as written.
+    static func displayName(_ language: String) -> String {
+        let key = language.lowercased()
+        let names = ["js": "JavaScript", "javascript": "JavaScript", "ts": "TypeScript", "typescript": "TypeScript",
+                     "py": "Python", "sh": "Shell", "bash": "Bash", "zsh": "Zsh", "html": "HTML", "css": "CSS",
+                     "json": "JSON", "yaml": "YAML", "yml": "YAML", "xml": "XML", "sql": "SQL", "php": "PHP",
+                     "cpp": "C++", "c++": "C++", "csharp": "C#", "cs": "C#", "objc": "Objective-C", "md": "Markdown",
+                     "jsx": "JSX", "tsx": "TSX", "svg": "SVG", "toml": "TOML", "ini": "INI", "csv": "CSV"]
+        return names[key] ?? key.prefix(1).uppercased() + key.dropFirst()
     }
 
     private var highlighted: AttributedString { SyntaxHighlighter.highlight(code, language: language, live: replyLive) }
@@ -322,14 +392,14 @@ struct MarkdownImage: View {
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: min(size.width, look.columnWidth), maxHeight: min(size.height, 520), alignment: .leading)
-                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                     .fullScreenArtifact(alt.isEmpty ? "Image" : alt) { ImageFileView(data: data, isSVG: false) }
                     .accessibilityLabel(alt.isEmpty ? "Image" : alt)
             } else if failed {
                 Label(alt.isEmpty ? url : alt, systemImage: "photo")
                     .font(look.readingFont).foregroundStyle(Palette.secondaryText)
             } else {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
                     .fill(Palette.text.opacity(0.06))
                     .frame(width: 240, height: 160)
                     .overlay { ProgressView().controlSize(.small) }

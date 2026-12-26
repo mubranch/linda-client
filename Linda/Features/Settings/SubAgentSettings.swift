@@ -50,17 +50,17 @@ struct SubAgentSettings: View {
                 SettingsGroup("System prompt") {
                     VStack(alignment: .leading, spacing: 8) {
                         TextEditor(text: $form.systemPrompt)
-                            .font(look.uiFont)
+                            .font(look.settingsFont)
                             .scrollContentBackground(.hidden)
                             .focusEffectDisabled()
                             .frame(minHeight: 120)
                             .padding(.horizontal, 6).padding(.vertical, 8)
-                            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.composerBorder))
+                            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.composerBorder))
                             .overlay(alignment: .topLeading) {
                                 if form.systemPrompt.isEmpty {
                                     Text("Open WebUI's default: work only on the assigned task, then summarize what you did.")
-                                        .font(look.uiFont).foregroundStyle(Palette.secondaryText)
+                                        .font(look.settingsFont).foregroundStyle(Palette.secondaryText)
                                         .padding(.horizontal, 11).padding(.vertical, 8).allowsHitTesting(false)
                                 }
                             }

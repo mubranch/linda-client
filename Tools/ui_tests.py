@@ -149,6 +149,12 @@ class Session:
             return menu
         raise Failed(f"the context menu of {marker_id} kept closing before {' › '.join(path)} could be picked")
 
+    def reply_menu(self, title):
+        """Picks an item of the latest reply's ··· menu (Edit, Continue Response, Fork from Here…)."""
+        self.ui.click(id="reply.more", index=-1)
+        self.ui.wait(lambda u: u.open_menu(), timeout=5, what="the reply's ··· menu")
+        self.ui.pick_menu(title)
+
     def suggest_change(self, text):
         """Retry › suggested change: opens the field, types `text` once the popover's field holds the keys, and
         submits it with one Return once the field shows the whole text. Fails with the field's state otherwise."""
@@ -421,14 +427,13 @@ def test_send_now_stops_the_reply_and_sends(s):
 
 
 def test_tools_menu_shows_plugin_icons(s):
-    """The + menu's Tools submenu shows each plugin and filter with its own icon (the tool's profile image or
-    manifest icon, the filter's icon), loaded with the session and cached, or its symbol when it has none."""
+    """The chat settings' Tools and Filters sections show each plugin and filter with its own icon (the tool's
+    profile image or manifest icon, the filter's icon), loaded with the session and cached, or its symbol when it
+    has none."""
     s.ensure_chat()
-    s.ui.click(id="chat.add")
+    s.ui.click(id="chat.settings.button")
     try:
-        s.ui.wait(lambda u: u.find(id="add.tools"), timeout=10, what="the Tools row in the + menu")
-        s.ui.click(id="add.tools")
-        rows = s.ui.wait(lambda u: u.find(prefix="tools.icon."), timeout=10, what="plugin rows in the tools menu")
+        s.ui.wait(lambda u: u.find(prefix="tools.icon."), timeout=10, what="tool rows in the chat settings")
         def settled(u):
             states = {}
             for row in u.find(prefix="tools.icon."):
@@ -444,7 +449,7 @@ def test_tools_menu_shows_plugin_icons(s):
         print(f"      icons: {sum(v == 'pluginIcon.image' for v in states.values())} images, "
               f"{sum(v == 'pluginIcon.symbol' for v in states.values())} symbols of {len(states)}")
     finally:
-        s.ui.click(id="chat.add")
+        s.ui.click(id="chat.settings.button")
 
 
 def test_image_generation_from_plus_menu(s):
@@ -559,8 +564,8 @@ def save_automation_form(s):
 
 
 def test_automations_create_and_edit(s):
-    """New on the Automations page opens the editor: a name, a prompt and Only when run make an automation that opens
-    in its detail; Edit there changes its name and makes it weekly on Monday and Friday, which its schedule shows."""
+    """New on the Automations page opens the editor: a name, a prompt and no trigger make an automation that opens
+    in its detail; Edit there changes its name and adds a weekly schedule on Monday and Friday, which its schedule shows."""
     name = f"UITest automation {int(time.time())}"
     aid = None
     try:
@@ -572,10 +577,8 @@ def test_automations_create_and_edit(s):
         fill_field(s, "automation.form.name", name)
         fill_field(s, "automation.form.prompt", "UITest automation. Reply with one word.",
                    tab_from="automation.form.name")
-        s.ui.click(id="automation.form.repeats")
-        s.ui.wait(lambda u: u.open_menu(), timeout=3, what="the Repeats menu")
-        s.ui.pick_menu("Only when run")
-        s.ui.wait(lambda u: not u.find(id="automation.form.time"), timeout=5, what="Only when run to drop the schedule")
+        s.ui.click(id="automation.form.trigger.0.remove")
+        s.ui.wait(lambda u: not u.find(id="automation.form.time"), timeout=5, what="Remove Trigger to drop the schedule")
         save_automation_form(s)
         made = s.ui.wait(lambda u: next((a for a in u.call("automations")["items"] if a["name"] == name), None),
                          timeout=15, what="the new automation")
@@ -587,18 +590,25 @@ def test_automations_create_and_edit(s):
         s.ui.click(id="automation.edit")
         s.ui.wait(lambda u: u.find(id="automation.form.name"), timeout=10, what="the editor for the change")
         fill_field(s, "automation.form.name", name + " edited", holds=name)
-        s.ui.click(id="automation.form.repeats")
-        s.ui.wait(lambda u: u.open_menu(), timeout=3, what="the Repeats menu")
-        s.ui.pick_menu("Weekly")
+        s.ui.click(id="automation.form.addTrigger")
+        s.ui.wait(lambda u: u.find(id="automation.form.trigger.0.unit"), timeout=5, what="the new trigger")
+        s.ui.click(id="automation.form.trigger.0.unit")
+        s.ui.wait(lambda u: u.open_menu(), timeout=3, what="the unit menu")
+        s.ui.pick_menu("week")
         s.ui.wait(lambda u: u.find(id="automation.form.day.MO"), timeout=5, what="the weekday buttons")
         time.sleep(0.6)  # the menu closing takes a click that comes right after it
-        s.ui.click(id="automation.form.day.MO")
-        time.sleep(0.3)
-        s.ui.click(id="automation.form.day.FR")
+        # A weekly schedule starts on today's weekday; Monday and Friday are switched on beside it.
+        today = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"][time.localtime().tm_wday]
+        for day in ("MO", "FR"):
+            if day != today:
+                s.ui.click(id=f"automation.form.day.{day}")
+                time.sleep(0.3)
         save_automation_form(s)
         edited = s.ui.wait(lambda u: (a := automation(s, aid)) and a["name"] == name + " edited" and a["schedules"] and a,
                            timeout=15, what="the change to be saved")
-        check("FREQ=WEEKLY;BYDAY=MO,FR" in edited["schedules"][0], f"not weekly on Monday and Friday: {edited['schedules']}")
+        rule = edited["schedules"][0]
+        days = rule.split("BYDAY=")[1].split(";")[0].split(",") if "BYDAY=" in rule else []
+        check("FREQ=WEEKLY" in rule and {"MO", "FR"} <= set(days), f"not weekly on Monday and Friday: {edited['schedules']}")
     finally:
         if aid:
             s.ui.call("deleteAutomation", id=aid)
@@ -749,24 +759,11 @@ def test_two_models_answer_side_by_side(s):
           f"the reopened chat asks {c['composerModel']} + {c['composerAlso']}")
 
 
-def test_library_row_opens_the_library(s):
-    """The sidebar has Library under New; it opens the Library page of the model's documents and decks."""
-    rows = [e["id"] for e in s.ui.find(prefix="sidebar.") if e["id"] in ("sidebar.newChat", "sidebar.library")]
-    check(rows[:2] == ["sidebar.newChat", "sidebar.library"], f"the rows above the chats are {rows}")
-    s.ui.click(id="sidebar.library")
-    s.ui.wait(lambda u: u.state()["selection"] == "library", timeout=5, what="the Library page to open")
-    time.sleep(1)
-    s.ui.snapshot(ARTIFACTS / "library.png")
-    s.new_chat()
-
-
 def test_continue_response(s):
     s.ensure_chat()
-    if not s.ui.find(id="reply.continue"):
-        raise Failed("no Continue Response button under the latest finished reply")
     before = s.messages()
     old = before[-1]
-    s.ui.click(id="reply.continue", index=-1)
+    s.reply_menu("Continue Response")
     # A short continuation can stream and finish between two looks, and its words may go into the reply's
     # output items rather than `content`: what the reply shows (`text`) is what's compared.
     s.ui.wait(lambda u: u.chat()["isStreaming"] or u.chat()["messages"][-1]["text"] != old["text"],
@@ -799,7 +796,7 @@ def test_edit_reply_save(s):
     s.ensure_chat()
     before = s.messages()
     reply = before[-1]
-    s.ui.click(id="reply.edit", index=-1)
+    s.reply_menu("Edit")
     s.ui.wait(lambda u: u.find(id="replyEdit.field"), timeout=5, what="the reply editor")
     s.select_all_and_type("replyEdit.field", "UITest edited reply.")
     s.ui.click(id="replyEdit.save")
@@ -963,40 +960,22 @@ def test_sidebar_rows_stay_apart_while_sections_fold(s):
             s.ui.delete_chat(cid)
 
 
-def clear_sidebar_search(s):
-    """Empties the sidebar's search field through its own editor. Never a Delete key: with the focus on the list
-    instead, Delete asks to delete the selected chat."""
-    s.ui.wait(lambda u: u.call("focusSearchField")["focused"], timeout=5, what="the search field's focus")
-    s.ui.replace_text("")
-    s.ui.wait(lambda u: u.state()["sidebarQuery"] == "", timeout=5, what="the search field to empty")
-
-
-def test_sidebar_search_field(s):
-    """Typing in the sidebar's search field shows the matching chats in place of the sections (a chat found by
-    its title), and clearing it brings the sections back."""
-    word = f"needle{int(time.time()) % 100000}"
-    cid = s.ui.create_chat(f"UITest search {word}", title=f"UITest {word}")
-    s.created.append(cid)
-    for attempt in range(3):  # the field takes the focus a moment after it's given it
-        s.ui.wait(lambda u: u.call("focusSearchField")["focused"], timeout=5, what="the search field's focus")
-        time.sleep(0.3)
-        s.ui.type(word)
-        try:
-            s.ui.wait(lambda u: u.state()["sidebarQuery"] == word, timeout=3, what="the typed search")
-            break
-        except AutomationError:
-            if attempt == 2:
-                st = s.ui.state()
-                raise Failed(f"the search field holds {st['sidebarQuery']!r} after typing {word!r}; keys went to "
-                             f"{st.get('eventWindow')}, the field shows {st.get('searchFieldText')}")
-            clear_sidebar_search(s)
-    s.ui.wait(lambda u: u.find(id=f"sidebar.chat.{cid}", within="sidebar.results"), timeout=15, what="the chat among the results")
-    check(not s.ui.find(prefix="sidebar.date."), "the date sections still show while searching")
-    rows = s.ui.find(prefix="sidebar.chat.")
-    check(len(rows) == 1, f"other chats show for {word}: {[r['id'] for r in rows]}")
-    clear_sidebar_search(s)
-    s.ui.wait(lambda u: u.find(prefix="sidebar.date."), timeout=10, what="the date sections back")
+def test_spotlight_finds_and_opens_a_chat(s):
+    """Linda has no search of its own: no Search row in the sidebar, and a chat is in the system's Spotlight index
+    by a word of its message (not only its title), where picking it opens the chat."""
     check(not s.ui.find(prefix="sidebar.search"), "the Search row is still in the sidebar")
+    word = f"needle{int(time.time()) % 100000}"
+    cid = s.ui.create_chat(f"UITest spotlight {word}", title="UITest spotlight")
+    s.created.append(cid)
+
+    def indexed(u):
+        u.call("spotlight", query=word)
+        time.sleep(1)
+        return "UITest spotlight" in u.call("spotlight", query=word, read=True)["titles"]
+    s.ui.wait(indexed, timeout=60, interval=2, what="the chat in Spotlight by its message's text")
+    s.new_chat()
+    s.ui.call("spotlight", open=cid)
+    s.ui.wait(lambda u: u.state()["selection"] == "chat:" + cid, timeout=10, what="the picked chat to open")
 
 
 def test_settings_has_the_plugins_panes(s):
@@ -1021,8 +1000,7 @@ def test_settings_has_the_plugins_panes(s):
 
 
 def test_folder_chats_in_recents_and_search(s):
-    """A chat in a folder still shows in the new chat's Recents, in Search and in Quick Ask's list, as Open
-    WebUI's search finds chats in folders."""
+    """A chat in a folder still shows in the new chat's Recents and in Quick Ask's list."""
     cid = s.new_saved_chat("UITest recents. Reply with one word.")
     folder = s.create_folder("UITest recents folder")
     s.context_menu(f"sidebar.chat.{cid}", "Move to Folder", "UITest recents folder")
@@ -1031,10 +1009,6 @@ def test_folder_chats_in_recents_and_search(s):
     s.new_chat()
     check(any(c["id"] == cid for c in s.ui.state()["recentChats"]), "the chat in a folder isn't among the recent chats")
     s.ui.wait(lambda u: u.find(id=f"recents.chat.{cid}"), timeout=10, what="the chat in a folder under Recents")
-    s.ui.call("showSearch")  # the ⌘K Search palette
-    s.ui.wait(lambda u: u.find(id=f"search.row.chat:{cid}"), timeout=10, what="the chat in a folder in Search")
-    s.ui.key("escape")
-    s.ui.wait(lambda u: not u.find(prefix="search.row."), timeout=5, what="Search to close")
     s.ui.delete_folder(folder["id"])
 
 
@@ -1256,8 +1230,8 @@ def test_fork_and_delete_message(s):
     s.send("UITest. Name a number in one word.")
     s.wait_reply_done(2)
     s.ui.click(id="reply.more", index=-1)
-    s.ui.wait(lambda u: u.find(id="menu.fork"), timeout=5, what="the More menu")
-    s.ui.click(id="menu.fork")
+    s.ui.wait(lambda u: u.open_menu(), timeout=5, what="the More menu")
+    s.ui.pick_menu("Fork from Here")
     fork = s.ui.wait(lambda u: (sel := u.state()["selection"] or "").startswith("chat:") and sel != "chat:" + cid
                      and u.chat().get("chatId") == sel[5:] and len(u.chat()["messages"]) == 4 and sel[5:],
                      timeout=20, what="the forked chat to open")
@@ -1266,8 +1240,8 @@ def test_fork_and_delete_message(s):
     s.ui.wait(lambda u: u.chat().get("chatId") == cid and len(u.chat()["messages"]) == 4, timeout=10, what="the chat to load")
     reply = s.messages()[-1]["id"]
     s.ui.click(id="reply.more", index=-1)
-    s.ui.wait(lambda u: u.find(id="menu.deleteMessage"), timeout=5, what="the More menu")
-    s.ui.click(id="menu.deleteMessage")
+    s.ui.wait(lambda u: u.open_menu(), timeout=5, what="the More menu")
+    s.ui.pick_menu("Delete Message…")
     s.wait_alert("Delete")
     s.ui.press(role="AXButton", label="Delete")
     s.ui.wait(lambda u: all(m["id"] != reply for m in u.chat()["messages"]), timeout=10, what="the reply to go")
@@ -1364,7 +1338,7 @@ def render_reply(s, name, content):
         pass
     time.sleep(1)
     for _ in range(4):
-        s.ui.click(id="reply.edit", index=-1)
+        s.reply_menu("Edit")
         try:
             s.ui.wait(lambda u: u.find(id="replyEdit.field"), timeout=4, what="the reply editor")
             break
@@ -1421,130 +1395,6 @@ def open_full_screen(s, marker, index, what):
     s.ui.wait(lambda u: not u.find(id="fullScreen.sheet"), timeout=5, what=f"the full-screen {what} to close")
     check(share > 0.0003, f"the full-screen {what} looks empty ({share:.4f}); see {path}")
     return path
-
-
-def open_new_document(s, prompt, kind):
-    """Asks the model for a document or deck in a new chat and opens it in the panel; returns it and its version count."""
-    s.new_chat()
-    s.send(prompt)
-    c = s.wait_reply_done(0, timeout=300)
-    s.remember_chat()
-    docs = [d for d in c["documents"] if d["kind"] == kind]
-    check(docs, f"the model made no {kind}")
-    doc = docs[-1]
-    s.ui.call("openDocument", id=doc["id"])
-    s.ui.wait(lambda u: u.state()["panel"]["documentId"] == doc["id"], what=f"the {kind} in the panel")
-    return doc, len(doc["versions"])
-
-
-def edit_in_place(s, target, field, text):
-    """Clicks a text on the slides or page (there's no Edit button), types over it and presses Return."""
-    s.ui.wait_for(id=target, timeout=10)
-    s.ui.click(id=target)
-    s.ui.wait_for(id=field)
-    # The field takes the focus a moment after it opens (the empty chat bar has it until then).
-    s.ui.wait(lambda u: (u.state().get("textSelection") or {}).get("text"), what="the field to take the focus")
-    s.ui.select_all()
-    s.ui.type(text)
-    s.ui.key("return")
-
-
-def wait_autosaved(s, doc_id, before):
-    """Waits for the edit to save itself (about 2 s after the last change) as one new version of the person's."""
-    def saved(u):
-        d = next(d for d in u.chat()["documents"] if d["id"] == doc_id)
-        return len(d["versions"]) == before + 1 and d["versions"][-1]
-    latest = s.ui.wait(saved, timeout=15, what="the edit to save itself as a new version")
-    check(latest["byPerson"], "the new version should be the person's")
-    time.sleep(3)  # no second version for the same burst
-    d = next(d for d in s.ui.chat()["documents"] if d["id"] == doc_id)
-    check(len(d["versions"]) == before + 1, f"one edit made {len(d['versions']) - before} versions")
-    return latest
-
-
-def test_deck_edit_title_and_save(s):
-    """An HTML deck is always editable: change a slide's speaker notes under it, click away, and it saves itself as a new
-    version. (Typing on the slide itself is a WebKit page the hook's clicks don't open; HTMLDeckRenderTests covers it.)"""
-    deck, before = open_new_document(
-        s, "UITest deck. With the linda_documents tool, make a 2-slide deck titled Wheels, theme midnight, with a short "
-           "speaker note on each slide. Reply with one short line.", "slides")
-    content = deck["versions"][-1]["content"]
-    check('<section class="slide' in content, f"the deck isn't HTML: {content[:200]!r}")
-    check(not s.ui.find(id="document.edit"), "the panel still has an Edit button")
-    s.ui.wait_for(id="slide.0.canvas", timeout=20)
-    s.ui.wait_for(id="slide.0.notes", timeout=10)
-    s.ui.click(id="slide.0.notes")
-    s.ui.wait(lambda u: (u.state().get("textSelection") or {}).get("text") is not None, what="the notes field's focus")
-    s.ui.select_all()
-    s.ui.type("UITest notes")
-    s.ui.key("return", modifiers=["cmd"])  # Return alone starts a new line of notes
-    s.ui.click(id="chat.field")  # the notes are kept, and saved, once their field lets go of the focus
-    latest = wait_autosaved(s, deck["id"], before)
-    check("UITest notes" in latest["content"] and '<section class="slide' in latest["content"],
-          f"the notes weren't written: {latest['content'][:300]!r}")
-    check(s.ui.find(id="slide.0.canvas"), "the deck should stay editable after saving")
-    check(not s.ui.find(id="document.save") and not s.ui.find(id="document.cancel"), "Done or Cancel showed")
-    s.ui.snapshot(ARTIFACTS / "deck-edited.png")
-
-
-def test_document_edit_paragraph(s):
-    """A document is always editable: click a paragraph on the page, type, Return, and it saves itself."""
-    doc, before = open_new_document(
-        s, "UITest document. With the linda_documents tool, make a document titled Notes with a heading and one "
-           "short paragraph, no front matter. Reply with one short line.", "document")
-    texts = s.ui.wait(lambda u: [e for e in u.find(prefix="document.text.block") if e["id"] != "document.text.block0"],
-                      timeout=10, what="the paragraph on the page")
-    edit_in_place(s, texts[0]["id"], "document.field", "UITest paragraph")
-    s.ui.wait(lambda u: not u.find(id="document.field"), what="the field to close")
-    latest = wait_autosaved(s, doc["id"], before)
-    check("UITest paragraph" in latest["content"], f"the paragraph wasn't written: {latest['content'][:200]!r}")
-    s.ui.snapshot(ARTIFACTS / "document-edited.png")
-
-
-def test_document_comment(s):
-    """A comment floats beside its passage: select text in a paragraph's field, click the comment button in the
-    margin, type and Return; the thread is stored with the selected text, its marker opens its card, Resolve
-    resolves it (its marker stays) and Reopen opens it again."""
-    doc, _ = open_new_document(
-        s, "UITest document. With the linda_documents tool, make a document titled Notes with a heading and two "
-           "short paragraphs, no front matter. Reply with one short line.", "document")
-    texts = s.ui.wait(lambda u: [e for e in u.find(prefix="document.text.block") if e["id"] != "document.text.block0"],
-                      timeout=10, what="the paragraph on the page")
-    s.ui.click(id=texts[0]["id"])
-    s.ui.wait_for(id="document.field")
-    s.ui.wait(lambda u: (u.state().get("textSelection") or {}).get("text"), what="the field to take the focus")
-    s.ui.select_all()
-    s.ui.wait_for(id="document.comment.selection", timeout=5)
-    time.sleep(0.6)  # the button fades in
-    s.ui.click(id="document.comment.selection")
-    try:
-        s.ui.wait_for(id="document.comment.field", timeout=4)
-    except AutomationError:
-        s.ui.click(id="document.comment.selection")
-        s.ui.wait_for(id="document.comment.field")
-    s.ui.wait(lambda u: (u.state().get("textSelection") or {}).get("text") is not None, what="the comment field's focus")
-    time.sleep(0.5)
-    s.ui.type("UITest comment")
-    s.ui.key("return")
-    threads = s.ui.wait(lambda u: [t for t in u.chat().get("comments", []) if t["documentId"] == doc["id"]],
-                        timeout=10, what="the comment to be kept")
-    check(len(threads) == 1 and threads[0]["comments"][0]["text"].endswith("UITest comment"), f"unexpected threads {threads}")
-    check(not threads[0]["block"] and len(threads[0]["quote"]) > 10, f"not anchored to the selection: {threads[0]}")
-    s.ui.wait_for(id="document.comment.marker")
-    s.ui.snapshot(ARTIFACTS / "document-comment.png")
-    s.ui.click(id="document.comment.marker")
-    s.ui.wait_for(id="document.comment.card")
-    s.ui.click(id="document.comment.resolve")
-    def thread():
-        return next(t for t in s.ui.chat()["comments"] if t["id"] == threads[0]["id"])
-    s.ui.wait(lambda u: thread()["resolved"], what="the thread to be resolved")
-    # A resolved thread keeps its marker (a check), and its card offers Reopen.
-    s.ui.wait(lambda u: not u.find(id="document.comment.card"), what="the card to close")
-    s.ui.click(id="document.comment.marker")
-    s.ui.wait_for(id="document.comment.reopen")
-    s.ui.snapshot(ARTIFACTS / "document-comment-resolved.png")
-    s.ui.click(id="document.comment.reopen")
-    s.ui.wait(lambda u: not thread()["resolved"], what="the thread to be reopened")
 
 
 def test_rendering_markdown(s):
@@ -1802,16 +1652,13 @@ UI_GROUPS = {
     "ask-user": ["test_ask_user_waits_and_versions_stay_reachable"],
     "rendering-markdown": ["test_rendering_markdown"],
     "rendering-visuals": ["test_rendering_visuals", "test_rendering_html"],
-    "library": ["test_library_row_opens_the_library"],
-    "sidebar-search": ["test_sidebar_search_field", "test_folder_chats_in_recents_and_search"],
+    "spotlight": ["test_spotlight_finds_and_opens_a_chat"],
     "sidebar-rows": ["test_sidebar_folders_chats_dates", "test_sidebar_unread_dot_on_the_right",
                      "test_sidebar_rows_stay_apart_while_chats_change",
                      "test_sidebar_rows_stay_apart_while_sections_fold", "test_pin_and_unpin"],
     "folders": ["test_folders_create_move_rename_delete", "test_folder_chats_in_recents_and_search",
                 "test_read_only_shared_folder_menu"],
     "settings": ["test_settings_has_the_plugins_panes"],
-    "documents": ["test_deck_edit_title_and_save", "test_document_edit_paragraph"],
-    "comments": ["test_document_comment"],
     "long": ["test_long_threads"],  # opt-in: only by naming the group (or --long)
 }
 
@@ -1837,12 +1684,11 @@ TESTS = [
     test_continue_response,
     test_edit_question_save_only,
     test_edit_reply_save,
-    test_library_row_opens_the_library,
     test_sidebar_folders_chats_dates,
     test_sidebar_unread_dot_on_the_right,
     test_sidebar_rows_stay_apart_while_chats_change,
     test_sidebar_rows_stay_apart_while_sections_fold,
-    test_sidebar_search_field,
+    test_spotlight_finds_and_opens_a_chat,
     test_settings_has_the_plugins_panes,
     test_folder_chats_in_recents_and_search,
     test_folders_create_move_rename_delete,
@@ -1855,9 +1701,6 @@ TESTS = [
     test_ask_user_waits_and_versions_stay_reachable,
     test_stop_keeps_partial_reply,
     test_fork_and_delete_message,
-    test_deck_edit_title_and_save,
-    test_document_edit_paragraph,
-    test_document_comment,
 ]
 
 

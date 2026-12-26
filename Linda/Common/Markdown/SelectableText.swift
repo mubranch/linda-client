@@ -297,6 +297,12 @@ struct SelectableText: View {
             return super.resignFirstResponder()
         }
         override var acceptsFirstResponder: Bool { true }
+        /// What's copied has ordinary line breaks and spaces, without the marks that only shape the lines on screen.
+        override func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+            let written = super.writeSelection(to: pboard, types: types)
+            if let text = pboard.string(forType: .string) { pboard.setString(RichTextBuilder.copied(text), forType: .string) }
+            return written
+        }
         override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric) }
 
         // MARK: Link hover
@@ -316,12 +322,51 @@ struct SelectableText: View {
 
         override func mouseMoved(with event: NSEvent) {
             super.mouseMoved(with: event)
-            setHoveredLink(link(at: convert(event.locationInWindow, from: nil)))
+            let point = convert(event.locationInWindow, from: nil)
+            // A source pill is a link too: its hover is the gray over the whole pill, not also the link's
+            // highlight behind its text, which read as a second pill inside it (he asked for the pills fixed).
+            let pill = pill(at: point)
+            setHoveredLink(pill == nil ? link(at: point) : nil)
+            setHoveredPill(pill)
         }
 
         override func mouseExited(with event: NSEvent) {
             super.mouseExited(with: event)
             setHoveredLink(nil)
+            setHoveredPill(nil)
+        }
+
+        // MARK: Source pill hover
+
+        /// The source pill under the pointer: the citation's character and which of its pills (its name, or its "+2").
+        private var hoveredPill: (character: Int, pill: Int)?
+
+        /// The pill's own picture draws the hover gray, so the gray is the pill's shape exactly. Laid over it
+        /// from here it sat a few points off, which read as two shapes (he sent a picture of it).
+        private func setHoveredPill(_ pill: (character: Int, pill: Int)?) {
+            guard pill?.character != hoveredPill?.character || pill?.pill != hoveredPill?.pill else { return }
+            for (spot, hovered) in [(hoveredPill, nil), (pill, pill?.pill)] {
+                guard let spot, let storage = textStorage, spot.character < storage.length,
+                      let attachment = storage.attribute(.attachment, at: spot.character, effectiveRange: nil) as? PillAttachment else { continue }
+                attachment.hovered = hovered
+                layoutManager?.invalidateDisplay(forCharacterRange: NSRange(location: spot.character, length: 1))
+            }
+            hoveredPill = pill
+        }
+
+        /// The one pill under `point`, or nil off a pill.
+        func pill(at point: CGPoint) -> (character: Int, pill: Int)? {
+            guard let layout = layoutManager, let container = textContainer, let storage = textStorage, storage.length > 0 else { return nil }
+            let inContainer = CGPoint(x: point.x - textContainerOrigin.x, y: point.y - textContainerOrigin.y)
+            let glyph = layout.glyphIndex(for: inContainer, in: container)
+            let index = layout.characterIndexForGlyph(at: glyph)
+            guard index < storage.length,
+                  let attachment = storage.attribute(.attachment, at: index, effectiveRange: nil) as? PillAttachment else { return nil }
+            // The picture's place in its line: the glyph's own rect, as wide as the picture and as tall as the line.
+            let rect = layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container)
+            guard rect.contains(inContainer) else { return nil }
+            let x = inContainer.x - rect.minX
+            return attachment.pills.firstIndex { $0.minX <= x && x <= $0.maxX }.map { (index, $0) }
         }
 
         /// The whole link's range under `point`, or nil off a link (and on a citation pill, which is a picture).
@@ -496,7 +541,7 @@ struct RichTextBuilder {
     var bodySize: CGFloat { look.bodySize }
 
     func font(_ size: CGFloat, weight: CGFloat, design: Font.Design, family: String? = nil, italic: Bool = false, mono: Bool = false) -> PlatformFont {
-        if mono { return .monospacedSystemFont(ofSize: size, weight: .regular) }
+        if mono { return look.platformCodeFont(size, weight: weight, italic: italic) }
         if let family, let named = Look.familyFont(family, size: size, weight: weight, italic: italic) { return named }
         #if os(macOS)
         var descriptor = NSFont.systemFont(ofSize: size).fontDescriptor
@@ -574,10 +619,11 @@ struct RichTextBuilder {
 
     /// Inline Markdown (bold, italic, code, links, citations, ==highlight==) as attributed text.
     /// Remembered per text and style, so a streaming reply restyles only the paragraph that changed.
-    func inline(_ markdown: String, size: CGFloat? = nil, weight: CGFloat = Look.textWeight, color: PlatformColorType? = nil,
+    func inline(_ markdown: String, size: CGFloat? = nil, weight: CGFloat? = nil, color: PlatformColorType? = nil,
                 plain: Bool = false) -> NSMutableAttributedString {
-        let size = size ?? bodySize
-        let key = "\(size)|\(weight)|\(plain)|\(look.replyFont.rawValue)|\(look.family ?? "")|\(look.accentHex)|\(ThemeStore.shared.theme?.id ?? "")|\(color.map { "\($0)" } ?? "")|\(citationScheme)|\(citationsPending)|\(labelsKey)\u{0}" + markdown
+        let size = size ?? (plain ? look.fieldSize : bodySize)
+        let weight = weight ?? (plain ? look.uiWeight : look.replyWeight)
+        let key = "\(size)|\(weight)|\(plain ? look.uiWeight : look.replyWeight)|\(plain)|\(look.replyFont.rawValue)|\(look.family ?? "")|\(look.accentHex)|\(ThemeStore.shared.theme?.id ?? "")|\(color.map { "\($0)" } ?? "")|\(citationScheme)|\(citationsPending)|\(labelsKey)\u{0}" + markdown
         let made = Self.memo.value(key) { styled(markdown, size: size, weight: weight, color: color, plain: plain) }
         return made.mutableCopy() as! NSMutableAttributedString
     }
@@ -588,41 +634,62 @@ struct RichTextBuilder {
 
     private static let memo = StringMemo<NSAttributedString>(limit: 8 << 20)
 
+    /// Drawn text as it should be copied: line separators become line breaks, no-break spaces become spaces
+    /// and word joiners go.
+    static func copied(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{2028}", with: "\n").replacingOccurrences(of: "\u{00A0}", with: " ")
+            .replacingOccurrences(of: "\u{2060}", with: "")
+    }
+
     private func styled(_ markdown: String, size: CGFloat, weight: CGFloat, color: PlatformColorType?, plain: Bool) -> NSAttributedString {
         let design = plain ? Font.Design.default : look.replyFont.design
-        let family = plain ? nil : look.family
+        let family = plain ? look.uiFamily : look.replyFamily
+        let strongWeight = plain ? look.uiStrongWeight : look.replyStrongWeight
         let textColor = color ?? Self.textColor
         let parsed = plain ? AttributedString(markdown)
             : Markdown.inline(markdown, known: citationsPending ? nil : Set(citationLabels.keys))
         let out = NSMutableAttributedString()
-        let accent = PlatformColorType(look.accent)
+        let accent = textColor  // links and highlights are told apart by underline and weight, not the accent
+        var afterPill = false
         for run in parsed.runs {
             let piece = String(parsed[run.range].characters)
             var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: textColor]
             let intent = run.inlinePresentationIntent ?? []
             let highlighted = run[Markdown.Highlight.self] == true
-            if let cited = run.link, cited.scheme == citationScheme {
-                // A citation whose source the reply doesn't have (yet) shows nothing, not a bare number.
-                guard let link = CitationPill.resolved(cited, scheme: citationScheme, labels: citationLabels) else {
+            if let cited = run.link, cited.scheme == citationScheme || cited.scheme == Markdown.sourceLinkScheme {
+                let link: URL
+                let parts: (name: String, more: Int)
+                if let page = CitationPill.page(cited) {
+                    // A cited page the reply has no source for: a pill of the page itself, which opens it.
+                    (link, parts) = (page.url, (page.name, 0))
+                } else if let resolved = CitationPill.resolved(cited, scheme: citationScheme, labels: citationLabels) {
+                    link = resolved
+                    parts = CitationPill.parts(for: CitationPill.numbers(in: resolved, scheme: citationScheme), labels: citationLabels)
+                } else {
+                    // A citation whose source the reply doesn't have (yet) shows nothing, not a bare number.
                     if out.string.last == " " { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
                     continue
                 }
-                let numbers = CitationPill.numbers(in: link, scheme: citationScheme)
                 let body = font(size, weight: weight, design: design, family: family)
                 let pill = NSMutableAttributedString(attributedString: CitationPill.attachment(
-                    CitationPill.title(for: numbers, labels: citationLabels), size: size, font: body))
+                    parts.name, more: parts.more, size: size, font: body,
+                    label: font(CitationPill.labelSize(in: size), weight: plain ? look.uiWeight : look.replyWeight,
+                                design: design, family: family)))
                 pill.addAttributes([.link: link, .font: body], range: NSRange(location: 0, length: pill.length))
-                if let last = out.string.last, !last.isWhitespace {
-                    out.append(NSAttributedString(string: " ", attributes: [.font: body]))
+                // A no-break space, so the pill never starts a line away from the claim it backs.
+                if out.string.last == " " { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
+                if out.length > 0, out.string.last?.isNewline != true {
+                    out.append(NSAttributedString(string: "\u{00A0}", attributes: [.font: body]))
                 }
                 out.append(pill)
+                afterPill = true
                 continue
             } else if intent.contains(.code) {
-                attributes[.font] = font((size * 0.9).rounded(), weight: 400, design: .default, mono: true)
+                attributes[.font] = font(size, weight: weight, design: .default, mono: true)
                 attributes[.inlineCode] = true
             } else {
                 let strong = intent.contains(.stronglyEmphasized) || highlighted
-                attributes[.font] = font(size, weight: strong ? Look.strongWeight : weight, design: design, family: family,
+                attributes[.font] = font(size, weight: strong ? strongWeight : weight, design: design, family: family,
                                          italic: intent.contains(.emphasized))
             }
             if highlighted { attributes[.foregroundColor] = accent }
@@ -646,7 +713,9 @@ struct RichTextBuilder {
                 out.append(code)
                 continue
             }
-            out.append(NSAttributedString(string: piece, attributes: attributes))
+            let text = afterPill ? CitationPill.closingUp(piece) : piece
+            afterPill = false
+            out.append(NSAttributedString(string: plain ? text : Markdown.keepingRangesTogether(text), attributes: attributes))
         }
         return out
     }
@@ -679,7 +748,7 @@ final class InlineCodeLayoutManager: NSLayoutManager {
                 #if os(macOS)
                 NSBezierPath(roundedRect: rect, xRadius: 4, yRadius: 4).fill()
                 #else
-                UIBezierPath(roundedRect: rect, cornerRadius: 4).fill()
+                UIBezierPath(roundedRect: rect, cornerRadius: Radius.small).fill()
                 #endif
             }
         }

@@ -17,7 +17,13 @@ struct ApprovalModePicker: View {
     private var modes: [ToolApprovalMode] { [.full, .auto, .ask].filter { $0 != .auto || app.toolAutoReviewEnabled } }
 
     var body: some View {
-        PanelMenu(edge: .above, width: 300, debugName: "approval") {
+        SystemMenu(edge: .above, width: 300, debugName: "approval") {
+            Section("Tool Permissions") {
+                ForEach(modes, id: \.self) { option in
+                    MenuCheck(title: option.title, systemImage: option.icon, detail: option.detail, on: option == mode) { raw = option.rawValue }
+                }
+            }
+        } panel: {
             PanelSectionLabel("Tool permissions")
             ForEach(modes, id: \.self) { option in
                 Button { raw = option.rawValue } label: {
@@ -30,7 +36,7 @@ struct ApprovalModePicker: View {
                         }
                         Spacer(minLength: 8)
                         if option == mode {
-                            Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(.tint)
+                            Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primaryStyle)
                         }
                     }
                 }
@@ -46,7 +52,7 @@ struct ApprovalModePicker: View {
         .font(look.labelFont)
         .fixedSize()
         .hoverHighlight(padding: EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8))
-        .tip("Tool permissions: \(mode.title)")
+        .tip("Change tool permissions (\(mode.title))")
     }
 }
 

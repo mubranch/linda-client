@@ -24,4 +24,9 @@ LINDA_APPICON_install = AppIcon
 LINDA_APPICON_build = AppIcon-Dev
 LINDA_APPICON_ = AppIcon-Dev
 
+// The color the system draws its own controls in for Linda, above all the sidebar's picked row: a faint
+// gray, not Linda's accent (that colors only the send button and your own messages). macOS uses an app's
+// own accent when the Mac's accent is Multicolor, and the Mac's chosen color otherwise.
+ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = SystemAccent
+
 #include? "Local.xcconfig"

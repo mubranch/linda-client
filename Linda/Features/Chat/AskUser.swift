@@ -216,7 +216,7 @@ struct AskUserCard: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
                         Image(systemName: "questionmark.bubble").foregroundStyle(Palette.secondaryText)
-                        Text(question.header.isEmpty ? "Question" : question.header).font(look.uiFont.weight(.medium))
+                        Text(question.header.isEmpty ? "Question" : question.header).font(look.titleFont)
                             .foregroundStyle(Palette.text)
                         Spacer()
                         if prompt.questions.count > 1 {
@@ -242,10 +242,7 @@ struct AskUserCard: View {
             Divider()
             footer
         }
-        .frame(maxWidth: 560, alignment: .leading)
-        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
-        .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+        .chatCard()
         .background {
             // esc cancels and ⌘↩ goes on from anywhere in the window while the question waits, as the hints say.
             if !sent {
@@ -263,12 +260,11 @@ struct AskUserCard: View {
             #if os(macOS)
             KeyHint("Cancel", ["esc"], action: cancelNow).uiTestID("askUser.cancel")
             #else
-            Button("Cancel", action: cancelNow).buttonStyle(HoverButtonStyle()).font(look.captionFont)
-                .foregroundStyle(Palette.secondaryText).uiTestID("askUser.cancel")
+            Button("Cancel", action: cancelNow).buttonStyle(CardQuietButtonStyle()).uiTestID("askUser.cancel")
             #endif
             if prompt.questions.count > 1 {
                 Button("Previous") { index -= 1 }
-                    .buttonStyle(HoverButtonStyle()).font(look.captionFont).foregroundStyle(Palette.secondaryText)
+                    .buttonStyle(CardQuietButtonStyle())
                     .disabled(index == 0).opacity(index == 0 ? 0.4 : 1)
                     .uiTestID("askUser.previous")
             }
@@ -276,9 +272,9 @@ struct AskUserCard: View {
             #if os(macOS)
             HStack(spacing: 3) {
                 ForEach(["⌘", "↩"], id: \.self) { key in
-                    Text(key).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.secondaryText)
+                    Text(key).textRole(.small).foregroundStyle(Palette.secondaryText)
                         .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
-                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Palette.composerBorder))
+                        .overlay(RoundedRectangle(cornerRadius: Radius.small, style: .continuous).strokeBorder(Palette.composerBorder))
                 }
             }
             #endif
@@ -321,14 +317,14 @@ struct AskUserCard: View {
                 Image(systemName: picked ? "checkmark.circle.fill" : "circle")
                     .font(.system(size: 14)).foregroundStyle(picked ? Palette.text : Palette.secondaryText)
                     .frame(width: 18)
-                Text(option.label).foregroundStyle(Palette.text).fontWeight(picked ? .medium : .regular)
+                Text(option.label).foregroundStyle(Palette.text)
                 if !option.description.isEmpty {
                     Text(option.description).foregroundStyle(Palette.secondaryText).lineLimit(1).truncationMode(.tail)
                         .help(option.description)
                 }
                 Spacer(minLength: 6)
                 if optionIndex == 0 {
-                    Text("Recommended").font(.system(size: 10)).foregroundStyle(Palette.secondaryText)
+                    Text("Recommended").textRole(.small).foregroundStyle(Palette.secondaryText)
                         .padding(.horizontal, 6).padding(.vertical, 2)
                         .background(Palette.text.opacity(0.06), in: Capsule())
                 }
@@ -336,7 +332,7 @@ struct AskUserCard: View {
             .font(look.labelFont)
             .padding(.horizontal, 8)
             .frame(minHeight: 34)
-            .background(picked ? Palette.text.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(picked ? Palette.text.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .contentShape(Rectangle())
         }
         .buttonStyle(RowHoverButtonStyle())
@@ -352,7 +348,7 @@ struct AskUserCard: View {
             Image(systemName: picked ? "checkmark.circle.fill" : "circle")
                 .font(.system(size: 14)).foregroundStyle(picked ? Palette.text : Palette.secondaryText)
                 .frame(width: 18)
-            Text("Other").foregroundStyle(Palette.text).fontWeight(picked ? .medium : .regular)
+            Text("Other").foregroundStyle(Palette.text)
             TextField("Type your answer", text: text)
                 .textFieldStyle(.plain)
                 .focused($otherFocused)
@@ -361,7 +357,7 @@ struct AskUserCard: View {
         .font(look.labelFont)
         .padding(.horizontal, 8)
         .frame(minHeight: 32)
-        .background(picked ? Palette.text.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(picked ? Palette.text.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .onChange(of: otherFocused) { _, focused in
             if focused, !picked { answers[question.id] = .other("") }
         }
@@ -401,7 +397,7 @@ struct ElicitationCard: View {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
                     Image(systemName: request.isURL ? "link" : "server.rack").foregroundStyle(Palette.secondaryText)
-                    Text(request.serverName).font(look.uiFont.weight(.medium)).foregroundStyle(Palette.text)
+                    Text(request.serverName).font(look.titleFont).foregroundStyle(Palette.text)
                     Spacer()
                 }
                 if !request.message.isEmpty {
@@ -416,7 +412,7 @@ struct ElicitationCard: View {
                             .lineLimit(2).textSelection(.enabled)
                             .padding(.horizontal, 10).padding(.vertical, 8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                     }
                 } else if request.isSupported {
                     ForEach(request.fields) { field in fieldView(field) }
@@ -431,10 +427,7 @@ struct ElicitationCard: View {
             Divider()
             footer
         }
-        .frame(maxWidth: 560, alignment: .leading)
-        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
-        .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+        .chatCard()
         .background {
             // esc cancels and ⌘↩ submits from anywhere in the window while the form waits, as the hints say.
             if !sent {
@@ -475,20 +468,20 @@ struct ElicitationCard: View {
             #if os(macOS)
             KeyHint("Cancel", ["esc"]) { send(ElicitationRequest.cancelReply) }.uiTestID("elicitation.cancel")
             #else
-            Button("Cancel") { send(ElicitationRequest.cancelReply) }.buttonStyle(HoverButtonStyle()).font(look.captionFont)
-                .foregroundStyle(Palette.secondaryText).uiTestID("elicitation.cancel")
+            Button("Cancel") { send(ElicitationRequest.cancelReply) }.buttonStyle(CardQuietButtonStyle())
+                .uiTestID("elicitation.cancel")
             #endif
             Button("Decline") { send(ElicitationRequest.declineReply) }
-                .buttonStyle(HoverButtonStyle()).font(look.captionFont).foregroundStyle(Palette.secondaryText)
+                .buttonStyle(CardQuietButtonStyle())
                 .uiTestID("elicitation.decline")
             Spacer()
             if canSubmit || !sent {
                 #if os(macOS)
                 HStack(spacing: 3) {
                     ForEach(["⌘", "↩"], id: \.self) { key in
-                        Text(key).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.secondaryText)
+                        Text(key).textRole(.small).foregroundStyle(Palette.secondaryText)
                             .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
-                            .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Palette.composerBorder))
+                            .overlay(RoundedRectangle(cornerRadius: Radius.small, style: .continuous).strokeBorder(Palette.composerBorder))
                     }
                 }
                 #endif
@@ -505,7 +498,7 @@ struct ElicitationCard: View {
     @ViewBuilder private func fieldView(_ field: ElicitationRequest.Field) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                Text(field.title).font(look.captionFont.weight(.medium)).foregroundStyle(Palette.text)
+                Text(field.title).font(look.titleFont).foregroundStyle(Palette.text)
                 if field.required { Text("· required").font(look.captionFont).foregroundStyle(Palette.secondaryText) }
             }
             if let description = field.description, !description.isEmpty {
@@ -527,12 +520,15 @@ struct ElicitationCard: View {
                     }
                 }
             case "boolean":
-                Picker(field.title, selection: Binding(get: { values[field.name]?.bool }, set: { values[field.name] = $0.map(JSONValue.bool) })) {
-                    Text("Select an option").tag(Bool?.none)
-                    Text("Yes").tag(Bool?.some(true))
-                    Text("No").tag(Bool?.some(false))
+                // A switch, as a yes or no is everywhere on the Mac. One nobody touched has no value, so it is not
+                // sent as "No": an optional field is left out, and a required one asks for an answer.
+                HStack(spacing: 8) {
+                    Toggle(field.title, isOn: Binding(get: { values[field.name]?.bool ?? false },
+                                                      set: { values[field.name] = .bool($0) }))
+                        .toggleStyle(.switch).controlSize(.small).labelsHidden()
+                    Text(values[field.name]?.bool.map { $0 ? "Yes" : "No" } ?? "Not answered")
+                        .font(look.captionFont).foregroundStyle(Palette.secondaryText)
                 }
-                .labelsHidden()
             case _ where !field.choices.isEmpty:
                 Picker(field.title, selection: Binding(get: { values[field.name]?.string }, set: { values[field.name] = $0.map(JSONValue.string) })) {
                     Text("Select an option").tag(String?.none)

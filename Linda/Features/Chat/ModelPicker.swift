@@ -33,6 +33,13 @@ struct ModelPicker: View {
         self.also = also
     }
 
+    /// The Mac's toolbar: the composer's picker as a toolbar menu, which also holds the thinking level.
+    init(toolbar selection: Binding<String>, also: Binding<[String]>) {
+        _selection = selection
+        self.also = also
+        inToolbar = true
+    }
+
     /// The composer's label: the model, and how many more answer beside it ("Model A + 1").
     static func label(_ name: String, extra: Int) -> String {
         extra > 0 ? "\(name) + \(extra)" : name
@@ -71,6 +78,12 @@ struct ModelPicker: View {
 
     /// In forms: a soft gray dropdown that opens below, without the "default" row.
     var inForm = false
+    var inToolbar = false
+
+    private var composerLabel: String {
+        selection.isEmpty ? "Choose Model"
+            : Self.label(app.modelName(selection), extra: also?.wrappedValue.filter { $0 != selection }.count ?? 0)
+    }
 
     var body: some View {
         if inForm {
@@ -83,6 +96,20 @@ struct ModelPicker: View {
             }
             .buttonStyle(SoftFieldButtonStyle())
             .fixedSize()
+        } else if inToolbar {
+            menu(edge: .below) {
+                HStack(spacing: 4) {
+                    // A long name is cut here, before the toolbar runs out of room and hides its last buttons.
+                    Text(composerLabel).lineLimit(1).truncationMode(.middle).frame(maxWidth: 180)
+                    Image(systemName: "chevron.down").imageScale(.small).foregroundStyle(Palette.secondaryText)
+                }
+                .padding(.horizontal, 4)
+            }
+            .fixedSize()
+            .help("Model: " + ([selection] + (also?.wrappedValue ?? [])).map { app.modelName($0) }.joined(separator: ", "))
+            .accessibilityLabel("Model")
+            .accessibilityValue(composerLabel)
+            .uiTestID("model.picker")
         } else {
             menu(edge: .above) {
                 Text(selection.isEmpty ? "Choose model"
@@ -100,7 +127,9 @@ struct ModelPicker: View {
     }
 
     private func menu<L: View>(edge: PanelEdge, @ViewBuilder label: @escaping () -> L) -> some View {
-        PanelMenu(edge: edge, width: 320, debugName: inForm ? nil : "model") {
+        SystemMenu(edge: edge, width: 320, debugName: inForm ? nil : "model") {
+            nativeItems
+        } panel: {
             if multiple == nil, !recent.isEmpty {
                 PanelSection("Recent") { ForEach(recent) { item($0, name: $0.name) } }
                 MenuDivider()
@@ -124,6 +153,60 @@ struct ModelPicker: View {
         } label: { label() }
     }
 
+    /// The models as a system menu: recent ones, then a submenu for each provider, a checkmark on what is picked.
+    @ViewBuilder private var nativeItems: some View {
+        if multiple == nil, !recent.isEmpty {
+            Section("Recent") { ForEach(recent) { nativeItem($0, name: $0.name) } }
+        }
+        Section {
+            ForEach(providers, id: \.name) { group in
+                Menu(group.name, systemImage: AIModel.providerIcons[group.name] ?? "cloud") {
+                    ForEach(group.models) { nativeItem($0, name: $0.shortName) }
+                }
+            }
+        }
+        if inToolbar { EffortMenu(model: $selection) }
+        // Models that answer beside the picked one, each ticked on or off.
+        if let also {
+            Menu("Also Ask", systemImage: "square.split.2x1") {
+                ForEach(providers, id: \.name) { group in
+                    Menu(group.name, systemImage: AIModel.providerIcons[group.name] ?? "cloud") {
+                        ForEach(group.models.filter { $0.id != selection }) { model in
+                            MenuCheck(title: model.shortName, on: also.wrappedValue.contains(model.id)) {
+                                (selection, also.wrappedValue) = Self.toggled(model.id, selection: selection, also: also.wrappedValue)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let multiple, !multiple.wrappedValue.isEmpty {
+            Divider()
+            Button("Clear", systemImage: "xmark") { multiple.wrappedValue = [] }
+        }
+        if !inForm {
+            Divider()
+            Button("Use as Default for New Chats", systemImage: "star") { app.setDefaultModel(selection) }
+                .disabled(selection == app.selectedModelId)
+        }
+    }
+
+    @ViewBuilder private func nativeItem(_ model: AIModel, name: String) -> some View {
+        if let multiple {
+            let on = multiple.wrappedValue.contains(model.id)
+            MenuCheck(title: name, on: on) {
+                if on { multiple.wrappedValue.removeAll { $0 == model.id } } else { multiple.wrappedValue.append(model.id) }
+            }
+        } else {
+            MenuCheck(title: name, on: model.id == selection) {
+                selection = model.id
+                also?.wrappedValue = []
+                let ids = [model.id] + recentRaw.split(separator: ",").map(String.init).filter { $0 != model.id }
+                recentRaw = ids.prefix(6).joined(separator: ",")
+            }
+        }
+    }
+
     @ViewBuilder private func item(_ model: AIModel, name: String) -> some View {
         if let multiple {
             let on = multiple.wrappedValue.contains(model.id)
@@ -133,7 +216,7 @@ struct ModelPicker: View {
                 HStack {
                     Text(name).lineLimit(1)
                     Spacer(minLength: 16)
-                    if on { Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(.tint) }
+                    if on { Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primaryStyle) }
                 }
             }
             .buttonStyle(PanelRowButtonStyle(keepsOpen: true))
@@ -154,7 +237,7 @@ struct ModelPicker: View {
                 Text(name).lineLimit(1)
                 Spacer(minLength: 16)
                 if model.id == selection {
-                    Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(.tint)
+                    Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primaryStyle)
                 }
             }
         }
@@ -166,7 +249,7 @@ struct ModelPicker: View {
         let on = model.id == selection || also.wrappedValue.contains(model.id)
         return Image(systemName: on ? "checkmark.square.fill" : "square")
             .font(.system(size: 14))
-            .foregroundStyle(on ? AnyShapeStyle(.tint) : AnyShapeStyle(Palette.secondaryText))
+            .foregroundStyle(on ? Palette.primaryStyle : AnyShapeStyle(Palette.secondaryText))
             .frame(width: 22, height: 22)
             .contentShape(Rectangle())
             .highPriorityGesture(TapGesture().onEnded {

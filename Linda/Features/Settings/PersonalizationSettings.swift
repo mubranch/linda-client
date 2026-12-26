@@ -13,10 +13,11 @@ struct PersonalizationSettings: View {
     @State private var confirmClear = false
     @State private var memoryError: String?
 
-    private var memoryAvailable: Bool { app.config?.feature("enable_memories") == true }
+    private var memoryAvailable: Bool { app.config?.feature("enable_memories") == true && app.allows("features.memories") }
 
     var body: some View {
         SettingsPage {
+            if app.allows("chat.system_prompt") {
             SettingsGroup("Instructions") {
                 VStack(alignment: .leading, spacing: 8) {
                     PlainEditor(text: $instructions, placeholder: "For example: I'm a developer on macOS. Keep answers short and show code in Swift.")
@@ -32,6 +33,7 @@ struct PersonalizationSettings: View {
                         .font(look.captionFont).foregroundStyle(Palette.secondaryText)
                 }
                 .padding(.vertical, 12)
+            }
             }
             if memoryAvailable {
                 SettingsGroup("Memory") {
@@ -144,17 +146,17 @@ struct PlainEditor: View {
 
     var body: some View {
         TextEditor(text: $text)
-            .font(look.uiFont)
+            .font(look.settingsFont)
             .scrollContentBackground(.hidden)
             .focusEffectDisabled()
             .frame(minHeight: minHeight)
             .padding(.horizontal, 6).padding(.vertical, 8)
-            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.composerBorder))
+            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.composerBorder))
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
                     Text(placeholder)
-                        .font(look.uiFont).foregroundStyle(Palette.secondaryText)
+                        .font(look.settingsFont).foregroundStyle(Palette.secondaryText)
                         .padding(.horizontal, 11).padding(.vertical, 8).allowsHitTesting(false)
                 }
             }

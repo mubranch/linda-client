@@ -8,6 +8,18 @@ enum Effort {
         levels.sorted { (order.firstIndex(of: $0) ?? 99) < (order.firstIndex(of: $1) ?? 99) }
     }
 
+    /// A gauge for the level, its needle further along the more thinking; nil (Default) leaves it to the model.
+    static func symbol(_ level: String?) -> String {
+        switch level {
+        case nil: "sparkles"
+        case "none": "gauge.with.dots.needle.0percent"
+        case "minimal", "low": "gauge.with.dots.needle.33percent"
+        case "medium": "gauge.with.dots.needle.50percent"
+        case "high": "gauge.with.dots.needle.67percent"
+        default: "gauge.with.dots.needle.100percent"
+        }
+    }
+
     static func title(_ level: String) -> String {
         switch level {
         case "none": "Off"
@@ -29,6 +41,53 @@ enum Effort {
     }
 }
 
+/// The thinking level as a submenu of the Mac toolbar's model menu. Left out for models without levels.
+struct EffortMenu: View {
+    @Environment(AppModel.self) private var app
+    @Binding var model: String
+    /// A row of the chat's settings on the Mac, labelled as its other rows are.
+    var inForm = false
+
+    var body: some View {
+        let levels = app.models.first { $0.id == model }?.efforts ?? []
+        let variants = Effort.variants(of: model, in: app.models)
+        if !levels.isEmpty {
+            let current = Effort.chosen(for: model).flatMap { levels.contains($0) ? $0 : nil }
+            row(current) {
+                Picker(selection: Binding(get: { current ?? "" }, set: { Effort.set($0.isEmpty ? nil : $0, for: model) })) {
+                    Label("Default", systemImage: Effort.symbol(nil)).tag("")
+                    ForEach(levels.reversed(), id: \.self) { Label(Effort.title($0), systemImage: Effort.symbol($0)).tag($0) }
+                } label: { Label("Thinking", systemImage: Effort.symbol(current)) }
+            }
+        } else if !variants.isEmpty {
+            let current = variants.first { $0.id == model }?.level
+            row(current) {
+                Picker(selection: $model) {
+                    ForEach(variants.reversed(), id: \.id) { Label(Effort.title($0.level), systemImage: Effort.symbol($0.level)).tag($0.id) }
+                } label: { Label("Thinking", systemImage: Effort.symbol(current)) }
+            }
+        }
+    }
+
+    /// The picker as a submenu, or in the chat's settings as a row with the chosen level on a soft field.
+    @ViewBuilder private func row(_ level: String?, @ViewBuilder picker: () -> some View) -> some View {
+        #if os(macOS)
+        if inForm {
+            LabeledContent {
+                ChatSettingsMenu(value: level.map(Effort.title) ?? "Default") { picker().pickerStyle(.inline).labelsHidden() }
+                    .accessibilityLabel("Thinking")
+            } label: {
+                ChatSettingsLabel("Thinking", systemImage: Effort.symbol(level))
+            }
+        } else {
+            picker().pickerStyle(.menu)
+        }
+        #else
+        picker().pickerStyle(.menu)
+        #endif
+    }
+}
+
 /// The thinking level beside the model name, like the reference app's "Medium". Hidden for models without levels.
 struct EffortPicker: View {
     @Environment(AppModel.self) private var app
@@ -47,19 +106,10 @@ struct EffortPicker: View {
 
     var body: some View {
         if !levels.isEmpty || !variants.isEmpty {
-            PanelMenu(edge: .above, width: 200, debugName: "effort") {
-                PanelSection("Thinking") {
-                    if !levels.isEmpty {
-                        row("Default", on: current == nil) { Effort.set(nil, for: model); tick += 1 }
-                        ForEach(levels.reversed(), id: \.self) { level in
-                            row(Effort.title(level), on: current == level) { Effort.set(level, for: model); tick += 1 }
-                        }
-                    } else {
-                        ForEach(variants.reversed(), id: \.id) { variant in
-                            row(Effort.title(variant.level), on: variant.id == model) { model = variant.id }
-                        }
-                    }
-                }
+            SystemMenu(edge: .above, width: 200, debugName: "effort") {
+                Section("Thinking") { rows }
+            } panel: {
+                PanelSection("Thinking") { rows }
             } label: {
                 Text(current.map(Effort.title) ?? "Default").lineLimit(1).foregroundStyle(Palette.secondaryText)
             }
@@ -67,16 +117,41 @@ struct EffortPicker: View {
             .font(look.labelFont)
             .fixedSize()
             .hoverHighlight(padding: EdgeInsets(top: 5, leading: 8, bottom: 5, trailing: 8))
-            .tip("Thinking level")
+            .tip("Choose thinking level")
         }
     }
 
-    private func row(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
+    @ViewBuilder private var rows: some View {
+        Group {
+                Group {
+                    if !levels.isEmpty {
+                        row("Default", symbol: Effort.symbol(nil), on: current == nil) { Effort.set(nil, for: model); tick += 1 }
+                        ForEach(levels.reversed(), id: \.self) { level in
+                            row(Effort.title(level), symbol: Effort.symbol(level), on: current == level) { Effort.set(level, for: model); tick += 1 }
+                        }
+                    } else {
+                        ForEach(variants.reversed(), id: \.id) { variant in
+                            row(Effort.title(variant.level), symbol: Effort.symbol(variant.level), on: variant.id == model) { model = variant.id }
+                        }
+                    }
+                }
+        }
+    }
+
+    @ViewBuilder private func row(_ title: String, symbol: String, on: Bool, action: @escaping () -> Void) -> some View {
+        #if os(macOS)
+        MenuCheck(title: title, systemImage: symbol, on: on, action: action)
+        #else
+        panelRow(title, on: on, action: action)
+        #endif
+    }
+
+    private func panelRow(_ title: String, on: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack {
                 Text(title).lineLimit(1)
                 Spacer(minLength: 16)
-                if on { Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(.tint) }
+                if on { Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primaryStyle) }
             }
         }
     }

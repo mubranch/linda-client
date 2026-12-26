@@ -3,7 +3,7 @@ import Testing
 @testable import Linda
 
 /// Skills: the `$` trigger, prompts and skills in one `/` list, the empty states, reading skills from the
-/// server, mention tokens going out and coming back, and `skill_ids` in the completion body.
+/// server and mention tokens going out and coming back.
 @MainActor
 struct SkillTests {
     private let prompts = [
@@ -206,23 +206,5 @@ struct SkillTests {
         let untouched = SkillMentions.extract("while (<$fh>) {}")
         #expect(untouched.text == "while (<$fh>) {}")
         #expect(untouched.mentions.isEmpty)
-    }
-
-    // MARK: Completion body
-
-    @Test func skillIdsInTheCompletionBody() {
-        var body: [String: JSONValue] = ["model": "m"]
-        ChatController.addSkillIds([], to: &body)
-        #expect(body["skill_ids"] == nil)
-        ChatController.addSkillIds(["writer", "code-review"], to: &body)
-        #expect(body["skill_ids"] == .array([.string("code-review"), .string("writer")]))
-    }
-
-    @Test func skillSwitchesPerChat() {
-        let chat = ChatController(app: AppModel())
-        chat.setSkill("writer", on: true)
-        chat.setSkill("code-review", on: true)
-        chat.setSkill("writer", on: false)
-        #expect(chat.skillIds == ["code-review"])
     }
 }

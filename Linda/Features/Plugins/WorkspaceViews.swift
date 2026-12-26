@@ -188,7 +188,7 @@ private struct WorkspaceEmptyState: View {
             }
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 10))
+        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 }
 
@@ -198,8 +198,8 @@ private struct WorkspaceIcon: View {
     var body: some View {
         RemoteIcon(url: nil, fallback: systemImage)
             .frame(width: 36, height: 36)
-            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Palette.hairline))
+            .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.hairline))
     }
 }
 
@@ -211,7 +211,7 @@ private struct WorkspaceTag: View {
         Text(text)
             .font(look.captionFont).foregroundStyle(Palette.secondaryText)
             .padding(.horizontal, 6).padding(.vertical, 1)
-            .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 5))
+            .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
     }
 }
 
@@ -252,7 +252,7 @@ private struct SkillRow: View {
             }
             .menuStyle(.button).buttonStyle(IconButtonStyle()).menuIndicator(.hidden).fixedSize()
             .opacity(hovering ? 1 : 0.6)
-            .tip("More")
+            .tip("Show more actions")
             .accessibilityLabel("More actions for \(skill.name)")
         }
         .padding(.vertical, 12)
@@ -295,7 +295,7 @@ private struct PromptRow: View {
             }
             .menuStyle(.button).buttonStyle(IconButtonStyle()).menuIndicator(.hidden).fixedSize()
             .opacity(hovering ? 1 : 0.6)
-            .tip("More")
+            .tip("Show more actions")
             .accessibilityLabel("More actions for \(prompt.name)")
         }
         .padding(.vertical, 12)
@@ -306,7 +306,7 @@ private struct PromptRow: View {
 
 // MARK: - Editors
 
-/// A skill or prompt editor open as a palette over the window, as Search is (the Mac; iPhone uses a sheet).
+/// A skill or prompt editor open as a palette over the window (the Mac; iPhone uses a sheet).
 enum WorkspaceEditor: Identifiable {
     case skill(SkillEditRequest, onSaved: () async -> Void)
     case prompt(PromptEditRequest, onSaved: () async -> Void)
@@ -319,7 +319,7 @@ enum WorkspaceEditor: Identifiable {
     }
 }
 
-/// The open editor over the window, in the Search palette's card. A click outside doesn't close it, so a
+/// The open editor over the window, in the command palette's card. A click outside doesn't close it, so a
 /// stray click can't lose what was typed; Esc and the close button do.
 struct WorkspaceEditorOverlay: View {
     @Environment(AppModel.self) private var app
@@ -341,7 +341,7 @@ struct WorkspaceEditorOverlay: View {
     private func close() { app.workspaceEditor = nil }
 }
 
-/// What the skill and prompt editors share, laid out like the Search palette: a small caption over the
+/// What the skill and prompt editors share, laid out as a command palette: a small caption over the
 /// name as the big borderless field with the close button, the other fields under small gray headings,
 /// and a footer of key hints that are also the buttons (Close esc, Save ⌘↩).
 private struct EditorPanel<Fields: View>: View {
@@ -364,7 +364,7 @@ private struct EditorPanel<Fields: View>: View {
                 HStack(spacing: 10) {
                     TextField(namePrompt, text: $name)
                         .textFieldStyle(.plain)
-                        .font(.system(size: 17))
+                        .textRole(.text)
                         .focused($nameFocused)
                     if busy { ProgressView().controlSize(.small) }
                     CommandPaletteCloseButton(action: close)
@@ -430,7 +430,7 @@ private struct PaletteField: View {
         .font(look.uiFont)
         .padding(.horizontal, 14)
         .frame(height: 40)
-        .background(Palette.text.opacity(focused ? 0.09 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Palette.text.opacity(focused ? 0.09 : 0.05), in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { focused = true }
     }
@@ -456,7 +456,7 @@ private struct PaletteTextEditor: View {
             #else
             .frame(minHeight: 120, maxHeight: .infinity)   // a sheet: the box takes the room the fields leave
             #endif
-            .background(Palette.text.opacity(focused ? 0.09 : 0.05), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(Palette.text.opacity(focused ? 0.09 : 0.05), in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .overlay(alignment: .topLeading) {
                 if text.isEmpty {
                     Text(placeholder)
@@ -522,7 +522,7 @@ struct SkillEditor: View {
                 Text("$" + id).font(look.uiFont).foregroundStyle(Palette.secondaryText)
                     .padding(.horizontal, 14).frame(height: 40, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Palette.text.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(Palette.text.opacity(0.03), in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
             }
             FieldNote(text: idProblem ?? (isNew ? "Mention it in a message as $\(normalizedID.isEmpty ? "id" : normalizedID). The ID can't be changed later."
                                                 : "Mention it in a message as $\(normalizedID). The ID can't be changed."),

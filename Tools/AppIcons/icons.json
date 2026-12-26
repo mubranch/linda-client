@@ -1,0 +1,32 @@
+[
+ {
+  "id": "original",
+  "name": "Original",
+  "description": "The icon Linda ships with today, for reference."
+ },
+ {
+  "id": "candy",
+  "name": "Candy Cane",
+  "description": "Christmas. A striped carabiner on pine green with snow."
+ },
+ {
+  "id": "snow",
+  "name": "First Snow",
+  "description": "Winter. A white carabiner standing in fresh snow."
+ },
+ {
+  "id": "newyear",
+  "name": "Midnight",
+  "description": "New Year's. A gold carabiner under fireworks."
+ },
+ {
+  "id": "terminal",
+  "name": "Terminal",
+  "description": "For the command line crowd. Phosphor green on black."
+ },
+ {
+  "id": "pixel",
+  "name": "Pixel",
+  "description": "Eight-bit. The carabiner redrawn on a coarse grid."
+ }
+]

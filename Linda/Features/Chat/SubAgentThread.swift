@@ -74,9 +74,21 @@ struct SubAgentThread: Identifiable, Hashable {
             }
         }
         let all = queued(merged(threads, children: chat.children), pending: pending, calls: calls, children: chat.children)
-        return all.map { thread in
+        return withModels(all, ran: chat.childModels).map { thread in
             var thread = thread
             if thread.title.isEmpty { thread.title = "Sub-agent" }
+            return thread
+        }
+    }
+
+    /// The threads with the model each one's own chat ran on (`ran`, by chat id), which wins over the call's
+    /// `model_id` and the lead's model: a call that names no model runs on whatever the server picks.
+    static func withModels(_ threads: [SubAgentThread], ran: [String: String]) -> [SubAgentThread] {
+        guard !ran.isEmpty else { return threads }
+        return threads.map { thread in
+            guard let model = ran[thread.id] else { return thread }
+            var thread = thread
+            thread.modelId = model
             return thread
         }
     }

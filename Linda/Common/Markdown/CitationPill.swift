@@ -11,12 +11,23 @@ extension EnvironmentValues {
 }
 
 extension Citation {
-    /// The short name an inline citation shows: the site for a web page, the file name otherwise.
+    /// The short name an inline citation shows: the site's name for a web page ("Lenovo" for www.lenovo.com),
+    /// the file name otherwise.
     var label: String {
-        if let host = url?.host() {
-            return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        }
+        if let host = url?.host() { return Self.siteName(host) }
         return title.count > 28 ? String(title.prefix(27)) + "…" : title
+    }
+
+    /// "Lenovo" for www.lenovo.com, "Wikipedia" for en.wikipedia.org, "BBC" for bbc.co.uk: the name part of the
+    /// host, capitalized (all capitals when it is three letters or fewer). An address without a name stays as it is.
+    static func siteName(_ host: String) -> String {
+        let parts = host.lowercased().split(separator: ".").map(String.init)
+        guard parts.count >= 2, !parts.allSatisfy({ Int($0) != nil }) else { return host }
+        var index = parts.count - 2
+        // A two-part ending such as co.uk or com.au.
+        if index > 0, parts[index + 1].count == 2, ["co", "com", "org", "net", "ac", "gov", "edu"].contains(parts[index]) { index -= 1 }
+        let name = parts[index]
+        return name.count <= 3 ? name.uppercased() : name.prefix(1).uppercased() + name.dropFirst()
     }
 }
 
@@ -42,34 +53,100 @@ enum CitationPill {
         return URL(string: "\(scheme):" + (joined.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? joined))
     }
 
-    /// "crusoe.ai", or "crusoe.ai +2" when the claim cites more than one source.
-    static func title(for numbers: [Int], labels: [Int: String]) -> String {
-        guard let first = numbers.first else { return "" }
-        let name = labels[first] ?? "\(first)"
-        return numbers.count > 1 ? "\(name) +\(numbers.count - 1)" : name
+    /// The page a `Markdown.sourceLinkScheme` link stands for, and the name its pill shows (the site's).
+    static func page(_ url: URL) -> (url: URL, name: String)? {
+        guard url.scheme == Markdown.sourceLinkScheme else { return nil }
+        // The address and, for a link the reply named itself, that name after a slash; both percent-encoded.
+        let parts = url.absoluteString.dropFirst(Markdown.sourceLinkScheme.count + 1).split(separator: "/", maxSplits: 1)
+        guard let address = parts.first.flatMap({ String($0).removingPercentEncoding }), let page = URL(string: address) else { return nil }
+        if parts.count > 1, let name = String(parts[1]).removingPercentEncoding, !name.isEmpty { return (page, name) }
+        return (page, page.host().map(Citation.siteName) ?? address)
     }
 
-    static let leadingGap: CGFloat = 0
+    /// What the pills say: the first source's name, and how many more sources the claim cites.
+    static func parts(for numbers: [Int], labels: [Int: String]) -> (name: String, more: Int) {
+        guard let first = numbers.first else { return ("", 0) }
+        return (labels[first] ?? "\(first)", numbers.count - 1)
+    }
 
-    /// The pill as a text attachment, centered on the line's capitals.
-    static func attachment(_ title: String, size: CGFloat, font: PlatformFont) -> NSAttributedString {
-        let labelFont = PlatformFont.systemFont(ofSize: (size * 0.78).rounded(), weight: .regular)
-        let textSize = (title as NSString).size(withAttributes: [.font: labelFont])
-        let height = (size * 1.3).rounded()
-        let pill = CGSize(width: ceil(textSize.width) + 16, height: height)
-        let total = CGSize(width: pill.width + leadingGap, height: height)
+    /// "Lenovo", or "Lenovo +2" when the claim cites more than one source.
+    static func title(for numbers: [Int], labels: [Int: String]) -> String {
+        let parts = parts(for: numbers, labels: labels)
+        return parts.more > 0 ? "\(parts.name) +\(parts.more)" : parts.name
+    }
 
-        let attachment = NSTextAttachment()
+    /// The size of a chip's text in text of a size: 2 pt under it (13 pt in 15 pt text), as the other quiet text in a chat is.
+    static func labelSize(in size: CGFloat) -> CGFloat { size - 2 }
+
+    /// A chip's height in text of a size, and the room left and right of its name: one chip, inline and under a reply.
+    static func height(in size: CGFloat) -> CGFloat { (size * 1.2).rounded() }
+    static func inset(in size: CGFloat) -> CGFloat { (height(in: size) * 0.38).rounded() }
+
+    /// The chip's fill: the text's color at a sixth, dark enough to read as a pill on a light or dark page.
+    static var fill: Color {
+        if let theme = ThemeStore.shared.theme { return theme.text.opacity(0.18) }
+        #if os(macOS)
+        return Color(nsColor: platformFill)
+        #else
+        return Color(uiColor: platformFill)
+        #endif
+    }
+
+    /// Darker than the page it sits on, in light and dark mode (he asked for the pill darker than the background).
+    #if os(macOS)
+    static let platformFill = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? NSColor(white: 0, alpha: 0.42) : NSColor(white: 0, alpha: 0.08)
+    }
+    #else
+    static let platformFill = UIColor { $0.userInterfaceStyle == .dark ? UIColor(white: 0, alpha: 0.42) : UIColor(white: 0, alpha: 0.08) }
+    #endif
+
+    /// Punctuation after a chip closes up to it: "claim [Source]." not "claim [Source] .".
+    static func closingUp(_ text: String) -> String {
+        let rest = text.drop(while: { $0 == " " || $0 == "\u{00A0}" })
+        guard rest.count < text.count, let first = rest.first, ".,;:!?)".contains(first) else { return text }
+        return String(rest)
+    }
+
+    /// Between the name's capsule and the count's.
+    static let gap: CGFloat = 3
+
+    /// The citation as a text attachment, centered on the line's capitals: the source's name in a capsule and,
+    /// when the claim cites more sources, their count in a second capsule beside it ("Lenovo" "+8").
+    /// `label` is the chip's own font: the text's face at its plain weight (never bold, also in a heading or in bold
+    /// text) at `labelSize` (13 pt in 15 pt text), in the text's own color, so a source reads as a quiet note beside the claim.
+    static func attachment(_ name: String, more: Int = 0, size: CGFloat, font: PlatformFont,
+                           label labelFont: PlatformFont) -> NSAttributedString {
+        let height = height(in: size)
+        let inset = inset(in: size)
+        let titles = more > 0 ? [name, "+\(more)"] : [name]
+        let sizes = titles.map { ($0 as NSString).size(withAttributes: [.font: labelFont]) }
+        var x: CGFloat = 0
+        let rects = sizes.map { textSize -> CGRect in
+            defer { x += ceil(textSize.width) + inset * 2 + gap }
+            return CGRect(x: x, y: 0, width: ceil(textSize.width) + inset * 2, height: height)
+        }
+        let total = CGSize(width: x - gap, height: height)
+        let attachment = PillAttachment()
+        attachment.pills = rects
+        let drawAll = { [unowned attachment] (fill: PlatformColorType, text: PlatformColorType) in
+            for (index, rect) in rects.enumerated() {
+                let hovered = attachment.hovered == index || PillAttachment.hoverAll
+                draw(titles[index], font: labelFont, textSize: sizes[index], rect: rect, fill: fill,
+                     over: hovered ? text.withAlphaComponent(0.09) : nil, text: text)
+            }
+        }
         // A theme's pill is drawn in its colors; the text is styled again when the theme changes.
         let theme = ThemeStore.shared.theme
         #if os(macOS)
         // Drawn when shown, so the colors follow light and dark mode.
         attachment.image = NSImage(size: total, flipped: false) { _ in
-            draw(title, font: labelFont, textSize: textSize, pill: pill,
-                 fill: theme.map { NSColor($0.text).withAlphaComponent(0.12) } ?? .secondarySystemFill,
-                 text: theme.map { NSColor($0.secondaryText) } ?? .secondaryLabelColor)
+            drawAll(theme.map { NSColor($0.text).withAlphaComponent(0.18) } ?? platformFill,
+                    theme.map { NSColor($0.text) } ?? NSColor(named: "TextPrimary") ?? .labelColor)
             return true
         }
+        // Drawn again on hover, not from a kept copy.
+        attachment.image?.cacheMode = .never
         #else
         let format = UIGraphicsImageRendererFormat()
         let renderer = UIGraphicsImageRenderer(size: total, format: format)
@@ -77,9 +154,8 @@ enum CitationPill {
             let traits = UITraitCollection(userInterfaceStyle: style)
             return renderer.image { _ in
                 traits.performAsCurrent {
-                    draw(title, font: labelFont, textSize: textSize, pill: pill,
-                         fill: theme.map { UIColor($0.text).withAlphaComponent(0.12) } ?? .secondarySystemFill,
-                         text: theme.map { UIColor($0.secondaryText) } ?? .secondaryLabel)
+                    drawAll(theme.map { UIColor($0.text).withAlphaComponent(0.18) } ?? platformFill,
+                            theme.map { UIColor($0.text) } ?? UIColor(named: "TextPrimary") ?? .label)
                 }
             }
         }
@@ -91,17 +167,28 @@ enum CitationPill {
         return NSAttributedString(attachment: attachment)
     }
 
-    private static func draw(_ title: String, font: PlatformFont, textSize: CGSize, pill: CGSize,
-                             fill: PlatformColorType, text: PlatformColorType) {
-        let rect = CGRect(x: leadingGap, y: 0, width: pill.width, height: pill.height)
-        fill.setFill()
-        let radius = pill.height * 0.42
-        #if os(macOS)
-        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-        #else
-        UIBezierPath(roundedRect: rect, cornerRadius: radius).fill()
-        #endif
+    private static func draw(_ title: String, font: PlatformFont, textSize: CGSize, rect: CGRect,
+                             fill: PlatformColorType, over hover: PlatformColorType? = nil, text: PlatformColorType) {
+        let radius = rect.height / 2
+        // The pill, and on hover the hover gray (the text's color at 9%, as Palette.hover) over the same shape.
+        for color in [fill, hover].compactMap({ $0 }) {
+            color.setFill()
+            #if os(macOS)
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            #else
+            UIBezierPath(roundedRect: rect, cornerRadius: radius).fill()
+            #endif
+        }
         let origin = CGPoint(x: rect.minX + (rect.width - textSize.width) / 2, y: (rect.height - textSize.height) / 2)
         (title as NSString).draw(at: origin, withAttributes: [.font: font, .foregroundColor: text])
     }
+}
+
+/// The picture of one citation: its pills' frames within it, left to right, so the text can say which one the pointer is on.
+final class PillAttachment: NSTextAttachment {
+    var pills: [CGRect] = []
+    /// The pill the pointer is on, drawn in the hover gray (on the Mac).
+    var hovered: Int?
+    /// For pictures in tests: every pill drawn as if the pointer were on it.
+    nonisolated(unsafe) static var hoverAll = false
 }

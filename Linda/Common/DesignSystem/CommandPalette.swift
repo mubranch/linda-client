@@ -1,6 +1,6 @@
 import SwiftUI
 
-// The floating palette Search (⌘K) is drawn in, shared with the panels laid out like it (the skill and
+// The floating palette (first made for Search, which is now the system's Spotlight), shared by the panels laid out in it (the skill and
 // prompt editors): a dimmed window, a material card near the top with a hairline edge and a deep shadow,
 // a close button, small section labels and a footer of key hints.
 
@@ -8,9 +8,9 @@ extension View {
     /// The palette's card: material over the canvas, 18 pt corners, a hairline edge and a deep shadow.
     func commandPaletteCard() -> some View {
         self
-            .background(Palette.panel, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .background(Palette.canvas.opacity(0.6), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Palette.hairline))
+            .background(Palette.panel, in: RoundedRectangle(cornerRadius: Radius.sheet, style: .continuous))
+            .background(Palette.canvas.opacity(0.6), in: RoundedRectangle(cornerRadius: Radius.sheet, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.sheet, style: .continuous).strokeBorder(Palette.hairline))
             .shadow(color: .black.opacity(0.35), radius: 30, y: 12)
     }
 }
@@ -86,9 +86,9 @@ struct KeyHint: View {
         HStack(spacing: 6) {
             Text(label).font(look.captionFont).foregroundStyle(Palette.secondaryText)
             ForEach(keys, id: \.self) { key in
-                Text(key).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.secondaryText)
+                Text(key).textRole(.small).foregroundStyle(Palette.secondaryText)
                     .padding(.horizontal, 5).frame(minWidth: 20, minHeight: 20)
-                    .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Palette.composerBorder))
+                    .overlay(RoundedRectangle(cornerRadius: Radius.small, style: .continuous).strokeBorder(Palette.composerBorder))
             }
         }
     }

@@ -88,8 +88,8 @@ struct PanelChrome<Content: View>: View {
             .frame(minWidth: width ?? 220, maxWidth: width ?? 340)
             .frame(maxHeight: 480)
             .fixedSize(horizontal: width == nil, vertical: true)
-            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
+            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.hairline))
             .shadow(color: .black.opacity(0.14), radius: 14, y: 5)
     }
 }
@@ -271,6 +271,42 @@ struct PanelMenu<Content: View, Label: View>: View {
     }
 }
 
+/// A button that opens a menu: the system's own menu on the Mac (`native`), Linda's panel menu elsewhere (`panel`).
+struct SystemMenu<Native: View, Panel: View, Label: View>: View {
+    var edge: PanelEdge = .below
+    var width: CGFloat? = nil
+    var debugName: String? = nil
+    @ViewBuilder var native: () -> Native
+    @ViewBuilder var panel: () -> Panel
+    @ViewBuilder var label: () -> Label
+
+    var body: some View {
+        #if os(macOS)
+        Menu { native().labelStyle(.titleAndIcon) } label: { label() }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+        #else
+        PanelMenu(edge: edge, width: width, debugName: debugName, content: panel, label: label)
+        #endif
+    }
+}
+
+/// A system menu item with a checkmark while `on`, a symbol and a gray second line.
+struct MenuCheck: View {
+    let title: String
+    var systemImage: String? = nil
+    var detail: String? = nil
+    let on: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { on }, set: { _ in action() })) {
+            if let systemImage { Label(title, systemImage: systemImage) } else { Text(title) }
+            if let detail { Text(detail) }
+        }
+    }
+}
+
 // MARK: - Rows
 
 /// Panel rows: icon, title, hover fill; destructive rows are red. Tapping runs the action and closes.
@@ -294,7 +330,7 @@ struct PanelRowButtonStyle: PrimitiveButtonStyle {
             .foregroundStyle(configuration.role == .destructive ? Color.red : Palette.text)
             .padding(.horizontal, 10).padding(.vertical, 7)
             .frame(minHeight: 32)
-            .background(hovering && isEnabled ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(hovering && isEnabled ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture {
@@ -362,13 +398,13 @@ struct PanelToggleRow<Icon: View>: View {
                 }
                 .buttonStyle(IconButtonStyle())
                 .opacity(hovering ? 1 : 0.55)
-                .tip("Your settings for \(title)")
+                .tip("Change your settings for \(title)")
                 .accessibilityLabel("Settings for \(title)")
             }
             Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small)
         }
         .padding(.horizontal, 10).padding(.vertical, 7)
-        .background(hovering && enabled ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .background(hovering && enabled ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture { if enabled { isOn.toggle() } }
         .onHover { hovering = $0 }
@@ -448,7 +484,7 @@ struct PanelSubmenu<Content: View>: View {
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
             .frame(minHeight: 32)
-            .background(hovering && isEnabled ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(hovering && isEnabled ? Palette.hover : .clear, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
             .onTapGesture { if isEnabled { withAnimation(.easeOut(duration: 0.12)) { open.toggle() } } }
@@ -480,7 +516,7 @@ struct PanelChoices<Value: Hashable>: View {
                         Text(option.label)
                         Spacer(minLength: 16)
                         if option.value == selection {
-                            Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(.tint)
+                            Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(Palette.primaryStyle)
                         }
                     }
                 }
@@ -495,31 +531,6 @@ struct PanelChoices<Value: Hashable>: View {
 }
 
 // MARK: - Picker
-
-/// A dropdown: a soft gray button showing the choice, opening a panel with checkmarks.
-struct PanelPicker<Value: Hashable>: View {
-    @Environment(Look.self) private var look
-    @Binding var selection: Value
-    let options: [(label: String, value: Value)]
-    var edge: PanelEdge = .below
-    var width: CGFloat? = nil
-
-    private var current: String { options.first { $0.value == selection }?.label ?? "Choose" }
-
-    var body: some View {
-        PanelMenu(edge: edge, width: width) {
-            PanelChoices(title: "", selection: $selection, options: options)
-        } label: {
-            HStack(spacing: 6) {
-                Text(current).lineLimit(1)
-                Image(systemName: "chevron.up.chevron.down").font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(Palette.secondaryText)
-            }
-        }
-        .buttonStyle(SoftFieldButtonStyle())
-        .fixedSize()
-    }
-}
 
 /// The soft gray rounded control used for dropdowns in forms.
 struct SoftFieldButtonStyle: ButtonStyle {
@@ -537,7 +548,7 @@ struct SoftFieldButtonStyle: ButtonStyle {
                 .foregroundStyle(Palette.text)
                 .padding(.horizontal, 11).frame(height: 30)
                 .background(hovering || configuration.isPressed ? PageMetrics.cardHover : PageMetrics.cardFill,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
         }
@@ -552,8 +563,8 @@ struct SoftTextFieldStyle: TextFieldStyle {
             .textFieldStyle(.plain)
             .font(look.uiFont)
             .padding(.horizontal, 11).padding(.vertical, 7)
-            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.composerBorder))
+            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.composerBorder))
             .focusEffectDisabled()
     }
 }

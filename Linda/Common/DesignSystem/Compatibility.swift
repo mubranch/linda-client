@@ -32,14 +32,37 @@ extension View {
         }
     }
 
-    /// A bar pinned to an edge with the scroll edge effect behind it; a plain inset before OS 26.
-    @ViewBuilder func edgeBar<Bar: View>(_ edge: VerticalEdge, @ViewBuilder content: () -> Bar) -> some View {
-        if #available(macOS 26, iOS 26, visionOS 26, *) {
-            safeAreaBar(edge: edge, content: content)
-        } else {
-            safeAreaInset(edge: edge, content: content)
-        }
+    /// The main window's toolbar has no bar of its own on the Mac: no background, no line under it and no
+    /// blur of the page scrolling behind it, so only its buttons float over the page (he asked for no bar).
+    /// A right-click menu whose items show their icons, as the menus opened from a button do: on the Mac a
+    /// context menu leaves them out unless it is asked for them (he said the context menus were missing them).
+    func iconContextMenu<Items: View>(@ViewBuilder _ items: @escaping () -> Items) -> some View {
+        contextMenu { items().labelStyle(.titleAndIcon) }
     }
+
+    /// Runs `action` when the pointer is pressed anywhere inside the view, on text, a button or empty room alike.
+    /// It only watches: the click still does its own work (he asked for a click in a pane, not just in its
+    /// field, to make it the one in use).
+    @ViewBuilder func onClickInside(_ action: @escaping () -> Void) -> some View {
+        #if os(macOS)
+        background(ClickWatcher(action: action))
+        #else
+        self
+        #endif
+    }
+
+    @ViewBuilder func bareWindowToolbar() -> some View {
+        #if os(macOS)
+        if #available(macOS 26, *) {
+            toolbarBackgroundVisibility(.hidden, for: .windowToolbar).scrollEdgeEffectHidden(true, for: .top)
+        } else {
+            toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        }
+        #else
+        self
+        #endif
+    }
+
 }
 
 /// A web page at a URL: SwiftUI's WebView on OS 26, a WKWebView before it.
@@ -77,3 +100,34 @@ private struct LegacyWebView: PlatformViewRepresentable {
     func updateUIView(_ view: WKWebView, context: Context) { update(view, context) }
     #endif
 }
+
+#if os(macOS)
+/// Watches the app's mouse-down events and reports the ones that land inside its own frame.
+private struct ClickWatcher: NSViewRepresentable {
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> WatcherView { WatcherView() }
+    func updateNSView(_ view: WatcherView, context: Context) { view.action = action }
+
+    final class WatcherView: NSView {
+        var action: () -> Void = {}
+        private var monitor: Any?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+            guard window != nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
+                if let self, event.window === self.window,
+                   self.bounds.contains(self.convert(event.locationInWindow, from: nil)) {
+                    self.action()
+                }
+                return event
+            }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        deinit { if let monitor { NSEvent.removeMonitor(monitor) } }
+    }
+}
+#endif

@@ -4,10 +4,11 @@ import SwiftUI
 @Observable
 final class Look {
     enum FontStyle: String, CaseIterable, Identifiable {
-        case serif, sans, rounded, mono
+        case legible, serif, sans, rounded, mono
         var id: String { rawValue }
         var title: String {
             switch self {
+            case .legible: "Atkinson Hyperlegible Next"
             case .serif: "Serif"
             case .sans: "Sans Serif"
             case .rounded: "Rounded"
@@ -17,7 +18,7 @@ final class Look {
         var design: Font.Design {
             switch self {
             case .serif: .serif
-            case .sans: .default
+            case .sans, .legible: .default
             case .rounded: .rounded
             case .mono: .monospaced
             }
@@ -45,7 +46,8 @@ final class Look {
         var messageSpacing: CGFloat {
             switch self {
             case .compact: 20
-            case .comfortable: 30
+            // Room for a message's row of buttons (28 pt) with 3 pt over and under it.
+            case .comfortable: 34
             case .spacious: 42
             }
         }
@@ -71,19 +73,35 @@ final class Look {
         let hex: String
     }
 
-    /// "" means the built-in accent.
+    /// The tint colors Settings offers, the system's own accent colors. "" (Multicolor) is the built-in accent.
     static let swatches: [Swatch] = [
-        Swatch(id: "", name: "Slate", hex: ""),
-        Swatch(id: "clay", name: "Clay", hex: "#C2643F"),
-        Swatch(id: "sage", name: "Sage", hex: "#5E8A6B"),
-        Swatch(id: "ocean", name: "Ocean", hex: "#2F7FB8"),
-        Swatch(id: "plum", name: "Plum", hex: "#8A4F86"),
-        Swatch(id: "rose", name: "Rose", hex: "#C24D6A"),
-        Swatch(id: "amber", name: "Amber", hex: "#C08A1E"),
-        Swatch(id: "graphite", name: "Graphite", hex: "#5C5C60"),
+        Swatch(id: "", name: "Multicolor", hex: ""),
+        Swatch(id: "blue", name: "Blue", hex: "#007AFF"),
+        Swatch(id: "purple", name: "Purple", hex: "#A550A7"),
+        Swatch(id: "pink", name: "Pink", hex: "#F74F9E"),
+        Swatch(id: "red", name: "Red", hex: "#FF5257"),
+        Swatch(id: "orange", name: "Orange", hex: "#F7821B"),
+        Swatch(id: "yellow", name: "Yellow", hex: "#FFC600"),
+        Swatch(id: "green", name: "Green", hex: "#62BA46"),
+        Swatch(id: "graphite", name: "Graphite", hex: "#8C8C8C"),
     ]
 
+    /// Gray, for what stays neutral whatever the accent: the sidebar and its rows' actions. Every other control
+    /// takes the accent through `controlTint()` (he first kept the accent to the send button and his own
+    /// messages, then asked for all components to tint with the system accent).
+    static let neutralTint = Color.gray
+    /// What is drawn on the accent: the send button's arrow.
+    var onAccent: Color { theme?.onAccent ?? .white }
+
     var accentHex: String { didSet { save(accentHex, "look.accent") } }
+
+    /// An earlier build asked the system for its Graphite accent under this key; the gray is now the app's
+    /// own accent color in the asset catalog (SystemAccent), which the key would override.
+    static func dropSystemAccentOverride() {
+        #if os(macOS)
+        UserDefaults.standard.removeObject(forKey: "AppleAccentColor")
+        #endif
+    }
     /// The color theme's id (`AppTheme.all`); "" is the system look. A theme sets the accent and light or dark itself.
     var themeID: String {
         didSet {
@@ -104,6 +122,7 @@ final class Look {
     var expandDetails: Bool { didSet { save(expandDetails, "look.expandDetails") } }
 
     init() {
+        LegibleFont.register()
         let d = UserDefaults.standard
         // v2 defaults match the reference look; drop settings saved under the old defaults.
         if d.integer(forKey: "look.version") < 3 {
@@ -117,11 +136,23 @@ final class Look {
             d.removeObject(forKey: "look.headingFont")
             d.set(4, forKey: "look.version")
         }
+        // v5: replies default to Atkinson Hyperlegible Next. A sans serif saved before was the old default.
+        if d.integer(forKey: "look.version") < 5 {
+            if d.string(forKey: "look.replyFont") == FontStyle.sans.rawValue { d.removeObject(forKey: "look.replyFont") }
+            d.set(5, forKey: "look.version")
+        }
+        // v6: Linda's text is the system font (SF Pro, SF Mono for code), his choice on 2026-12-24. Atkinson saved
+        // before was the old default; it stays a choice in Settings.
+        if d.integer(forKey: "look.version") < 6 {
+            if d.string(forKey: "look.replyFont") == FontStyle.legible.rawValue { d.removeObject(forKey: "look.replyFont") }
+            d.set(6, forKey: "look.version")
+        }
         accentHex = d.string(forKey: "look.accent") ?? ""
-        let savedTheme = d.string(forKey: "look.theme") ?? ""
-        themeID = savedTheme
-        // The saved theme, which is the one already in use unless this is the app's first look.
-        ThemeStore.shared.set(AppTheme.named(savedTheme))
+        Self.dropSystemAccentOverride()
+        // Settings no longer offers color themes (only Light, Dark or Auto), so a theme saved by an older
+        // build is not applied: there would be no way to turn it off. The saved value is left as it is.
+        themeID = ""
+        ThemeStore.shared.set(nil)
         replyFont = FontStyle(rawValue: d.string(forKey: "look.replyFont") ?? "") ?? .sans
         headingFont = FontStyle(rawValue: d.string(forKey: "look.headingFont") ?? "") ?? .sans
         textScale = d.object(forKey: "look.textScale") as? Double ?? 1
@@ -131,6 +162,9 @@ final class Look {
         showGreetingIcon = d.object(forKey: "look.greetingIcon") as? Bool ?? true
         collapseSteps = d.object(forKey: "look.collapseSteps") as? Bool ?? true
         expandDetails = d.object(forKey: "look.expandDetails") as? Bool ?? false
+        #if os(macOS)
+        followMacAccent()
+        #endif
     }
 
     func reset() {
@@ -150,11 +184,12 @@ final class Look {
     /// A named typeface (such as "Charter") in place of the reply font, for a transient look like the reader's.
     var family: String?
 
+    /// Replies in Atkinson Hyperlegible Next drop to ExtraLight (200) on a dark page, where light strokes on black look
+    /// heavier than they are; Light (300) in light mode and with Bold Text or Increase Contrast. Set by `ReplyWeight`.
+    var lightReplies = false
+
     /// False for a look made for one view, such as the reader's larger type, so changing it saves nothing.
     private var persists = true
-
-    /// Headings in chat are the body size and differ only by weight; the reader sets this for article-style larger headings.
-    var sizedHeadings = false
 
     /// A copy of this look whose changes stay in memory.
     func transient() -> Look {
@@ -168,6 +203,7 @@ final class Look {
         copy.width = width
         copy.density = density
         copy.family = family
+        copy.lightReplies = lightReplies
         return copy
     }
 
@@ -181,15 +217,70 @@ final class Look {
     /// The theme this look draws with; nil is the system look.
     var theme: AppTheme? { AppTheme.named(themeID) }
     /// A theme's own accent; otherwise the chosen swatch, or the built-in accent.
-    var accent: Color { theme?.accent ?? Color(hex: accentHex) ?? Color("AccentColor") }
-    /// Background for your messages and code: the theme's or the default bubble color, or a wash of a custom accent.
-    var tint: Color {
-        if let theme { return theme.userBubble }
-        return Color(hex: accentHex).map { $0.opacity(0.14) } ?? Palette.userBubble
+    var accent: Color {
+        if let theme { return theme.accent }
+        #if os(macOS)
+        // A color picked in the Mac's Appearance settings wins: the send button and your messages follow it,
+        // as the sidebar's selection does (he asked for Linda to take on the system accent). On Multicolor,
+        // where each app supplies its own, it is Linda's.
+        _ = accentPulse
+        if macPickedAccent { return Color(nsColor: .controlAccentColor) }
+        #endif
+        // A color saved by an older build, which offered a choice, is not applied.
+        return Color("AccentColor")
     }
 
     #if os(macOS)
-    private static let baseSize: CGFloat = 14.5
+    /// Whether the Mac's accent is a picked color, not Multicolor: the system keeps the pick under this key.
+    /// Kept as a value that views watch, so a change in the Mac's settings shows at once in open chats.
+    private(set) var macPickedAccent = false
+    private var accentPulse = 0
+
+    private func followMacAccent() {
+        readMacAccent()
+        let changed: (Notification) -> Void = { [weak self] _ in
+            // The setting can land a moment after the notice.
+            for delay in [0.0, 0.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self?.readMacAccent() }
+            }
+        }
+        NotificationCenter.default.addObserver(forName: NSColor.systemColorsDidChangeNotification,
+                                               object: nil, queue: .main, using: changed)
+        DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("AppleColorPreferencesChangedNotification"), object: nil, queue: .main, using: changed)
+    }
+
+    private func readMacAccent() {
+        macPickedAccent = UserDefaults.standard.object(forKey: "AppleAccentColor") != nil
+        accentPulse &+= 1   // one picked color to another: the value above stays true, the color changed
+    }
+    #endif
+    /// Background for your messages and code: the theme's or the default bubble color, or a wash of a custom accent.
+    var tint: Color {
+        if let theme { return theme.userBubble }
+        #if os(macOS)
+        _ = accentPulse
+        if macPickedAccent { return accent.opacity(0.18) }
+        #endif
+        // Linda's own: a dark muted variation of system blue, pale in light mode (he sent the shade he wants).
+        return Color("UserBubble")
+    }
+
+    /// The sent message's fill under the pointer: a step lighter.
+    var tintHover: Color {
+        if let theme { return theme.userBubble }
+        #if os(macOS)
+        _ = accentPulse
+        if macPickedAccent { return accent.opacity(0.27) }
+        #endif
+        return Color("UserBubbleHover")
+    }
+
+    #if os(macOS)
+    /// The text: 15 pt on the Mac, with small text and titles two points under it (13), and code a point under
+    /// each (14 and 12). The sidebar is a point under all of it (`sidebarStepDown`): he asked for every size one
+    /// point down on 2026-12-24, then for the chat back up a point with the sidebar left as it was.
+    private static let baseSize: CGFloat = 15
     #else
     private static let baseSize: CGFloat = 16
     #endif
@@ -197,41 +288,123 @@ final class Look {
     /// Text column width (reference: ~792 pt), and the composer, which is 21.5 pt wider on each side (measured).
     var columnWidth: CGFloat { width.points }
     var composerWidth: CGFloat { width.points + 43 }
+    /// The least room beside the text column: 40 pt in a narrow pane, growing to 148 pt in a wide one
+    /// (from 720 pt to 936 pt of pane), so a wide window reads as a page with generous margins.
+    static func columnMargin(_ pane: CGFloat) -> CGFloat { min(148, max(40, (pane - 640) / 2)) }
     /// The new-chat composer and its Recents list are narrower than the in-chat bar: measured
     /// 656 pt (1312 px at 2x) in a 1160 pt window, a fixed cap that doesn't follow the column-width setting.
     static let newChatComposerWidth: CGFloat = 656
 
-    var bodySize: CGFloat { Self.baseSize * textScale }
-    /// Reference line height is ~1.48× the body size (21 pt at 14 pt); density nudges it.
-    var lineHeight: CGFloat { (bodySize * 1.48 + density.lineSpacing - 1).rounded() }
-    var readingFont: Font { Self.font(bodySize, weight: Self.textWeight, design: replyFont.design, family: family) }
-    var plainFont: Font { Self.font(bodySize, weight: Self.textWeight) }
-    var codeFont: Font { .system(size: (bodySize * 0.9).rounded(), design: .monospaced) }
+    /// Whether replies are set in the bundled Atkinson Hyperlegible Next.
+    private var isLegible: Bool { replyFont == .legible && family == nil }
+    /// The named typeface replies use, if not a system one.
+    var replyFamily: String? { family ?? (replyFont == .legible ? LegibleFont.family : nil) }
+    /// Replies' text and bold weights. Bold stays the same step above the text, so on a dark page, where the text
+    /// is ExtraLight, bold is Regular (in light mode Light and Medium): a heavy bold beside light text reads as shouting in a reply that bolds a lot.
+    var replyWeight: CGFloat { isLegible ? (lightReplies ? 200 : 300) : Self.textWeight }
+    var replyStrongWeight: CGFloat { isLegible ? (lightReplies ? 400 : 500) : Self.strongWeight }
+    /// A heading's weight. A heading is the text's size, so its weight (over bold's) and the room above it are what
+    /// make it a heading.
+    var replyHeadingWeight: CGFloat { Self.headingWeight }
+
+    /// The size of reply text: 15 pt in Atkinson Hyperlegible Next, else the base size.
+    var bodySize: CGFloat { (isLegible ? Self.legibleSize : Self.baseSize) * textScale }
+    /// Atkinson Hyperlegible Next is 15 pt everywhere it is the text: replies, what the person types and sends,
+    /// and sidebar rows, all at one weight, so the chat and the sidebar read as the same text.
+    static let legibleSize: CGFloat = 15
+    /// The app's own text (sidebar rows, labels, what the person types and sends) follows the reply font while
+    /// that is Atkinson Hyperlegible Next; with another reply font it stays the system's. A transient look's
+    /// named typeface (the reader's) changes replies only.
+    private var legibleUI: Bool { replyFont == .legible }
+    var uiFamily: String? { legibleUI ? LegibleFont.family : nil }
+    var uiWeight: CGFloat { legibleUI ? (lightReplies ? 200 : 300) : Self.textWeight }
+    var uiStrongWeight: CGFloat { legibleUI ? (lightReplies ? 400 : 500) : Self.strongWeight }
+    private var uiSize: CGFloat { legibleUI ? Self.legibleSize : Self.baseSize }
+    /// The size of what the person types and sends.
+    var fieldSize: CGFloat { uiSize * textScale }
+    /// 1.5× the size for Atkinson Hyperlegible Next; elsewhere ~1.48× the size (21 pt at 14 pt). Density nudges it.
+    var lineHeight: CGFloat { isLegible ? (bodySize * 1.5 + density.lineSpacing - 1).rounded() : Self.halves(bodySize * 1.48 + density.lineSpacing - 1 + Self.systemLineRoom) }
+    /// Extra room per line for the system's typeface, which sets tighter than Atkinson Hyperlegible Next at one
+    /// size: 15 pt text is 23.5 pt a line, up from 22 (a trial he said yes to, 2026-12-24; 0 puts it back).
+    static let systemLineRoom: CGFloat = 1.3
+    private static func halves(_ value: CGFloat) -> CGFloat { (value * 2).rounded() / 2 }
+    /// The line height of the person's own messages.
+    var fieldLineHeight: CGFloat { legibleUI ? (fieldSize * 1.5 + density.lineSpacing - 1).rounded() : Self.halves(fieldSize * 1.48 + density.lineSpacing - 1 + Self.systemLineRoom) }
+    var readingFont: Font { Self.font(bodySize, weight: replyWeight, design: replyFont.design, family: replyFamily) }
+    var plainFont: Font { Self.font(fieldSize, weight: uiWeight, family: uiFamily) }
+    /// Code is the text's size and weight in the text's family: Atkinson Hyperlegible Mono beside Atkinson
+    /// Hyperlegible Next, the system's monospaced face beside the system's (his rule, 2026-12-24).
+    var codeFont: Font { Font(platformCodeFont(bodySize)) }
+    /// Small code and code labels (a block's language, a command's output): the small text's size.
+    var smallCodeFont: Font { Font(platformCodeFont(asideSize)) }
+    #if os(macOS)
+    static let systemMonoStepDown: CGFloat = 1
+    #else
+    static let systemMonoStepDown: CGFloat = 0
+    #endif
+    func platformCodeFont(_ size: CGFloat, weight: CGFloat? = nil, italic: Bool = false) -> PlatformFont {
+        let weight = weight ?? replyWeight
+        if legibleUI, family == nil, let mono = LegibleFont.mono(size, weight: weight, italic: italic) { return mono }
+        // SF Mono reads larger than SF Pro at one size, so on the Mac it is set a point under the text it sits
+        // with: 14 beside 15, 12 beside 13 (he asked for it one down, 2026-12-24).
+        return .monospacedSystemFont(ofSize: size - Self.systemMonoStepDown, weight: weight >= 580 ? .semibold : weight >= 450 ? .medium : weight < 350 ? .light : .regular)
+    }
 
     // MARK: Type ramp (measured from the reference desktop app)
     // greeting 40 serif · h1 18 · h2 16 · h3 14 medium · body = sidebar rows 14 (21 pt line) · labels 13 · section/caption 12
 
     /// Sidebar rows and the toolbar title: the same size and weight as chat text, as in the reference app.
-    var uiFont: Font { Self.font(Self.baseSize, weight: Self.textWeight) }
+    var uiFont: Font { Self.font(uiSize, weight: uiWeight, family: uiFamily) }
+    /// Text in Linda's Settings window: 13 pt on the Mac, as in the system's own Settings (he picked that); the
+    /// text's size elsewhere.
+    var settingsFont: Font {
+        #if os(macOS)
+        // Not part of the ramp: it stays at the system's 13 pt when the text's sizes change.
+        Self.font(13 * textScale, weight: uiWeight, family: uiFamily)
+        #else
+        uiFont
+        #endif
+    }
+    /// Linda's own text has three styles and no more (his rule, 2026-12-24): the text (15 pt, `uiFont`), small text
+    /// two points under it (13 pt, `labelFont` and `captionFont`), and titles and labels, which are the small
+    /// text one weight (100) heavier (`titleFont`): section labels, page and sheet titles. Nothing is larger than
+    /// the text. Replies keep their own bold, headings and code at the text's size.
+    var titleWeight: CGFloat { uiWeight + 100 }
+    var titleFont: Font { Self.font(asideSize, weight: titleWeight, family: uiFamily) }
     /// Sidebar rows: a point larger than body text (measured: "Search" is 7% wider in the reference).
-    var sidebarFont: Font { Self.font(Self.baseSize + 1, weight: Self.textWeight) }
+    var sidebarFont: Font { Self.font(uiSize - Self.sidebarStepDown, weight: uiWeight, family: uiFamily) }
+    /// The sidebar's section headers ("Pinned", "Recents") and its small text: the sidebar's own small size.
+    var sidebarSectionFont: Font { Self.font(uiSize - 2 - Self.sidebarStepDown, weight: titleWeight, family: uiFamily) }
+    var sidebarCaptionFont: Font { Self.font(uiSize - 2 - Self.sidebarStepDown, weight: uiWeight, family: uiFamily) }
+    /// The sidebar's text is a point under the chat's on the Mac: 14 and 12 beside 15 and 13.
+    #if os(macOS)
+    static let sidebarStepDown: CGFloat = 1
+    #else
+    static let sidebarStepDown: CGFloat = 0
+    #endif
     static var baseUISize: CGFloat { baseSize }
-    /// Model picker, attachment chips, inline labels.
-    var labelFont: Font { Self.font(scaled(13), weight: Self.textWeight) }  // model picker, chips
+    /// What in a chat is not a reply's or a message's body (thinking, steps, the time under a reply, follow-ups,
+    /// labels): two points under the text (13 under 15), in the secondary color (his rule, 2026-12-23).
+    var asideSize: CGFloat { fieldSize - 2 }
+    /// Model picker, attachment chips, inline labels: the text's size in Atkinson Hyperlegible Next, where all of a
+    /// chat is one size; 13 pt otherwise.
+    var labelFont: Font { Self.font(asideSize, weight: uiWeight, family: uiFamily) }
     /// Sidebar section headers ("Pinned", "Recents").
-    var sectionFont: Font { Self.font(scaled(12), weight: Self.textWeight) }
-    /// Model name under replies, sources, timestamps.
-    var captionFont: Font { Self.font(scaled(12), weight: Self.textWeight) }
+    var sectionFont: Font { titleFont }
+    /// Model name under replies, sources, timestamps: the text's size in Atkinson Hyperlegible Next, else 12 pt.
+    var captionFont: Font { labelFont }
     /// Icon glyphs in the composer and message action rows.
     var iconFont: Font { .system(size: scaled(15), weight: .light) }
     /// Icon glyphs in the row under a message (copy, read aloud, rating, edit, retry, more): about the size of
     /// the caption beside them. Their buttons keep IconButtonStyle's 28-point target.
-    var messageActionFont: Font { .system(size: scaled(10), weight: .light) }
+    var messageActionFont: Font { .system(size: scaled(11), weight: .regular) }
 
     // Weights measured against the reference app, whose web text renders lighter than native text:
     // its body matches SF at weight 330 (ink per column 7.15 vs 7.12 at 330, 7.83 at regular 400).
-    static let textWeight: CGFloat = 330
-    static let strongWeight: CGFloat = 540
+    /// The system font's text is 300 on light and dark pages alike (200, Atkinson's dark weight, is too thin in
+    /// SF), bold 500, titles and labels 400.
+    static let textWeight: CGFloat = 300
+    static let strongWeight: CGFloat = 500
     static let headingWeight: CGFloat = 600
 
     /// San Francisco at an exact variable weight (100–900); other designs fall back to the nearest named weight.
@@ -257,6 +430,7 @@ final class Look {
 
     /// A face of an installed family, bold from weight 500; nil when the family isn't installed.
     static func familyFont(_ family: String, size: CGFloat, weight: CGFloat, italic: Bool = false) -> PlatformFont? {
+        if family == LegibleFont.family { return LegibleFont.font(size, weight: weight, italic: italic) }
         #if os(macOS)
         var traits: NSFontDescriptor.SymbolicTraits = []
         if weight >= 450 { traits.insert(.bold) }
@@ -282,21 +456,149 @@ final class Look {
         #endif
     }
 
-    /// Headings inside replies follow the reply font; the greeting uses `display`.
-    /// In chat every heading is the body size, so only weight sets it apart.
-    func headingSize(_ level: Int) -> CGFloat {
-        guard sizedHeadings else { return bodySize }
-        return bodySize * (level == 1 ? 18.0 / 14 : level == 2 ? 16.0 / 14 : 1.0)
-    }
+    /// Headings inside replies follow the reply font; the greeting uses `display`. Everything in a chat is one size
+    /// (his rule, 2026-12-23), so a heading of any level is the text's size and differs by weight and spacing alone.
+    func headingSize(_ level: Int) -> CGFloat { bodySize }
+
+    /// The space over a heading, in units of the space between paragraphs: a heading belongs to what follows it.
+    static func headingLead(_ level: Int) -> CGFloat { level <= 2 ? 2 : 1.67 }
 
     func heading(_ level: Int) -> Font {
-        Self.font(headingSize(level), weight: Self.headingWeight, design: replyFont.design, family: family)
+        Self.font(headingSize(level), weight: replyHeadingWeight, design: replyFont.design, family: replyFamily)
     }
 
-    var greetingFont: Font { display(40) }
 
     func display(_ size: CGFloat) -> Font {
         headingFont == .sans ? Self.font(size, weight: 340) : .system(size: size, weight: .regular, design: headingFont.design)
+    }
+}
+
+/// Atkinson Hyperlegible Next, bundled with the app (SIL Open Font License 1.1, in Resources/Fonts): one variable
+/// file for the upright and one for the italic, weights 200–800.
+enum LegibleFont {
+    static let family = "Atkinson Hyperlegible Next"
+
+    private static let registered: Bool = {
+        let files = ["AtkinsonHyperlegibleNext", "AtkinsonHyperlegibleNext-Italic"]
+        let urls = files.compactMap { Bundle.main.url(forResource: $0, withExtension: "ttf") }
+        // False when they are registered already, which is as good.
+        for url in urls { _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil) }
+        return urls.count == files.count
+    }()
+
+    /// Atkinson Hyperlegible Mono, the family's face for code (same license, same weights, the same letter
+    /// heights as the text's face at a size), bundled beside it.
+    private static let monoRegistered: Bool = {
+        let files = ["AtkinsonHyperlegibleMono", "AtkinsonHyperlegibleMono-Italic"]
+        let urls = files.compactMap { Bundle.main.url(forResource: $0, withExtension: "ttf") }
+        for url in urls { _ = CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil) }
+        return urls.count == files.count
+    }()
+
+    /// The code face at an exact weight; nil when the files are missing, so the caller falls back to the system's.
+    static func mono(_ size: CGFloat, weight: CGFloat, italic: Bool = false) -> PlatformFont? {
+        guard monoRegistered else { return nil }
+        // The variable file's default instance is its lightest; the weight is set on the axis.
+        return varied(PlatformFont(name: "AtkinsonHyperlegibleMono-ExtraLight" + (italic ? "Italic" : ""), size: size),
+                      size: size, weight: weight)
+    }
+
+    private static func varied(_ base: PlatformFont?, size: CGFloat, weight: CGFloat) -> PlatformFont? {
+        guard let base else { return nil }
+        #if os(macOS)
+        let descriptor = base.fontDescriptor.addingAttributes([
+            NSFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [0x77676874: weight]
+        ])
+        return NSFont(descriptor: descriptor, size: size) ?? base
+        #else
+        let descriptor = base.fontDescriptor.addingAttributes([
+            UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [0x77676874: weight]
+        ])
+        return UIFont(descriptor: descriptor, size: size)
+        #endif
+    }
+
+    static func register() { _ = registered; _ = monoRegistered }
+
+    /// The face at an exact weight; nil when the files are missing, so the caller falls back to the system font.
+    static func font(_ size: CGFloat, weight: CGFloat, italic: Bool = false) -> PlatformFont? {
+        guard registered else { return nil }
+        let name = "AtkinsonHyperlegibleNext-" + (italic ? "Italic" : "Regular")
+        guard let base = PlatformFont(name: name, size: size) else { return nil }
+        #if os(macOS)
+        let descriptor = base.fontDescriptor.addingAttributes([
+            NSFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [0x77676874: weight]
+        ])
+        return NSFont(descriptor: descriptor, size: size) ?? base
+        #else
+        let descriptor = base.fontDescriptor.addingAttributes([
+            UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [0x77676874: weight]
+        ])
+        return UIFont(descriptor: descriptor, size: size)
+        #endif
+    }
+}
+
+/// Keeps `Look.lightReplies` in step with the window's appearance and the person's accessibility settings.
+struct ReplyWeight: ViewModifier {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.legibilityWeight) private var legibility
+    let look: Look
+
+    func body(content: Content) -> some View {
+        content.onChange(of: scheme == .dark && contrast != .increased && legibility != .bold, initial: true) { _, light in
+            look.lightReplies = light
+        }
+    }
+}
+
+/// The corner radii, by the height of what they round. Something inside a rounded box takes the box's radius less
+/// the gap between them, and never under `small`. Floating controls are capsules; system menus, sheets and
+/// grouped forms keep Apple's own.
+enum Radius {
+    /// Up to 24 pt tall: tags, checkboxes, badges, thumbnails.
+    static let small: CGFloat = 6
+    /// 25 to 40 pt: buttons, fields, rows.
+    static let control: CGFloat = 8
+    /// Taller: cards, form groups, messages, code, menus.
+    static let card: CGFloat = 12
+    /// Sheets, popovers and palettes of the app's own.
+    static let sheet: CGFloat = 20
+}
+
+/// The one card of a chat: approvals, questions, forms, the steps of a reply and sub-agents
+/// are all drawn in it, so they share corners, an outline and their insets, and each spans the chat's column:
+/// from the reply text's left edge to the right edge of the person's messages.
+enum ChatCard {
+    /// Between the card's edge and its text, left and right.
+    static let inset: CGFloat = 16
+}
+
+extension View {
+    /// The chat's card around this view: the page's own fill inside a hairline with the card's corners, no shadow.
+    func chatCard() -> some View {
+        frame(maxWidth: .infinity, alignment: .leading)
+            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.hairline))
+    }
+}
+
+/// A card's second action (Deny, Cancel, Decline, Previous): small gray text with the shared hover gray,
+/// beside the card's one solid button (`PrimaryPillStyle`).
+struct CardQuietButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { QuietBody(configuration: configuration) }
+
+    private struct QuietBody: View {
+        @Environment(Look.self) private var look
+        let configuration: Configuration
+
+        var body: some View {
+            HoverButtonStyle().makeBody(configuration: configuration)
+                .font(look.captionFont)
+                .foregroundStyle(Palette.secondaryText)
+        }
     }
 }
 
@@ -333,6 +635,7 @@ enum Palette {
 
     static var sidebar: Color { theme?.sidebar ?? Color("SidebarBackground") }
     static var selection: Color { theme?.selection ?? Color("SidebarSelection") }
+    /// The one gray behind any control under the pointer: buttons, rows, chips and cards alike.
     static var hover: Color { theme?.hover ?? Color.primary.opacity(0.09) }
     static var pressed: Color { theme?.pressed ?? Color.primary.opacity(0.14) }
     static var canvas: Color { theme?.canvas ?? Color("CanvasBackground") }
@@ -353,8 +656,6 @@ enum Palette {
     static var secondaryStyle: AnyShapeStyle { theme.map { AnyShapeStyle($0.secondaryText) } ?? AnyShapeStyle(.secondary) }
     static var tertiaryStyle: AnyShapeStyle { theme.map { AnyShapeStyle($0.secondaryText.opacity(0.75)) } ?? AnyShapeStyle(.tertiary) }
     static var separator: AnyShapeStyle { theme.map { AnyShapeStyle($0.text.opacity(0.16)) } ?? AnyShapeStyle(.separator) }
-    /// A small filled chip, such as a citation's.
-    static var chipFill: Color { theme.map { $0.text.opacity(0.12) } ?? Color(.secondarySystemFill) }
     /// A floating panel's background: a material, or the theme's surface.
     static var panel: AnyShapeStyle { theme.map { AnyShapeStyle($0.surface) } ?? AnyShapeStyle(.regularMaterial) }
     /// The window's background style, as in a symbol knocked out of a filled circle.
@@ -405,7 +706,7 @@ struct QuietButtonStyle: ButtonStyle {
                 .padding(.horizontal, 10)
                 .frame(height: 30)
                 .background(configuration.isPressed ? Palette.pressed : hovering ? Palette.hover : .clear,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .contentShape(Rectangle())
                 .onHover { hovering = isEnabled && $0 }
                 .animation(.easeOut(duration: 0.12), value: hovering)
@@ -415,26 +716,30 @@ struct QuietButtonStyle: ButtonStyle {
 
 struct IconButtonStyle: ButtonStyle {
     var isOn = false
+    /// The buttons under a message: a heavier glyph in a smaller button, so the row sits closer together
+    /// (he asked for bolder icons with less padding).
+    var compact = false
     func makeBody(configuration: Configuration) -> some View {
-        IconButtonBody(configuration: configuration, isOn: isOn)
+        IconButtonBody(configuration: configuration, isOn: isOn, compact: compact)
     }
 
     private struct IconButtonBody: View {
         let configuration: Configuration
         let isOn: Bool
+        let compact: Bool
         @Environment(\.isEnabled) private var isEnabled
         @State private var hovering = false
 
         var body: some View {
             configuration.label
                 .symbolRenderingMode(.monochrome)
-                .fontWeight(.light)
+                .fontWeight(compact ? .regular : .light)
                 .imageScale(.medium)
                 .foregroundStyle(isOn || hovering ? Palette.text : Palette.secondaryText)
                 .opacity(isEnabled ? 1 : 0.4)
-                .frame(minWidth: 28, minHeight: 28)
-                .padding(.horizontal, 2)
-                .background(fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(minWidth: compact ? 24 : 28, minHeight: compact ? 24 : 28)
+                .padding(.horizontal, compact ? 0 : 2)
+                .background(fill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .contentShape(Rectangle())
                 .onHover { hovering = isEnabled && $0 }
                 .animation(.easeOut(duration: 0.12), value: hovering)
@@ -450,7 +755,7 @@ struct IconButtonStyle: ButtonStyle {
 
 /// A soft rounded gray highlight while the pointer is over the view (macOS, iPad pointer).
 struct HoverHighlight: ViewModifier {
-    var cornerRadius: CGFloat = 8
+    var cornerRadius: CGFloat = Radius.control
     var padding: EdgeInsets = EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)
     @State private var hovering = false
 
@@ -466,33 +771,20 @@ struct HoverHighlight: ViewModifier {
 }
 
 extension View {
-    func hoverHighlight(cornerRadius: CGFloat = 8,
+    func hoverHighlight(cornerRadius: CGFloat = Radius.control,
                         padding: EdgeInsets = EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8)) -> some View {
         modifier(HoverHighlight(cornerRadius: cornerRadius, padding: padding))
     }
 }
 
 extension View {
-    /// The rounded "card" used for the composer.
-    func composerCard() -> some View {
-        self
-            .padding(.horizontal, 16)
-            .padding(.top, 14)
-            .padding(.bottom, 10)
-            // Border drawn behind the content, so panels opening from the composer sit on top of it.
-            .background {
-                RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Palette.composerFill)
-                    .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Palette.composerBorder))
-            }
-            .shadow(color: .black.opacity(0.035), radius: 6, y: 2)
-    }
 }
 
 /// A plain button that still shows it's clickable: a soft fill on hover, a stronger one while pressed.
 /// The fill reaches a little past the label, so it doesn't change the layout.
 struct HoverButtonStyle: ButtonStyle {
     var inset: CGFloat = 4
-    var cornerRadius: CGFloat = 7
+    var cornerRadius: CGFloat = Radius.small
     func makeBody(configuration: Configuration) -> some View {
         HoverBody(configuration: configuration, inset: inset, cornerRadius: cornerRadius)
     }
@@ -509,7 +801,7 @@ struct HoverButtonStyle: ButtonStyle {
                 .opacity(isEnabled ? 1 : 0.45)
                 .background {
                     RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(Palette.text.opacity(configuration.isPressed ? 0.14 : hovering ? 0.08 : 0))
+                        .fill(configuration.isPressed ? Palette.pressed : hovering ? Palette.hover : .clear)
                         .padding(-inset)
                 }
                 .contentShape(Rectangle())
@@ -517,4 +809,44 @@ struct HoverButtonStyle: ButtonStyle {
                 .animation(.easeOut(duration: 0.12), value: hovering)
         }
     }
+}
+
+/// One of the three styles of Linda's own text (see `Look.titleFont`).
+enum TextRole { case text, small, title, smallCode, code }
+
+private struct TextRoleModifier: ViewModifier {
+    @Environment(Look.self) private var look: Look?
+    let role: TextRole
+
+    func body(content: Content) -> some View { content.font(font) }
+
+    private var font: Font {
+        let family = look?.uiFamily
+        let weight = look?.uiWeight ?? Look.textWeight
+        let small = look?.asideSize ?? Look.baseUISize - 2
+        switch role {
+        case .text: return look?.uiFont ?? Look.font(Look.baseUISize, weight: weight, family: family)
+        case .small: return Look.font(small, weight: weight, family: family)
+        case .title: return Look.font(small, weight: weight + 100, family: family)
+        case .smallCode: return look?.smallCodeFont ?? .system(size: small - Look.systemMonoStepDown, design: .monospaced)
+        case .code: return look?.codeFont ?? .system(size: Look.baseUISize - Look.systemMonoStepDown, design: .monospaced)
+        }
+    }
+}
+
+extension View {
+    /// Sets one of the three styles of Linda's own text, for a view that does not hold the look itself.
+    func textRole(_ role: TextRole) -> some View { modifier(TextRoleModifier(role: role)) }
+}
+
+/// Tints a window's controls with the accent: the Mac's picked color, or Linda's blue on Multicolor. Switches,
+/// checkboxes, sliders, pickers, progress bars, default buttons and links take it, live as the setting changes.
+private struct ControlTint: ViewModifier {
+    @Environment(Look.self) private var look
+    func body(content: Content) -> some View { content.tint(look.accent) }
+}
+
+extension View {
+    /// Applied inside a root that already has the `Look` in its environment.
+    func controlTint() -> some View { modifier(ControlTint()) }
 }

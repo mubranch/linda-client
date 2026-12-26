@@ -40,9 +40,24 @@ struct MarkdownTable: Hashable {
         }
         return result
     }
+
+    /// How a column is drawn. Right alignment is for figures: a column asked to be right-aligned whose cells
+    /// hold phrases (more than two words, or no digit) is drawn left-aligned, since wrapped phrases with a
+    /// ragged left edge are hard to read.
+    func alignment(of column: Int) -> Align {
+        let asked = alignments[safe: column] ?? .leading
+        guard asked == .trailing else { return asked }
+        let cells = rows.compactMap { $0[safe: column] }.filter { !$0.isEmpty && !["-", "–", "—"].contains($0) }
+        let figures = cells.allSatisfy { cell in
+            cell.split(whereSeparator: \.isWhitespace).count <= 2 && cell.contains(where: \.isNumber)
+        }
+        return figures ? .trailing : .leading
+    }
 }
 
 struct MarkdownTableView: View {
+    /// The room over and under a cell's text.
+    static let cellInset: CGFloat = 8
     @Environment(Look.self) private var look
     let table: MarkdownTable
     let inline: (String) -> AttributedString
@@ -67,7 +82,7 @@ struct MarkdownTableView: View {
 
     private var grid: some View {
         let columns = columns
-        return TableLayout(columns: columns) {
+        return TableLayout(columns: columns, wordWidths: wordWidths) {
             ForEach(0..<columns, id: \.self) { cell(table.header[safe: $0] ?? "", column: $0, header: true, last: table.rows.isEmpty) }
             ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
                 ForEach(0..<columns, id: \.self) { cell(row[safe: $0] ?? "", column: $0, header: false, last: index == table.rows.count - 1) }
@@ -76,17 +91,30 @@ struct MarkdownTableView: View {
         .padding(.vertical, 2)
     }
 
+    /// Roughly how wide each column's longest word is with the cell's padding, so a column is never squeezed
+    /// until a word breaks in the middle ("furnac" / "e").
+    private var wordWidths: [CGFloat] {
+        (0..<columns).map { column in
+            let cells = [table.header[safe: column] ?? ""] + table.rows.map { $0[safe: column] ?? "" }
+            let longest = cells.flatMap { String(inline($0).characters).split { $0.isWhitespace || $0 == "-" || $0 == "/" } }
+                .map(\.count).max() ?? 0
+            return ceil(CGFloat(longest + 1) * look.bodySize * 0.6) + 24
+        }
+    }
+
     private func cell(_ text: String, column: Int, header: Bool, last: Bool) -> some View {
-        let align = table.alignments[safe: column] ?? .leading
-        var content = inline(text)
+        let align = table.alignment(of: column)
+        var content = inline(Markdown.keepingRangesTogether(text))
         if header {
-            content.font = Look.font(look.bodySize, weight: Look.strongWeight, design: look.replyFont.design, family: look.family)
+            content.font = Look.font(look.bodySize, weight: look.replyStrongWeight, design: look.replyFont.design, family: look.replyFamily)
         }
         let frameAlign: Alignment = align == .trailing ? .topTrailing : align == .center ? .top : .topLeading
         return Text(content)
-            .font(Look.font(look.bodySize, weight: Look.textWeight, design: look.replyFont.design, family: look.family))
+            .font(Look.font(look.bodySize, weight: look.replyWeight, design: look.replyFont.design, family: look.replyFamily))
             .multilineTextAlignment(align == .trailing ? .trailing : align == .center ? .center : .leading)
-            .padding(.vertical, 8)
+            // A cell's lines are as far apart as a paragraph's.
+            .exactLineHeight(look.lineHeight, fontSize: look.bodySize)
+            .padding(.vertical, MarkdownTableView.cellInset)
             .padding(.leading, column == 0 ? 0 : 12)
             .padding(.trailing, 12)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: frameAlign)
@@ -104,6 +132,8 @@ struct TableLayout: Layout {
     let columns: Int
     static let minimumColumn: CGFloat = 64
     var minColumn: CGFloat = TableLayout.minimumColumn
+    /// The narrowest each column may get before a word of it would break (empty: `minColumn` for all).
+    var wordWidths: [CGFloat] = []
 
     struct Cache { var widths: [CGFloat] = []; var heights: [CGFloat] = []; var width: CGFloat = -1 }
     func makeCache(subviews: Subviews) -> Cache { Cache() }
@@ -116,7 +146,7 @@ struct TableLayout: Layout {
         for (i, view) in subviews.enumerated() {
             ideal[i % columns] = max(ideal[i % columns], ceil(view.sizeThatFits(.unspecified).width))
         }
-        let widths = Self.widths(ideal: ideal, available: available, minColumn: minColumn)
+        let widths = Self.widths(ideal: ideal, available: available, minColumn: minColumn, wordWidths: wordWidths)
         cache.widths = widths
         let rows = (subviews.count + columns - 1) / columns
         cache.heights = (0..<rows).map { row in
@@ -133,20 +163,22 @@ struct TableLayout: Layout {
     /// `minColumn`. Together they never come to more than `available` while every column fits at
     /// `minColumn` (a table that doesn't scrolls sideways instead); a column held at the minimum leaves
     /// the others less, so a narrow column (a side panel) doesn't push the table past its edge.
-    static func widths(ideal: [CGFloat], available: CGFloat, minColumn: CGFloat) -> [CGFloat] {
+    /// A column with a long word is held at that word's width (`wordWidths`), up to a fair share.
+    static func widths(ideal: [CGFloat], available: CGFloat, minColumn: CGFloat, wordWidths: [CGFloat] = []) -> [CGFloat] {
         guard ideal.reduce(0, +) > available, !ideal.isEmpty else { return ideal }
         let fair = available / CGFloat(ideal.count)
+        let floors = ideal.indices.map { max(minColumn, min(wordWidths[safe: $0] ?? 0, fair, ideal[$0])) }
         var widths: [CGFloat?] = ideal.map { $0 <= fair ? $0 : nil }
         while true {
             let left = max(0, available - widths.compactMap { $0 }.reduce(0, +))
             let open = ideal.indices.filter { widths[$0] == nil }
             let total = open.map { ideal[$0] }.reduce(0, +)
-            let short = open.filter { left * ideal[$0] / max(total, 1) < minColumn }
+            let short = open.filter { left * ideal[$0] / max(total, 1) < floors[$0] }
             if short.isEmpty {
                 for i in open { widths[i] = floor(left * ideal[i] / max(total, 1)) }
-                return widths.map { $0 ?? minColumn }
+                return widths.enumerated().map { $1 ?? floors[$0] }
             }
-            for i in short { widths[i] = minColumn }
+            for i in short { widths[i] = floors[i] }
         }
     }
 

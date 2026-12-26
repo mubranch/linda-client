@@ -121,7 +121,7 @@ private struct ImagesToggle: View {
             Toggle("Images", isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.mini)
             Text("Images").font(look.captionFont).foregroundStyle(isOn ? Palette.text : Palette.secondaryText)
         }
-        .help("Image Generation: lets chats with this model generate images (Open WebUI › Capabilities)")
+        .help("Let chats with this model generate images")
     }
 }
 

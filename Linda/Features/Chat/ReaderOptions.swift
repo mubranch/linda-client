@@ -70,7 +70,7 @@ enum ReaderFont: String, CaseIterable, Identifiable {
     /// The style the app's Markdown takes for this face.
     var lookStyle: Look.FontStyle { self == .newYork ? .serif : .sans }
 
-    func font(_ size: CGFloat, weight: CGFloat = Look.textWeight) -> Font {
+    func font(_ size: CGFloat, weight: CGFloat = 330) -> Font {
         Look.font(size, weight: weight, design: design, family: family)
     }
 }
@@ -195,13 +195,13 @@ struct ZoomControl: View {
         HStack(spacing: 2) {
             Button { zoom = ReaderZoom.step(zoom, by: -1) } label: { Image(systemName: "minus") }
                 .disabled(zoom <= ReaderZoom.steps.first!)
-                .help("Smaller")
+                .help("Zoom out")
             Text(zoom, format: .percent.precision(.fractionLength(0)))
                 .font(look.uiFont).monospacedDigit()
                 .frame(minWidth: 48)
             Button { zoom = ReaderZoom.step(zoom, by: 1) } label: { Image(systemName: "plus") }
                 .disabled(zoom >= ReaderZoom.steps.last!)
-                .help("Bigger")
+                .help("Zoom in")
         }
         .buttonStyle(IconButtonStyle())
         .foregroundStyle(Palette.text)

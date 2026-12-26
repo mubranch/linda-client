@@ -26,6 +26,12 @@ struct ComposerTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var isFocused: Bool
     var fontSize: CGFloat
+    /// The named typeface and weight of the text (Atkinson Hyperlegible Next); the system's font when nil.
+    var family: String? = nil
+    var weight: CGFloat = 400
+    private var font: UIFont {
+        family.flatMap { Look.familyFont($0, size: fontSize, weight: weight) } ?? .systemFont(ofSize: fontSize)
+    }
     /// The lines the field shows before it scrolls, and the fewest it takes up.
     var lines: ClosedRange<Int>
     /// Return typed in the field, with whether an input method has marked text: what it did.
@@ -41,7 +47,7 @@ struct ComposerTextView: UIViewRepresentable {
         view.textContainer.lineFragmentPadding = 0
         view.isScrollEnabled = false
         view.textColor = .label
-        view.font = .systemFont(ofSize: fontSize)
+        view.font = font
         view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         view.text = text
@@ -59,7 +65,8 @@ struct ComposerTextView: UIViewRepresentable {
             context.coordinator.themeID = theme?.id
             view.tintColor = theme.map { UIColor($0.accent) }
         }
-        if view.font?.pointSize != fontSize { view.font = .systemFont(ofSize: fontSize) }
+        let font = font
+        if view.font != font { view.font = font }
         // Typing changes `text` through the delegate; only a change from elsewhere (Send, a quote, dictation)
         // is written back, and never over marked text the input method is still composing.
         if view.text != text, view.markedTextRange == nil { view.text = text }

@@ -34,8 +34,7 @@ struct HoverStyle: ViewModifier {
         content
             .background {
                 if isHovered {
-                    Palette.chipFill
-                        .opacity(0.5)
+                    Palette.hover
                 }
             }
             .onHover { isHovered in
@@ -44,23 +43,44 @@ struct HoverStyle: ViewModifier {
     }
 }
 
-/// An icon button in a chat bar or toolbar row: a square hover fill, the whole square clickable.
-/// `isOn` tints a control that's switched on, such as Tools.
+/// Send: an up arrow on a round button of the accent color, one of the two things the accent colors.
+struct SendButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { SendBody(configuration: configuration) }
+
+    private struct SendBody: View {
+        @Environment(Look.self) private var look
+        @Environment(\.isEnabled) private var isEnabled
+        let configuration: Configuration
+
+        var body: some View {
+            configuration.label
+                .foregroundStyle(look.onAccent)
+                .frame(width: 26, height: 26)
+                .background(look.accent.opacity(configuration.isPressed ? 0.75 : 1), in: Circle())
+                .frame(width: ChatBarButtonStyle.size, height: ChatBarButtonStyle.size)
+                .contentShape(Circle())
+                .opacity(isEnabled ? 1 : 0.45)
+        }
+    }
+}
+
+/// An icon button in a chat bar: the whole square clickable, no hover fill.
+/// `isOn` fills a control that's switched on.
 struct ChatBarButtonStyle: ButtonStyle {
     /// Every chat bar button is this square; the text beside them is at least this tall, so they line up.
     static let size: CGFloat = 30
-    /// For a button inside a sidebar row, which is only as tall as its text plus padding.
-    static let compactSize: CGFloat = 24
 
     var isOn = false
     var size: CGFloat = ChatBarButtonStyle.size
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .foregroundStyle(isOn ? AnyShapeStyle(.tint) : Palette.primaryStyle)
+            .foregroundStyle(Palette.primaryStyle)
             .frame(width: size, height: size)
+            // On is a filled square, not the accent color.
+            .background(isOn ? Palette.hover : .clear)
             .contentShape(Rectangle())
-            .hoverEffect()
+            // No hover fill of Linda's own: the glass the button sits on is the system's, and so is its hover.
             .clipShape(RoundedRectangle(cornerRadius: size < Self.size ? 6 : 8))
             .opacity(configuration.isPressed ? 0.6 : 1)
     }

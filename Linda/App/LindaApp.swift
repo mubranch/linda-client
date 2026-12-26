@@ -1,3 +1,4 @@
+import CoreSpotlight
 import SwiftUI
 
 @main
@@ -6,6 +7,9 @@ struct LindaApp: App {
 
     #if DEBUG && os(macOS)
     init() {
+        #if os(macOS)
+        MenuIcons.install()
+        #endif
         // LINDA_OP_PROBE: can op start in this build (for example under the App Sandbox)?
         guard ProcessInfo.processInfo.environment["LINDA_OP_PROBE"] != nil else { return }
         setvbuf(stdout, nil, _IOLBF, 0)
@@ -21,15 +25,24 @@ struct LindaApp: App {
     var body: some Scene {
         WindowGroup(id: "main") {
             RootView()
+                .controlTint()
                 .environment(app)
                 .environment(app.look)
-                // A theme's accent for every control; without one the accent stays as it was (nil leaves it alone).
-                .tint(app.look.theme?.accent)
+                .modifier(ReplyWeight(look: app.look))
                 .preferredColorScheme(app.effectiveColorScheme)
                 #if os(macOS)
                 .background(ThemedWindow(theme: app.look.theme))
                 #endif
                 .task { await app.start() }
+                // The icon picked in Settings › Appearance: the Mac's Dock shows it only once Linda puts it there.
+                .onAppear { AppIcons.applySaved() }
+                // A result picked in Spotlight (chats and automations are indexed there: Linda has
+                // no search of its own) opens here, in the window that is open rather than a new one. Here and not on
+                // the main page, so a pick that opens Linda is kept until the session is ready.
+                .onContinueUserActivity(CSSearchableItemActionType) { activity in
+                    if let target = ChatSpotlight.target(of: activity) { app.open(target) }
+                }
+                .handlesExternalEvents(preferring: ["*"], allowing: ["*"])
                 #if os(macOS)
                 .onAppear {
                     HistoryGestures.install(app); QuickAsk.shared.install(app); DebugSnapshot.schedule()
@@ -68,6 +81,11 @@ struct LindaApp: App {
                 Divider()
             }
             CommandGroup(after: .toolbar) {
+                // Stop, as in Safari's View menu: the reply of the chat in front, or of the chat whose screen is the window
+                // in front. Never disabled: the menu's item didn't follow a reply starting (it stayed off, and ⌘. with it),
+                // so with nothing to stop it is the Cancel that ⌘. is everywhere on the Mac.
+                Button("Stop") { app.stopReply() }
+                    .keyboardShortcut(".")
                 Button("Refresh from Server") { Task { await app.refresh() } }
                     .keyboardShortcut("r")
             }
@@ -76,6 +94,20 @@ struct LindaApp: App {
                     .keyboardShortcut(",")
             }
         }
+        #endif
+
+        #if os(macOS)
+        // Settings: a window of its own, laid out as System Settings (a sidebar of panes, the pane beside it).
+        Window("Settings", id: "settings") {
+            SettingsView()
+                .controlTint()
+                .environment(app)
+                .environment(app.look)
+                .preferredColorScheme(app.effectiveColorScheme)
+                .background(ThemedWindow(theme: app.look.theme))
+        }
+        .defaultSize(width: 860, height: 640)
+        .windowResizability(.contentMinSize)
         #endif
     }
 }

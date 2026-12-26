@@ -62,6 +62,55 @@ struct StopTests {
 
 /// A reply shows its thinking where it happened, in groups between the text, as Open WebUI does.
 struct ThinkingGroupTests {
+    /// A step whose tool returned an error is marked as failed; one that returned a result is not.
+    /// The server leaves a thought "in_progress" when the model moves on: only the last one can still be running.
+    @Test func onlyTheLastThoughtIsStillRunning() {
+        func thought(_ text: String?) -> JSONValue {
+            .object(["type": .string("reasoning"), "status": .string("in_progress"),
+                     "summary": .array(text.map { [.object(["text": .string($0)])] } ?? [])])
+        }
+        func search(_ id: String, status: String) -> JSONValue {
+            .object(["type": .string("function_call"), "name": .string("search_web"), "call_id": .string(id),
+                     "arguments": .string("{}"), "status": .string(status)])
+        }
+        let items = [thought("First"), search("a", status: "in_progress"), search("b", status: "in_progress"), thought(nil)]
+        #expect(ChainStep.steps(items).map(\.running) == [false, true, true, true])
+        // Two calls side by side are both still running, with no thought after them.
+        #expect(ChainStep.steps(Array(items.prefix(3))).map(\.running) == [false, true, true])
+        // The reply went on past these steps, or ended: nothing runs, and a thought with no text is gone.
+        let settled = ChainStep.steps(items, settled: true)
+        #expect(settled.count == 3)
+        #expect(settled.allSatisfy { !$0.running })
+        #expect(settled.first?.verb == "Thought")
+    }
+
+    /// A step names what it acted on in words: a file by its name, never a line offset or an id.
+    @Test func aStepNeverShowsABareNumberOrId() {
+        func call(_ name: String, _ arguments: String) -> JSONValue {
+            .object(["type": .string("function_call"), "name": .string(name), "call_id": .string(name),
+                     "arguments": .string(arguments), "status": .string("completed")])
+        }
+        let read = ChainStep.steps([call("read_file", #"{"path":"/notes/q3_notes.md","offset":"3400"}"#)])[0]
+        #expect(read.verb == "Read q3_notes.md")
+        #expect(read.target.isEmpty)
+        let offsetOnly = ChainStep.steps([call("read_file", #"{"file_id":"0b6c1f0e-1d2a-4f6e-9a55-3c1f0d2a7b11","offset":"3400"}"#)])[0]
+        #expect(offsetOnly.verb == "Read a file")
+        #expect(offsetOnly.target.isEmpty)
+        let other = ChainStep.steps([call("lookup_thing", #"{"id":"42","limit":"10"}"#)])[0]
+        #expect(other.target.isEmpty)
+        #expect(ChainStep.steps([call("lookup_thing", #"{"id":"42","city":"Denver"}"#)])[0].target == "Denver")
+    }
+
+    @Test func aStepThatReturnedAnErrorIsFailed() {
+        let call: JSONValue = ["type": "function_call", "call_id": "c1", "name": "fetch_url", "arguments": "{\"url\":\"https://example.com\"}", "status": "completed"]
+        #expect(ChainStep.failed(call, output: "Error: 404 Not Found"))
+        #expect(ChainStep.failed(call, output: "{\"error\": \"timeout\"}"))
+        #expect(ChainStep.failed(["type": "function_call", "status": "failed"], output: nil))
+        #expect(!ChainStep.failed(call, output: "Errors are rare in this data set."))
+        #expect(!ChainStep.failed(call, output: "{\"error\": null, \"title\": \"Page\"}"))
+        #expect(!ChainStep.failed(call, output: nil))
+    }
+
     private func thought(_ text: String) -> JSONValue {
         ["type": "reasoning", "status": "completed", "content": [["type": "reasoning_text", "text": .string(text)]]]
     }
@@ -91,6 +140,21 @@ struct ThinkingGroupTests {
         #expect(kinds(OutputSegment.split(output, fold: true)) == ["steps(1)", "message", "steps(1)", "message"])
     }
 
+    @Test func theStepsLineSaysEverythingThatWasDone() {
+        func search(_ id: String) -> [JSONValue] {
+            [["type": "function_call", "call_id": .string(id), "name": "search_web", "arguments": #"{"query":"x"}"#, "status": "completed"],
+             ["type": "function_call_output", "call_id": .string(id), "output": "ok"]]
+        }
+        func fetch(_ id: String) -> [JSONValue] {
+            [["type": "function_call", "call_id": .string(id), "name": "fetch_url", "arguments": #"{"url":"https://example.com"}"#, "status": "completed"],
+             ["type": "function_call_output", "call_id": .string(id), "output": "ok"]]
+        }
+        #expect(ChainStep.summary(of: ChainStep.steps([thought("One")], settled: true)) == "Thought process")
+        #expect(ChainStep.summary(of: ChainStep.steps(search("a"), settled: true)) == "Searched the web")
+        let all = [thought("One")] + search("a") + fetch("b") + fetch("c") + [thought("Two")]
+        #expect(ChainStep.summary(of: ChainStep.steps(all, settled: true)) == "Thought, searched the web and read 2 pages")
+    }
+
     @Test func thinkingAfterTheLastTextIsShown() {
         let output: [JSONValue] = [thought("First"), answer("Answer"), thought("Second thoughts")]
         let segments = OutputSegment.split(output)
@@ -102,6 +166,8 @@ struct ThinkingGroupTests {
     @Test func foldingPutsTheWorkBeforeTheAnswerInOneGroupInOrder() {
         let output: [JSONValue] = [thought("First"), answer("Part one")] + call("c") + [thought("Third"), answer("Part two")]
         #expect(kinds(OutputSegment.split(output)) == ["steps(1)", "message", "steps(3)", "message"])
+        // In a reply, every run of steps is one group at the top, with the text between left in order under it.
+        #expect(kinds(OutputSegment.gathered(OutputSegment.split(output))) == ["steps(4)", "message", "message"])
         let folded = OutputSegment.split(output, fold: true)
         #expect(kinds(folded) == ["steps(5)", "message"])
         guard case .steps(let items) = folded[0].kind else { Issue.record("no steps"); return }

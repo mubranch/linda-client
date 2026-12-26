@@ -40,7 +40,7 @@ struct AuthoringSettings: View {
                 ForEach(states) { state in
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 6) {
-                            Text(state.name).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
+                            Text(state.name).font(look.settingsFont).foregroundStyle(Palette.text).lineLimit(1)
                             Text(state.id).font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1)
                             Spacer()
                             if state.flags == nil {

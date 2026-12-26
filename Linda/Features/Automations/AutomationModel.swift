@@ -23,9 +23,16 @@ struct AutomationItem: Identifiable, Hashable, Sendable {
     var ownerName: String?
     /// `data` as the server sent it, so an edit keeps what Linda doesn't show (code, a webhook's settings).
     var data: JSONValue
-    /// Kept as they are on an edit (Linda doesn't file automations in folders).
+    /// The folder its chats are filed in.
     var folderId: String?
+    /// Kept as it is on an edit.
     var meta: JSONValue?
+    var createdAt: Date?
+    var updatedAt: Date?
+    /// What a code action keeps between runs.
+    var state: JSONValue?
+    /// Who it is shared with: sent only to its owner or an admin.
+    var accessGrants: [AutomationGrant]?
 
     nonisolated init?(json: JSONValue) {
         guard let id = json["id"]?.string, let name = json["name"]?.string else { return nil }
@@ -45,6 +52,10 @@ struct AutomationItem: Identifiable, Hashable, Sendable {
         ownerName = json["user"]?["name"]?.string
         folderId = json["folder_id"]?.string
         meta = json["meta"].flatMap { $0.isNull ? nil : $0 }
+        createdAt = Self.date(json["created_at"])
+        updatedAt = Self.date(json["updated_at"])
+        state = json["state"].flatMap { $0.isNull ? nil : $0 }
+        accessGrants = json["access_grants"]?.array.map { $0.compactMap(AutomationGrant.init(json:)) }
     }
 
     /// A server time in nanoseconds (or, leniently, seconds or milliseconds) as a date.
@@ -63,9 +74,48 @@ struct AutomationItem: Identifiable, Hashable, Sendable {
 
     var schedules: [String] { triggers.compactMap { if case .schedule(let rule) = $0 { rule } else { nil } } }
     var hasWebhook: Bool { triggers.contains { if case .webhook = $0 { true } else { false } } }
+    /// May rename, reschedule, pause and run it: its owner, or someone it's shared with for writing.
     var canEdit: Bool { writeAccess ?? true }
-    /// Only prompt automations are edited in Linda; code ones on the web.
-    var editableHere: Bool { if case .prompt = action { canEdit } else { false } }
+    /// A prompt or a code automation can be opened in the editor by anyone who may change it.
+    var editableHere: Bool { if case .other = action { false } else { canEdit } }
+
+    /// Whether `userId` owns it. Every run uses the owner's account, so only the owner changes what a run does
+    /// (its action, model, destination, machine, webhook and expiry); the server ignores those from anyone else.
+    func isOwner(_ user: String?) -> Bool { userId.isEmpty || user == nil || userId == user }
+
+    /// The input variables its prompt asks for (`{{name}}`, `{{name | type}}`): Run Now asks its owner for them.
+    var variables: [PromptVariable] { action.prompt.map { PromptVariable.parse($0) } ?? [] }
+
+    /// Its owner or an admin sets who it is shared with; being able to edit it isn't enough.
+    func canShare(userId: String?, role: String?) -> Bool { isOwner(userId) || role == "admin" }
+
+    /// The values a run is sent: the filled ones, so a field left empty takes the prompt's own default.
+    static func runVariables(_ values: [String: String]) -> [String: String] {
+        values.filter { !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    /// A code action's program.
+    var code: String? { data["action"]?["code"]?.string }
+    /// The tools a code action calls (`namespace.name`), as the server worked them out when it was saved.
+    var tools: [String] {
+        (data["action"]?["tools"]?.array ?? []).compactMap { tool in
+            guard let name = tool["name"]?.string else { return nil }
+            return [tool["namespace"]?.string, name].compactMap { $0 }.joined(separator: ".")
+        }
+    }
+    var machineId: String? { data["action"]?["machine"]?["server_id"]?.string.flatMap { $0.isEmpty ? nil : $0 } }
+    var machineDirectory: String? { data["action"]?["machine"]?["cwd"]?.string.flatMap { $0.isEmpty ? nil : $0 } }
+    var target: AutomationTarget { AutomationTarget(json: data["action"]?["target"]) }
+    /// The webhook trigger's token: only its owner is sent it.
+    var webhookToken: String? {
+        for case .webhook(let token?, _) in triggers where !token.isEmpty { return token }
+        return nil
+    }
+    /// The address that starts a run (`/api/v1/automations/hooks/<id>/<token>`).
+    func webhookURL(base: URL?) -> String? {
+        guard let base, let token = webhookToken else { return nil }
+        return base.appending(path: "/api/v1/automations/hooks/\(id)/\(token)").absoluteString
+    }
 }
 
 enum AutomationTrigger: Hashable, Sendable {
@@ -84,18 +134,22 @@ enum AutomationTrigger: Hashable, Sendable {
     var json: JSONValue {
         switch self {
         case .schedule(let rule): .object(["type": .string("schedule"), "rrule": .string(rule)])
-        case .webhook(let token, let allowGet):
-            .object(["type": .string("webhook"), "token": token.map(JSONValue.string) ?? .null, "allow_get": .bool(allowGet)])
+        // The token is the server's: it keeps the one it has, whatever is sent.
+        case .webhook(_, let allowGet): .object(["type": .string("webhook"), "allow_get": .bool(allowGet)])
         case .other(let json): json
         }
     }
 }
 
-/// Where a run's reply goes: a new chat each run, or one ongoing chat (or a channel, made on the web).
+/// Where a run's reply goes: a chat (a new one each run, or one ongoing chat) or a channel (a new thread
+/// each run, or one ongoing thread).
 struct AutomationTarget: Hashable, Sendable {
+    /// A new chat (or channel thread) each run; off continues one.
     var newChat = true
     var isChannel = false
     var channelId: String?
+    /// Channel only: the reply goes under the run's message. Targets saved before the option existed do.
+    var replyInThread = true
 
     nonisolated init(newChat: Bool = true) { self.newChat = newChat }
 
@@ -103,6 +157,7 @@ struct AutomationTarget: Hashable, Sendable {
         isChannel = json?["type"]?.string == "channel"
         channelId = json?["channel_id"]?.string
         newChat = isChannel ? (json?["new_thread"]?.bool ?? true) : (json?["new_chat"]?.bool ?? true)
+        replyInThread = json?["reply_in_thread"]?.bool ?? true
     }
 }
 
@@ -180,31 +235,62 @@ struct AutomationResult: Hashable, Sendable {
     }
 }
 
-/// The form `/create` and `/{id}/update` take. Starting from an automation keeps the parts of its data
-/// Linda doesn't edit.
+/// The form `/create` and `/{id}/update` take: everything Open WebUI 0.14.1's editor sets. Starting from an
+/// automation keeps the parts of its data nothing here sets (a code action's arguments and tools, the
+/// ongoing chat or thread a run made).
 struct AutomationForm: Hashable, Sendable {
+    enum ActionKind: String, CaseIterable, Sendable {
+        case prompt, code
+        var label: String { self == .prompt ? "Prompt" : "Code" }
+    }
+
     var name = ""
+    var actionKind = ActionKind.prompt
     var prompt = ""
+    /// Python the server runs without a model on every trigger; a prompt it returns goes to the model.
+    var code = ""
     var modelId = ""
+    /// A new chat (or channel thread) each run; off continues one.
     var newChatEachRun = true
-    /// A schedule as an RRULE (with its DTSTART line); nil runs by hand only.
-    var schedule: String?
+    /// The reply goes to a channel instead of a chat.
+    var isChannel = false
+    var channelId = ""
+    /// Channel only: the reply goes under the run's message (always, in an ongoing thread).
+    var replyInThread = true
+    /// The folder the run's chats are filed in; a channel has none.
+    var folderId: String?
+    /// The machine a run can use, and the directory it starts in.
+    var machineId = ""
+    var machineDirectory = ""
+    /// Schedules and a webhook, in order; none runs by hand only.
+    var triggers: [AutomationTrigger] = []
     var isActive = true
     var expiresAt: Date?
     var base: JSONValue?
-    var folderId: String?
     var meta: JSONValue?
 
     init() {}
 
     init(_ item: AutomationItem) {
         name = item.name
-        if case .prompt(let prompt, let model, let target) = item.action {
+        switch item.action {
+        case .prompt(let prompt, let model, _):
             self.prompt = prompt
             modelId = model
-            newChatEachRun = target.newChat
+        case .code(let model):
+            actionKind = .code
+            code = item.code ?? ""
+            modelId = model
+        case .other: break
         }
-        schedule = item.schedules.first
+        let target = item.target
+        newChatEachRun = target.newChat
+        isChannel = target.isChannel
+        channelId = target.channelId ?? ""
+        replyInThread = target.replyInThread
+        machineId = item.machineId ?? ""
+        machineDirectory = item.machineDirectory ?? ""
+        triggers = item.triggers
         isActive = item.isActive
         expiresAt = item.expiresAt
         base = item.data
@@ -212,40 +298,169 @@ struct AutomationForm: Hashable, Sendable {
         meta = item.meta
     }
 
-    var isComplete: Bool {
-        !name.trimmingCharacters(in: .whitespaces).isEmpty && !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !modelId.isEmpty
+    /// The first schedule's rule. Setting one replaces it (or adds it first); setting none takes every schedule away.
+    var schedule: String? {
+        get { for case .schedule(let rule) in triggers { return rule }; return nil }
+        set {
+            let first = triggers.firstIndex { if case .schedule = $0 { true } else { false } }
+            if let newValue {
+                if let first { triggers[first] = .schedule(newValue) } else { triggers.insert(.schedule(newValue), at: 0) }
+            } else {
+                triggers.removeAll { if case .schedule = $0 { true } else { false } }
+            }
+        }
     }
 
-    /// The request body. Other triggers (a webhook) and the action's other settings (its machine, a channel)
-    /// stay as they were; the schedule replaces the first schedule trigger.
-    var json: JSONValue {
-        var action = base?["action"]?.object ?? [:]
-        action["type"] = .string("prompt")
-        action["prompt"] = .string(prompt)
-        action["model_id"] = .string(modelId)
-        var target = action["target"]?.object ?? ["type": .string("chat")]
-        if target["type"]?.string == "channel" { target["new_thread"] = .bool(newChatEachRun) }
-        else { target["type"] = .string("chat"); target["new_chat"] = .bool(newChatEachRun) }
-        action["target"] = .object(target)
-        // The first schedule trigger is the one edited here; the web's editor can add more, which stay.
-        // Run by hand only takes every schedule away.
-        var triggers = base?["triggers"]?.array ?? []
-        let first = triggers.firstIndex { $0["type"]?.string == "schedule" }
-        if let schedule {
-            if let first { triggers[first] = AutomationTrigger.schedule(schedule).json }
-            else { triggers.insert(AutomationTrigger.schedule(schedule).json, at: 0) }
-        } else {
-            triggers.removeAll { $0["type"]?.string == "schedule" }
+    /// What Save needs, in the server's order: a name, a prompt or code, a model, and a channel when it answers in one.
+    var missing: String? {
+        if name.trimmingCharacters(in: .whitespaces).isEmpty { return "Give it a name." }
+        switch actionKind {
+        case .prompt: if prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Write its prompt." }
+        case .code: if code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "Write its code." }
         }
+        if modelId.trimmingCharacters(in: .whitespaces).isEmpty { return "Choose a model." }
+        if isChannel, channelId.isEmpty { return "Choose a channel." }
+        return nil
+    }
+
+    var isComplete: Bool { missing == nil }
+
+    /// The request body, built as the web's editor builds it.
+    var json: JSONValue {
+        let stored = base?["action"]?.object ?? [:]
+        // A code action goes back as it is (its arguments, and its tools, which the server works out again).
+        var action = stored["type"]?.string == actionKind.rawValue ? stored : [:]
+        action["type"] = .string(actionKind.rawValue)
+        switch actionKind {
+        case .prompt:
+            action["prompt"] = .string(prompt.trimmingCharacters(in: .whitespacesAndNewlines))
+        case .code:
+            action["code"] = .string(code)
+            if action["tools"]?.array == nil { action["tools"] = .array([]) }
+        }
+        action["model_id"] = .string(modelId.trimmingCharacters(in: .whitespaces))
+
+        if machineId.isEmpty {
+            action["machine"] = .null
+        } else {
+            var machine = stored["machine"]?["server_id"]?.string == machineId ? stored["machine"]?.object ?? [:] : [:]
+            machine["server_id"] = .string(machineId)
+            let directory = machineDirectory.trimmingCharacters(in: .whitespaces)
+            machine["cwd"] = directory.isEmpty ? nil : .string(directory)
+            action["machine"] = .object(machine)
+        }
+
+        // The ongoing chat or thread is the server's: it keeps the one a run made while the target still continues there.
+        let storedTarget = stored["target"]?.object ?? [:]
+        var target = (storedTarget["type"]?.string ?? "chat") == (isChannel ? "channel" : "chat") ? storedTarget : [:]
+        if isChannel {
+            target["type"] = .string("channel")
+            target["channel_id"] = .string(channelId)
+            target["new_thread"] = .bool(newChatEachRun)
+            // Unset means in a thread: leave it unset until it is switched off.
+            if target["reply_in_thread"]?.bool != nil || !replyInThread { target["reply_in_thread"] = .bool(replyInThread) }
+        } else {
+            target["type"] = .string("chat")
+            target["new_chat"] = .bool(newChatEachRun)
+        }
+        action["target"] = .object(target)
+
         return .object([
             "name": .string(name.trimmingCharacters(in: .whitespaces)),
-            "data": .object(["triggers": .array(triggers), "action": .object(action)]),
+            "data": .object(["triggers": .array(triggers.map(\.json)), "action": .object(action)]),
             "is_active": .bool(isActive),
             "expires_at": expiresAt.map { .number(Double(AutomationItem.nanoseconds($0))) } ?? .null,
-            "folder_id": folderId.map(JSONValue.string) ?? .null,
+            "folder_id": isChannel ? .null : folderId.flatMap { $0.isEmpty ? nil : JSONValue.string($0) } ?? .null,
             "meta": meta ?? .null,
         ])
+    }
+}
+
+/// One grant as the server keeps it: a person, a group or a team, and read or write.
+struct AutomationGrant: Hashable, Sendable {
+    var principalType: String
+    var principalId: String
+    var permission: String
+
+    nonisolated init?(json: JSONValue) {
+        guard let type = json["principal_type"]?.string, let id = json["principal_id"]?.string else { return nil }
+        principalType = type
+        principalId = id
+        permission = json["permission"]?.string ?? "read"
+    }
+
+    nonisolated init(principalType: String, principalId: String, permission: String) {
+        self.principalType = principalType
+        self.principalId = principalId
+        self.permission = permission
+    }
+}
+
+/// Who an automation is shared with, as its Share sheet edits it: one entry per person or group, who can
+/// view it and its runs, or also change it (its name, its schedules and whether it's on). Sent as Open WebUI's
+/// own sharing sends it: a read grant for each, and a write grant beside it for those who can change it.
+struct AutomationShare: Hashable, Sendable {
+    struct Principal: Hashable, Sendable, Identifiable {
+        var type: String
+        var id: String
+        var name: String
+        var detail: String?
+        var key: String { type + ":" + id }
+    }
+
+    struct Entry: Hashable, Sendable, Identifiable {
+        var principal: Principal
+        var canEdit: Bool
+        var id: String { principal.key }
+    }
+
+    var entries: [Entry] = []
+
+    nonisolated init(_ grants: [AutomationGrant] = []) {
+        for grant in grants {
+            let key = grant.principalType + ":" + grant.principalId
+            if let index = entries.firstIndex(where: { $0.id == key }) {
+                if grant.permission == "write" { entries[index].canEdit = true }
+            } else {
+                entries.append(Entry(principal: Principal(type: grant.principalType, id: grant.principalId, name: ""),
+                                     canEdit: grant.permission == "write"))
+            }
+        }
+    }
+
+    func contains(_ principal: Principal) -> Bool { entries.contains { $0.id == principal.key } }
+
+    mutating func add(_ principal: Principal) {
+        guard !contains(principal) else { return }
+        entries.append(Entry(principal: principal, canEdit: false))
+    }
+
+    var json: JSONValue {
+        .array(entries.flatMap { entry in
+            (entry.canEdit ? ["read", "write"] : ["read"]).map { permission -> JSONValue in
+                ["principal_type": .string(entry.principal.type), "principal_id": .string(entry.principal.id), "permission": .string(permission)]
+            }
+        })
+    }
+}
+
+/// A model an agent on a machine offers (`GET /automations/models`), beside the server's own models.
+struct AutomationAgentModel: Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+}
+
+/// A channel a run can post in (`GET /api/v1/channels/`), direct messages left out.
+struct AutomationChannel: Identifiable, Hashable, Sendable {
+    var id: String
+    var name: String
+
+    nonisolated static func list(from json: JSONValue) -> [AutomationChannel] {
+        (json.array ?? []).compactMap { channel in
+            guard let id = channel["id"]?.string, channel["type"]?.string != "dm" else { return nil }
+            return AutomationChannel(id: id, name: channel["name"]?.string.flatMap { $0.isEmpty ? nil : $0 } ?? "Channel")
+        }
+        .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
 }
 
@@ -289,8 +504,62 @@ extension APIClient {
     }
 
     /// Runs it now; the run goes on on the server and ends with `automation:result` on the socket.
-    func runAutomation(_ id: String) async throws {
-        _ = try await post("/api/v1/automations/\(id)/run", as: JSONValue.self)
+    /// Starts a run now. `variables` fill the prompt's input variables for this run; only its owner may send any.
+    func runAutomation(_ id: String, variables: [String: String] = [:]) async throws {
+        if variables.isEmpty {
+            _ = try await post("/api/v1/automations/\(id)/run", as: JSONValue.self)
+        } else {
+            let body: JSONValue = ["variables": .object(variables.mapValues(JSONValue.string))]
+            _ = try await post("/api/v1/automations/\(id)/run", body: body, as: JSONValue.self)
+        }
+    }
+
+    /// Replaces who it is shared with; the server answers with it as it now is.
+    func updateAutomationAccess(_ id: String, _ share: AutomationShare) async throws -> AutomationItem? {
+        AutomationItem(json: try await post("/api/v1/automations/\(id)/access/update", body: ["access_grants": share.json], as: JSONValue.self))
+    }
+
+    /// The groups this person can share with (all of them for an admin).
+    func shareGroups() async throws -> [AutomationShare.Principal] {
+        let json = try await get("/api/v1/groups/", query: ["share": "true"], as: JSONValue.self, reportsUnauthorized: false)
+        return (json.array ?? []).compactMap { group in
+            guard let id = group["id"]?.string else { return nil }
+            return AutomationShare.Principal(type: "group", id: id, name: group["name"]?.string ?? id)
+        }
+    }
+
+    /// People by name or email, for sharing.
+    func shareUsers(matching query: String) async throws -> [AutomationShare.Principal] {
+        let json = try await get("/api/v1/users/search", query: ["query": query], as: JSONValue.self, reportsUnauthorized: false)
+        return (json["users"]?.array ?? []).compactMap { user in
+            guard let id = user["id"]?.string else { return nil }
+            return AutomationShare.Principal(type: "user", id: id, name: user["name"]?.string ?? id, detail: user["email"]?.string)
+        }
+    }
+
+    func shareUserName(_ id: String) async throws -> String? {
+        try await get("/api/v1/users/\(id)/info", as: JSONValue.self, reportsUnauthorized: false)["name"]?.string
+    }
+
+    /// Makes the webhook a new address; the old one stops working. The server answers with it as it now is.
+    func regenerateAutomationToken(_ id: String) async throws -> AutomationItem? {
+        AutomationItem(json: try await post("/api/v1/automations/\(id)/token/regenerate", as: JSONValue.self))
+    }
+
+    /// The models an agent on `machine` offers, for the model menu (the owner's own machine context for a saved one).
+    func automationModels(machine: String, directory: String, automation: String?) async throws -> [AutomationAgentModel] {
+        var params = ["machine_id": machine]
+        if !directory.isEmpty { params["cwd"] = directory }
+        if let automation { params["automation_id"] = automation }
+        let json = try await get("/api/v1/automations/models", query: params, as: JSONValue.self, reportsUnauthorized: false)
+        return (json.array ?? json["data"]?.array ?? []).compactMap { model in
+            model["id"]?.string.map { AutomationAgentModel(id: $0, name: model["name"]?.string ?? $0) }
+        }
+    }
+
+    /// The channels this person can see, for an automation that answers in one.
+    func automationChannels() async throws -> [AutomationChannel] {
+        AutomationChannel.list(from: try await get("/api/v1/channels/", as: JSONValue.self, reportsUnauthorized: false))
     }
 
     func deleteAutomation(_ id: String) async throws {

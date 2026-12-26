@@ -11,10 +11,23 @@ struct SessionUser: Codable, Hashable, Sendable {
     var gender: String?
     /// yyyy-MM-dd.
     var dateOfBirth: String?
+    /// What the admin lets this account do (`workspace`, `chat`, `features`, `settings`…); older servers leave it out.
+    var permissions: JSONValue?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, email, role, token, bio, gender
+        case id, name, email, role, token, bio, gender, permissions
         case dateOfBirth = "date_of_birth"
+    }
+}
+
+/// What an account may use, from the permissions the server sends with the session.
+enum UserPermission {
+    /// `key` is dotted, as in Open WebUI (`chat.export`). An admin may use everything; a permission the server
+    /// didn't send (an older server, or a newer key) counts as allowed, so nothing is hidden on a guess.
+    nonisolated static func allows(_ key: String, role: String?, permissions: JSONValue?) -> Bool {
+        if role == "admin" { return true }
+        guard let permissions, case .bool(let on)? = permissions.value(at: key.split(separator: ".").map(String.init)) else { return true }
+        return on
     }
 }
 
@@ -197,17 +210,33 @@ struct Machine: Decodable, Identifiable, Hashable, Sendable {
     var templateId: String?
     /// `chat` or `model` for per-chat or per-model instances; nil for one shared machine.
     var scope: String?
+    /// Where Open WebUI reaches it. The list gives it to every user, empty for a machine of the person's own.
+    var url: String?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, scope
+        case id, name, scope, url
         case templateId = "template_id"
     }
 
-    nonisolated init(id: String, name: String, templateId: String? = nil, scope: String? = nil) {
+    nonisolated init(id: String, name: String, templateId: String? = nil, scope: String? = nil, url: String? = nil) {
         self.id = id
         self.name = name
         self.templateId = templateId
         self.scope = scope
+        self.url = url
+    }
+
+    /// Open Terminal that Open WebUI installed on the computer it runs on itself ("this computer" in its
+    /// admin settings): the server gives it the address `local://<id>`, and refuses that scheme for an
+    /// address somebody types. An address typed as localhost or a LAN name says nothing certain.
+    var isServersOwn: Bool { url?.hasPrefix("local://") == true }
+    /// Reached at an address of the server's own computer (localhost, 127.x.x.x, ::1), typed by an admin.
+    /// Nearly always Open Terminal beside Open WebUI; a port forwarded from elsewhere looks the same.
+    var isLoopback: Bool {
+        guard let url, let host = URLComponents(string: url)?.host?.lowercased().trimmingCharacters(in: ["[", "]"]) else { return false }
+        if host == "localhost" || host == "::1" { return true }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { UInt8($0) != nil }
     }
 
     /// One of the person's own paired devices (Open WebUI's Tether), listed apart from servers.
@@ -341,7 +370,6 @@ struct ChatSummary: Decodable, Identifiable, Hashable, Sendable {
     var updatedSeconds: Int { Self.seconds(updatedAt) }
     var createdSeconds: Int { Self.seconds(createdAt) }
     var updatedDate: Date { Date(timeIntervalSince1970: TimeInterval(updatedSeconds)) }
-    var createdDate: Date { Date(timeIntervalSince1970: TimeInterval(createdSeconds)) }
 }
 
 /// A folder from Open WebUI's sidebar (`GET /api/v1/folders/`). Folders nest by `parentId`.
@@ -420,9 +448,11 @@ struct ChatRecord: Decodable, Sendable {
     var runIds: [String]?
     /// For replies still streaming when the chat was read: the number of the last event its copy includes.
     var streamSequences: [String: Int]? = nil
+    /// The agent's to-do list, which Open WebUI keeps beside the chat (not inside `chat`).
+    var todos: JSONValue? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, title, chat, pinned, archived
+        case id, title, chat, pinned, archived, todos
         case runIds = "run_ids"
         case streamSequences = "stream_sequences"
     }

@@ -28,6 +28,7 @@ struct ChatScrollView<Content: View, Tail: View, Bar: View>: View {
     @State var barHeight: CGFloat = 0
     @State var position = ScrollPosition(edge: .bottom)
     private static var bottomID: String { "ChatScrollView.bottom" }
+    private static var endRoom: CGFloat { 64 }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -42,10 +43,13 @@ struct ChatScrollView<Content: View, Tail: View, Bar: View>: View {
                                 tail
                             }
                             .frame(maxWidth: look.columnWidth)
-                            .padding(.horizontal, 40)
+                            .padding(.horizontal, Look.columnMargin(proxy.size.width))
                         }
                         .padding(.top, 24)
-                        .padding(.bottom, barHeight + 24)
+                        // Room between the chat's last thing (text, its buttons, sources, follow-ups) and the
+                        // chat bar when scrolled to the end, as the bar grows and while a reply streams (he
+                        // asked for there always to be a bit of room above the chat bar).
+                        .padding(.bottom, barHeight + Self.endRoom)
                         .frame(width: proxy.size.width)
                         // The very end of the content, below the chat bar's room, to scroll to on Send.
                         .background(alignment: .bottom) {
@@ -117,7 +121,7 @@ struct ChatTranscript<Bar: View>: View {
 
     /// The messages take the chat's accent (Settings › Appearance); the rest of the app stays in the system's.
     private func row(_ message: ChatMessage, latestId: String?) -> some View {
-        messageRow(message, latestId: latestId).tint(look.accent)
+        messageRow(message, latestId: latestId)
     }
 
     @ViewBuilder private func messageRow(_ message: ChatMessage, latestId: String?) -> some View {

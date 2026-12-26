@@ -1,8 +1,7 @@
 import Foundation
 
 /// Open WebUI's built-in authoring functions, switched per model with `meta.builtinTools[category]`, and the
-/// built-in canvas and artifact functions, which make things Linda doesn't show (its own artifacts are the
-/// documents and slide decks of Linda Artifacts). A missing key means on, so Linda writes false for every
+/// built-in canvas and artifact functions, which make things Linda doesn't show. A missing key means on, so Linda writes false for every
 /// model unless the person turns one on.
 enum AuthoringKind: String, CaseIterable, Identifiable {
     /// manage_tool: creating or revising a tool runs its Python on the server.
@@ -35,7 +34,7 @@ enum AuthoringKind: String, CaseIterable, Identifiable {
         case .models: "manage_model. Can change any model's tools, prompts and these switches."
         case .notes: "search_notes and manage_note. Lets the model read and write your notes."
         case .canvas: "search_canvases and manage_canvas. Canvases only open in Open WebUI on the web, not in Linda."
-        case .artifacts: "search_artifacts and manage_artifact: Open WebUI's saved pages and apps, which only open on the web. Linda's documents and slides don't need it."
+        case .artifacts: "search_artifacts and manage_artifact: Open WebUI's saved pages and apps, which only open on the web."
         }
     }
 }

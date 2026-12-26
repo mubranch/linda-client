@@ -23,7 +23,7 @@ struct AccountButton: View {
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())
                 .hoverEffect()
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Account menu")
@@ -46,7 +46,7 @@ struct AccountButton: View {
     var label: some View {
         HStack(spacing: 10) {
             Text(String(app.user?.name.prefix(1) ?? "?"))
-                .font(.callout.weight(.medium))
+                .textRole(.title)
                 .foregroundStyle(Palette.canvasStyle)
                 .frame(width: 28, height: 28)
                 .background(Palette.primary.opacity(0.75), in: Circle())
@@ -67,7 +67,7 @@ struct AccountMenu: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(app.user?.email ?? "")
-                .font(look.captionFont).foregroundStyle(Palette.secondaryText)
+                .font(look.sidebarCaptionFont).foregroundStyle(Palette.secondaryText)
                 .lineLimit(1)
                 .padding(.horizontal, 10).padding(.top, 4).padding(.bottom, 4)
             item("Settings", icon: "gearshape", shortcut: "⌘,") { app.openSettings() }
@@ -77,8 +77,8 @@ struct AccountMenu: View {
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.composerBorder.opacity(0.7), lineWidth: 0.5))
+        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.composerBorder.opacity(0.7), lineWidth: 0.5))
         .shadow(color: .black.opacity(0.12), radius: 16, y: 6)
         .onExitCommand { isPresented = false }
     }
@@ -93,17 +93,17 @@ struct AccountMenu: View {
                 Text(title).lineLimit(1)
                 Spacer(minLength: 8)
                 if let shortcut {
-                    Text(shortcut).font(look.captionFont).foregroundStyle(Palette.secondaryText)
+                    Text(shortcut).font(look.sidebarCaptionFont).foregroundStyle(Palette.secondaryText)
                 }
             }
-            .font(look.uiFont)
+            .font(look.sidebarFont)
             .foregroundStyle(Palette.text)
             .padding(.horizontal, 10)
             .frame(height: 30)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .hoverHighlight(cornerRadius: 8)
+        .hoverHighlight(cornerRadius: Radius.control)
     }
 }
 #endif

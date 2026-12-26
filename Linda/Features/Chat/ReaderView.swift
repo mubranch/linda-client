@@ -251,7 +251,7 @@ struct ReaderView: View {
     private var controls: some View {
         HStack(spacing: 8) {
             Button { showingOptions.toggle() } label: { Image(systemName: "textformat.size") }
-                .help("Theme, font and zoom")
+                .help("Change theme, font and zoom")
                 .popover(isPresented: $showingOptions, arrowEdge: .bottom) {
                     VStack(alignment: .leading, spacing: 0) {
                         Button {
@@ -277,7 +277,7 @@ struct ReaderView: View {
                 .help("Copy as Markdown")
             Button { dismiss() } label: { Image(systemName: "xmark") }
                 .keyboardShortcut(.cancelAction)
-                .help("Close Reader")
+                .help("Close reader")
             // Safari's zoom shortcuts.
             Button("Bigger") { zoom = ReaderZoom.step(zoom, by: 1) }
                 .keyboardShortcut("+", modifiers: .command).hidden().frame(width: 0)
@@ -300,7 +300,7 @@ struct ReaderView: View {
     private func updateLook() {
         let copy = appLook.transient()
         #if os(macOS)
-        copy.textScale = size.body / 14.5
+        copy.textScale = size.body / Look.baseUISize
         #else
         copy.textScale = size.body / 16
         #endif
@@ -308,7 +308,6 @@ struct ReaderView: View {
         copy.headingFont = font.lookStyle
         copy.family = font.family
         copy.density = .spacious
-        copy.sizedHeadings = true
         look = copy
     }
 
@@ -350,7 +349,7 @@ private struct SummaryBox: ViewModifier {
             .padding(.horizontal, 20).padding(.vertical, 16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(pressed ? Palette.pressed : hovering ? Palette.hover : Palette.hover.opacity(0.6),
-                        in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                        in: RoundedRectangle(cornerRadius: Radius.sheet, style: .continuous))
     }
 }
 
@@ -364,7 +363,7 @@ private struct SummaryButtonStyle: ButtonStyle {
             configuration.label
                 .foregroundStyle(Palette.text)
                 .modifier(SummaryBox(hovering: hovering, pressed: configuration.isPressed))
-                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: Radius.sheet, style: .continuous))
                 .onHover { hovering = $0 }
                 .animation(.easeOut(duration: 0.12), value: hovering)
         }

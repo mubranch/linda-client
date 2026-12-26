@@ -17,15 +17,27 @@ final class AutomationStore {
     private(set) var running: Set<String> = []
     /// The automation Delete was chosen for, waiting for its confirmation.
     var pendingDelete: String?
-    /// The editor sheet, for a new automation or one to change.
+    /// The editor sheet, for a new automation, one to change, or a copy of one.
     var editing: AutomationEditing?
+    /// The automation whose Share sheet is open.
+    var sharing: AutomationItem?
+    /// The automation Run Now was chosen for, while its prompt's input variables are asked for.
+    var pendingRun: AutomationItem?
+    /// Automations with runs older than the ones loaded.
+    private(set) var hasEarlierRuns: Set<String> = []
+    static let runPage = 50
+    /// The server's channels, for naming the one an automation posts in.
+    private(set) var channels: [AutomationChannel] = []
+    /// An automation picked in Spotlight, for the Automations page to open.
+    var requestedOpen: String?
 
     /// Bumped by `reset` (sign-out), so a load from before it can't put the old account's automations back.
     @ObservationIgnored private var generation = 0
 
     func reset() {
         generation += 1
-        items = []; loaded = false; error = nil; unavailable = false; runs = [:]; running = []; refreshing = false
+        items = []; loaded = false; error = nil; unavailable = false; runs = [:]; running = []; refreshing = false; channels = []
+        sharing = nil; pendingRun = nil; hasEarlierRuns = []
     }
 
     func item(_ id: String) -> AutomationItem? { items.first { $0.id == id } }
@@ -56,10 +68,14 @@ final class AutomationStore {
             }
             error = nil
             unavailable = false
+            // Each automation is findable in Spotlight by its name.
+            ChatSpotlight.setAutomations(items)
         } catch let failure as APIError where failure.status == 403 {
             guard generation == self.generation else { return }
             items = []
             unavailable = true
+        } catch where error is CancellationError || (error as? URLError)?.code == .cancelled {
+            // A refresh that was cancelled (the page was left, or another began) is not a failure to tell the person about.
         } catch {
             guard generation == self.generation else { return }
             self.error = error.localizedDescription
@@ -75,9 +91,32 @@ final class AutomationStore {
             let fresh = try await api.automation(id)
             guard generation == self.generation else { return }
             if let fresh { replace(fresh) }
-            let loadedRuns = try await api.automationRuns(id)
+            let loadedRuns = try await api.automationRuns(id, limit: Self.runPage)
             guard generation == self.generation else { return }
-            runs[id] = loadedRuns
+            // Earlier runs already shown stay below the newest page.
+            let known = runs[id]
+            let earlier = (known ?? []).filter { run in
+                !loadedRuns.contains { $0.id == run.id } && (loadedRuns.last.map { run.createdAt <= $0.createdAt } ?? false)
+            }
+            runs[id] = loadedRuns + earlier
+            if known == nil || earlier.isEmpty {
+                if loadedRuns.count >= Self.runPage { hasEarlierRuns.insert(id) } else { hasEarlierRuns.remove(id) }
+            }
+        } catch {
+            guard generation == self.generation else { return }
+            self.error = error.localizedDescription
+        }
+    }
+
+    /// The next page of older runs, so every run can be reached.
+    func loadEarlierRuns(_ id: String, api: APIClient?) async {
+        guard let api, let shown = runs[id] else { return }
+        let generation = generation
+        do {
+            let page = try await api.automationRuns(id, skip: shown.count, limit: Self.runPage)
+            guard generation == self.generation else { return }
+            runs[id] = (runs[id] ?? []) + page.filter { run in !(runs[id] ?? []).contains { $0.id == run.id } }
+            if page.count < Self.runPage { hasEarlierRuns.remove(id) }
         } catch {
             guard generation == self.generation else { return }
             self.error = error.localizedDescription
@@ -90,6 +129,7 @@ final class AutomationStore {
             var merged = item
             if merged.nextRuns.isEmpty { merged.nextRuns = items[index].nextRuns }
             if merged.lastRun == nil { merged.lastRun = items[index].lastRun }
+            if merged.accessGrants == nil { merged.accessGrants = items[index].accessGrants }
             items[index] = merged
         } else {
             items.insert(item, at: 0)
@@ -112,20 +152,55 @@ final class AutomationStore {
         return item
     }
 
-    func toggle(_ id: String, api: APIClient?) async {
+    func loadChannels(api: APIClient?) async {
+        guard let api, channels.isEmpty else { return }
+        channels = (try? await api.automationChannels()) ?? []
+    }
+
+    /// A new webhook URL; the old one stops working. The server answers with the automation and its new token.
+    func regenerateToken(_ id: String, api: APIClient?) async {
         guard let api else { return }
+        do {
+            if let item = try await api.regenerateAutomationToken(id) { replace(item) }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func toggle(_ id: String, api: APIClient?) async {
+        guard let api, let index = items.firstIndex(where: { $0.id == id }) else { return }
+        // Shown at once, and put back if the server refuses.
+        let before = items[index].isActive
+        items[index].isActive.toggle()
         do {
             if let item = try await api.toggleAutomation(id) {
                 replace(item)
                 if item.isActive { await AutomationWatcher.askPermission() }
             }
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            if let index = items.firstIndex(where: { $0.id == id }) { items[index].isActive = before }
+            self.error = error.localizedDescription
+        }
     }
 
-    func run(_ id: String, api: APIClient?) async {
+    /// Run Now: its owner is asked for the prompt's input variables first, when it has any. Anyone else's run
+    /// uses the defaults (the server takes variables only from the owner).
+    func requestRun(_ item: AutomationItem, userId: String?, api: APIClient?) async {
+        if item.isOwner(userId), !item.variables.isEmpty {
+            pendingRun = item
+        } else {
+            await run(item.id, api: api)
+        }
+    }
+
+    /// Replaces who it is shared with.
+    func share(_ id: String, _ share: AutomationShare, api: APIClient?) async throws {
+        guard let api else { return }
+        if let item = try await api.updateAutomationAccess(id, share) { replace(item) }
+    }
+
+    func run(_ id: String, variables: [String: String] = [:], api: APIClient?) async {
         guard let api else { return }
         do {
-            try await api.runAutomation(id)
+            try await api.runAutomation(id, variables: variables)
             running.insert(id)
         } catch { self.error = error.localizedDescription }
     }

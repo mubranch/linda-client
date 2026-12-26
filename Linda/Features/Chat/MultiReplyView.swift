@@ -77,7 +77,7 @@ struct MultiReplyView: View {
             Button { chat.showReply(shown.id) } label: {
                 HStack(spacing: 6) {
                     Image(systemName: followed ? "checkmark.circle.fill" : "circle")
-                        .foregroundStyle(followed ? AnyShapeStyle(.tint) : AnyShapeStyle(Palette.secondaryText))
+                        .foregroundStyle(followed ? Palette.primaryStyle : AnyShapeStyle(Palette.secondaryText))
                     Text(modelName(column, shown)).lineLimit(1)
                     if !shown.done { ProgressView().controlSize(.mini) }
                 }
@@ -87,13 +87,13 @@ struct MultiReplyView: View {
             }
             .buttonStyle(.plain)
             .disabled(chat.isStreaming)
-            .help(followed ? "The conversation goes on from this reply" : "Go on from this reply")
+            .help(followed ? "Conversation continues from this reply" : "Continue conversation from this reply")
             .uiTestID("replies.pick.\(column.modelIdx)")
             row(shown)
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 14).fill(followed ? Palette.hover.opacity(0.5) : .clear))
-        .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(followed ? Color.accentColor.opacity(0.35) : Palette.hairline))
+        .background(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).fill(followed ? Palette.hover.opacity(0.5) : .clear))
+        .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(followed ? Palette.primary.opacity(0.35) : Palette.hairline))
         .uiTestContainer("replies.column.\(column.modelIdx)")
     }
     #else

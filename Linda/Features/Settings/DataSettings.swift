@@ -22,19 +22,26 @@ struct DataSettings: View {
                 if let status {
                     Text(status).font(look.captionFont).foregroundStyle(Palette.secondaryText).padding(.vertical, 8)
                 }
-                SettingRow("Export chats", detail: "Save every chat as a JSON file Open WebUI can import.") {
-                    Button("Export…") { Task { await export() } }.buttonStyle(SettingButtonStyle())
+                if app.allows("chat.export") {
+                    SettingRow("Export chats", detail: "Save every chat as a JSON file Open WebUI can import.") {
+                        Button("Export…") { Task { await export() } }.buttonStyle(SettingButtonStyle())
+                    }
                 }
-                SettingRow("Import chats", detail: "Add chats from an Open WebUI export.") {
-                    Button("Import…") { importing = true }.buttonStyle(SettingButtonStyle())
+                if app.allows("chat.import") {
+                    SettingRow("Import chats", detail: "Add chats from an Open WebUI export.") {
+                        Button("Import…") { importing = true }.buttonStyle(SettingButtonStyle())
+                    }
                 }
                 SettingRow("Archive all chats", detail: "Move every chat to Archived chats.") {
                     Button("Archive All") { confirmArchive = true }.buttonStyle(SettingButtonStyle())
                 }
-                SettingRow("Delete all chats", detail: "Permanently delete every chat on the server.") {
-                    Button("Delete All", role: .destructive) { confirmDelete = true }.buttonStyle(SettingButtonStyle())
+                if app.allows("chat.delete") {
+                    SettingRow("Delete all chats", detail: "Permanently delete every chat on the server.") {
+                        Button("Delete All", role: .destructive) { confirmDelete = true }.buttonStyle(SettingButtonStyle())
+                    }
                 }
             }
+            if app.allows("chat.share") {
             SettingsGroup("Shared links") {
                 if sharedLoaded && shared.isEmpty {
                     SettingRow("No shared chats", detail: "Chats you share on the web appear here.") { EmptyView() }
@@ -50,6 +57,7 @@ struct DataSettings: View {
                         .buttonStyle(SettingButtonStyle())
                     }
                 }
+            }
             }
             SettingsGroup("Files") {
                 if loaded && files.isEmpty {

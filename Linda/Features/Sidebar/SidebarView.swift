@@ -9,6 +9,7 @@ import SwiftUI
 
 struct SidebarView: View {
     @Environment(AppModel.self) private var app
+    @Environment(Look.self) private var look
     @State var renaming: ChatSummary?
     @State var newTitle = ""
     @State var isAccountMenuPresented = false
@@ -21,8 +22,6 @@ struct SidebarView: View {
     @State var folderPrompt: FolderPrompt?
     @State var folderName = ""
     @State var deletingFolder: ChatFolder?
-    /// The server's matches for `query` (titles and messages, as Search finds them); nil until they arrive.
-    @State var found: [ChatSummary]?
 
     enum FolderPrompt: Equatable {
         case new(parentId: String?)
@@ -31,13 +30,44 @@ struct SidebarView: View {
 
     var body: some View {
         content
+            // The sidebar stays neutral: its icons and row actions do not take the accent.
+            .tint(Look.neutralTint)
+            #if os(macOS)
+            // Settings: a gear floating over the sidebar's bottom left corner (also ⌘,). The account's name, server
+            // and Log out are in Settings. The list scrolls under it.
+            .overlay(alignment: .bottomLeading) {
+                // The symbol size of the title bar's buttons (17 pt, measured against the chat's gear there), in a
+                // round button of their height; the control's size alone draws it smaller.
+                Button { app.openSettings() } label: {
+                    Image(systemName: "gearshape").font(.system(size: 17)).frame(width: 16, height: 16)
+                }
+                    .accessibilityLabel("Settings")
+                    .modifier(FloatingGlassButton())
+                    .help("Open settings (⌘,)")
+                    .uiTestID("toolbar.settings")
+                    .padding(12)
+            }
+            #endif
             .navigationTitle("Linda")
             .toolbar {
                 #if os(macOS)
                 // While the sidebar shows, Back and Forward sit in its part of the title bar. Hidden, the
                 // sidebar keeps only a sliver of title bar beside its button, so MainView moves them out.
                 if !sidebarHidden {
-                    ToolbarItem { BackForwardButtons() }
+                    BackForwardItems()
+                    // New Chat and New Folder behind one +, in the sidebar's part of the title bar: the list has no
+                    // New row and the section headers carry no buttons.
+                    ToolbarItem {
+                        Menu("New", systemImage: "plus") {
+                            Button("New Chat", systemImage: "square.and.pencil") { app.newChat() }
+                            if app.foldersAvailable {
+                                Button("New Folder", systemImage: "folder.badge.plus") { startNewFolder(parentId: nil) }
+                            }
+                        }
+                        .menuIndicator(.hidden)
+                        .help("Create new chat or folder")
+                        .uiTestID("sidebar.newMenu")
+                    }
                 }
                 #else
                 ToolbarItem(placement: .topBarTrailing) {
@@ -50,26 +80,6 @@ struct SidebarView: View {
                 }
                 #endif
             }
-            #if os(macOS)
-            .edgeBar(.bottom) {
-                AccountButton(isPresented: $isAccountMenuPresented)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-            }
-            .overlay(alignment: .bottom) {
-                if isAccountMenuPresented {
-                    ZStack(alignment: .bottom) {
-                        Color.black.opacity(0.001)
-                            .onTapGesture { isAccountMenuPresented = false }
-                        AccountMenu(isPresented: $isAccountMenuPresented)
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, 46)
-                            .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .bottom)))
-                    }
-                }
-            }
-            .animation(.easeOut(duration: 0.12), value: isAccountMenuPresented)
-            #endif
             .alert("Rename Chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
                 TextField("Title", text: $newTitle)
                 Button("Rename") {
@@ -95,7 +105,7 @@ struct SidebarView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Its subfolders are deleted too. Their chats aren't: they move to Chats.")
+                Text("Its subfolders are deleted too. Their chats aren't: they move to Recents.")
             }
             .environment(\.sidebarActions, SidebarActions(
                 renameChat: { startRename($0) },
@@ -118,37 +128,63 @@ struct SidebarView: View {
     /// One standard sidebar list on the Mac and iPhone: the destinations, then Pinned, Folders and the chats
     /// under their date sections (Today, Yesterday…), each a section that folds away.
     @ViewBuilder func list(now: Date) -> some View {
-        List(selection: Binding(get: { listSelection }, set: { app.selection = $0 })) {
-            Section {
-                defaultItems
-            }
-            sections(now: now)
-        }
+        listBody(now: now)
         .listStyle(.sidebar)
+        #if !os(macOS)
+        .listSectionSpacing(20)
+        #else
+        .environment(\.defaultMinListHeaderHeight, 24)
+        // Rows in the chat's own text size and weight, so the sidebar and the chat read as one page. Their color
+        // is the list's own.
+        .font(look.sidebarFont)
+        #endif
         .themedSidebar()
-        .searchable(text: Binding(get: { app.sidebarQuery }, set: { app.sidebarQuery = $0 }), placement: .sidebar, prompt: "Search")
-        .task(id: app.sidebarQuery) {
-            let text = app.sidebarQuery.trimmingCharacters(in: .whitespaces)
-            // The last query's matches go at once; the title filter shows until this one's are in.
-            found = nil
-            guard !text.isEmpty else { return }
-            try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled else { return }
-            let results = try? await app.api?.searchChats(text)
-            guard !Task.isCancelled else { return }
-            found = results ?? []
-        }
         #if os(iOS)
         .refreshable { await app.refreshAll() }
         #endif
     }
 
-    /// What the search shows: the server's matches once they're in, and until then the loaded chats whose title matches.
-    private var searchResults: [ChatSummary] {
-        if let found { return found }
-        let text = app.sidebarQuery.trimmingCharacters(in: .whitespaces)
-        let loaded = AppModel.mergedRecents([app.pinned, app.sidebarChats] + app.folderChats.values.map { $0 })
-        return loaded.filter { SkillMentions.readable($0.title).localizedStandardContains(text) }
+    @ViewBuilder private func listBody(now: Date) -> some View {
+        #if os(macOS)
+        // Several chats can be picked together (⌘-click, Shift-click) for the context menu's Archive and Delete, and
+        // the Delete key. The open chat stays open while more than one is picked.
+        List(selection: Binding<Set<SidebarItem>>(
+            get: {
+                app.sidebarPicked.count > 1 ? Set(app.sidebarPicked.map { SidebarItem.chat($0) }) : Set([listSelection].compactMap { $0 })
+            },
+            set: { picked in
+                let chats = picked.compactMap { item -> String? in if case .chat(let id) = item { id } else { nil } }
+                if picked.count > 1, chats.count > 1 {
+                    app.sidebarPicked = Set(chats)
+                } else if let one = picked.count == 1 ? picked.first : chats.first.map({ .chat($0) }) {
+                    app.sidebarPicked = []
+                    // A row clicked opens in the main column, which is then the one in use.
+                    app.splitFocused = false
+                    app.selection = one
+                }
+            }
+        )) {
+            Section { defaultItems }
+            sections(now: now)
+        }
+        .onChange(of: app.selection) { app.sidebarPicked = [] }
+        .onDeleteCommand {
+            if app.sidebarPicked.count > 1 {
+                app.deleteAskMany = Array(app.sidebarPicked)
+            } else if case .chat(let id)? = app.selection {
+                app.deleteAsk = id
+            } else if case .folder(let id)? = app.selection, let folder = app.folders.first(where: { $0.id == id }),
+                      folder.actions.contains(.delete) {
+                // Delete on a picked folder asks first, as on a chat.
+                deletingFolder = folder
+            }
+        }
+        #else
+        List(selection: Binding(get: { listSelection }, set: { app.selection = $0 })) {
+            Section { defaultItems }
+            sections(now: now)
+        }
+        #endif
     }
 
     /// What the list shows as picked: New Chat while nothing is.
@@ -159,92 +195,94 @@ struct SidebarView: View {
         if sizeClass == .compact, let saved = app.savedDraftId, app.selection == .chat(saved) { return .newChat }
         return app.selection
         #else
-        return app.selection ?? .newChat
+        return app.openSubAgents?.isSplit == true ? app.sidebarShown : (app.selection ?? .newChat)
         #endif
     }
 
     // MARK: Items
 
+    /// Rows the Mac's list leaves out: New Chat is in the toolbar's + menu (and ⌘N).
+    static func hidden(_ item: SidebarItem) -> Bool {
+        #if os(macOS)
+        item == .newChat
+        #else
+        false
+        #endif
+    }
+
     var defaultItems: some View {
-        // Automations only when the server lets this account use them.
-        ForEach(SidebarItem.defaultItems.filter { $0 != .automations || !app.automations.unavailable }, id: \.self) { item in
-            if let symbol = item.symbol, let displayName = item.displayName {
-                // The icon in the label colour, set on the icon itself: the sidebar list tints row icons with the accent.
-                Label {
-                    Text(displayName)
-                } icon: {
-                    Image(systemName: symbol).foregroundStyle(Palette.primary)
-                }
-                .tag(item)
-                .themedSidebarRow(item)
-                    .uiTestID("sidebar.\(item)")
-            }
+        // Automations only when the server lets this account use them; Notifications only when the server has them on.
+        ForEach(SidebarItem.defaultItems.filter {
+            ($0 != .automations || !app.automations.unavailable) && ($0 != .notifications || app.notificationsAvailable) && !Self.hidden($0)
+        }, id: \.self) { item in
+            // The list's own badge: the notifications not seen yet, and nothing at zero.
+            SidebarDestinationRow(item: item, badge: item == .notifications ? app.inbox.count : 0)
         }
         .task(id: app.user?.id) { if app.user != nil, !app.automations.loaded { await app.automations.refresh(api: app.api) } }
     }
 
     @ViewBuilder func sections(now: Date) -> some View {
-        if !app.sidebarQuery.trimmingCharacters(in: .whitespaces).isEmpty {
-            Section("Results") {
-                let results = searchResults
-                ForEach(results) { SidebarChatRow(chat: $0, now: now).environment(\.uiTestScope, "sidebar.results") }
-                if results.isEmpty {
-                    Text(found == nil ? "Searching…" : "No chats found")
-                        .foregroundStyle(Palette.secondaryStyle)
-                        .uiTestID("sidebar.noResults")
-                }
-            }
-        } else {
-            browsing(now: now)
-        }
-    }
-
-    @ViewBuilder func browsing(now: Date) -> some View {
-        if !app.pinned.isEmpty {
-            Section(isExpanded: expandedBinding("pinned")) {
-                ForEach(app.pinnedChats) { SidebarChatRow(chat: $0, now: now).environment(\.uiTestScope, "sidebar.pinned") }
-            } header: {
-                Text("Pinned").uiTestID("sidebar.heading.Pinned")
-            }
-        }
-
-        if app.foldersAvailable {
+        // No folders, no Folders section: an empty heading is only noise (New Folder is in the toolbar's + menu).
+        if app.foldersAvailable, !app.folders.isEmpty {
             Section(isExpanded: expandedBinding("folders")) {
                 ForEach(FolderNode.tree(app.folders)) { node in
                     SidebarFolderRow(node: node, now: now)
                         .environment(\.uiTestScope, "sidebar.section.Folders")
                 }
             } header: {
-                HStack(spacing: 2) {
-                    Text("Folders")
-                    Spacer(minLength: 4)
-                    SidebarIconButton("New Folder", systemImage: "plus") { startNewFolder(parentId: nil) }
-                        .uiTestID("sidebar.newFolder")
-                    // The chat list's options: which chats it shows, and Mark All as Read.
-                    SidebarMenuButton(title: "Chat list options", debugName: "folders") { chatsMenu }
-                }
+                // A plain section header, as the date sections: New Folder and the chat list's options (which chats
+                // it shows, Mark All as Read) are in its context menu.
+                Text("Folders")
+                    .sidebarSectionGap()
+                    .iconContextMenu {
+                        Button("New Folder…", systemImage: "folder.badge.plus") { startNewFolder(parentId: nil) }
+                        MenuDivider()
+                        chatsMenu
+                    }
+                    #if os(macOS)
+                    // A folder dropped on the heading leaves its parent for the top.
+                    .dropDestination(for: String.self) { items, _ in SidebarDrag.dropOutside(items, app: app) }
+                    #endif
                 .uiTestID("sidebar.heading.Folders")
+            }
+        }
+
+        if !app.pinned.isEmpty {
+            Section(isExpanded: expandedBinding("pinned")) {
+                ForEach(app.pinnedChats) { SidebarChatRow(chat: $0, now: now).environment(\.uiTestScope, "sidebar.pinned") }
+            } header: {
+                Text("Pinned").sidebarSectionGap().uiTestID("sidebar.heading.Pinned")
             }
         }
 
         // Each chat once in the whole list: one shown under Pinned or in an open folder isn't repeated here, as the
         // list can't hold the same row (tag) twice while chats move between lists.
         let elsewhere = Set(app.pinned.map(\.id)).union(app.folderChats.values.joined().map(\.id))
+        // One list, newest first, with no date headings (Today, Yesterday…): each row shows its own age.
         let groups = SidebarOrganization.dateGroups(app.sidebarChats, excluding: elsewhere, now: now)
-        ForEach(groups) { group in
-            Section(isExpanded: expandedBinding("date." + group.title)) {
-                ForEach(group.chats) { chat in
+        let chats = groups.flatMap(\.chats)
+        if !chats.isEmpty {
+            Section(isExpanded: expandedBinding("chats")) {
+                ForEach(chats) { chat in
                     SidebarChatRow(chat: chat, now: now)
                         .environment(\.uiTestScope, "sidebar.section.Chats")
                         #if os(macOS)
-                        // A chat dropped on the chat list leaves its folder.
-                        .dropDestination(for: String.self) { items, _ in leaveFolders(items) }
+                        // A chat dropped on the chat list leaves its folder, and a folder its parent.
+                        .dropDestination(for: String.self) { items, _ in SidebarDrag.dropOutside(items, app: app) }
                         #endif
                 }
             } header: {
-                Text(group.title)
-                    .uiTestID("sidebar.date.\(group.title)")
-                    .contextMenu { chatsMenu }
+                Text("Recents")
+                    .sidebarSectionGap()
+                    .uiTestID("sidebar.heading.Recents")
+                    .iconContextMenu {
+                        // With no folders the Folders heading is hidden, so New Folder is offered here as well.
+                        if app.foldersAvailable {
+                            Button("New Folder…", systemImage: "folder.badge.plus") { startNewFolder(parentId: nil) }
+                            MenuDivider()
+                        }
+                        chatsMenu
+                    }
             }
         }
         if groups.isEmpty, app.chatListStatus != .active {
@@ -252,16 +290,9 @@ struct SidebarView: View {
                 Text(app.chatListStatus == .archived ? "No archived chats" : "No chats")
                     .foregroundStyle(Palette.secondaryStyle)
                     // The way back to the active chats when no date section shows.
-                    .contextMenu { chatsMenu }
+                    .iconContextMenu { chatsMenu }
             }
         }
-    }
-
-    private func leaveFolders(_ items: [String]) -> Bool {
-        let ids = SidebarDrag.chatIds(items)
-        guard !ids.isEmpty else { return false }
-        Task { for id in ids { await app.moveChat(id, toFolder: nil) } }
-        return true
     }
 
     /// The chat list's options, as Open WebUI's Chats menu: which chats, and Mark all as read. In the Folders
@@ -337,6 +368,27 @@ struct SidebarView: View {
     }
 }
 
+/// One of the rows above the chats (Automations, Notifications): its symbol and name, and a count at
+/// its end as the list draws badges, which shows nothing at zero.
+struct SidebarDestinationRow: View {
+    let item: SidebarItem
+    var badge = 0
+
+    var body: some View {
+        if let symbol = item.symbol, let displayName = item.displayName {
+            Label {
+                Text(displayName).sidebarRowText()
+            } icon: {
+                Image(systemName: symbol)
+            }
+            .badge(badge)
+            .tag(item)
+            .themedSidebarRow(item)
+            .uiTestID("sidebar.\(item)")
+        }
+    }
+}
+
 extension EnvironmentValues {
     /// The window's sidebar column is collapsed.
     @Entry var sidebarHidden = false
@@ -344,22 +396,71 @@ extension EnvironmentValues {
 
 #if os(macOS)
 
-/// Back and Forward as one toolbar control, so they never split across the toolbar's overflow menu.
-struct BackForwardButtons: View {
+/// Back and Forward as toolbar items of their own, which the system draws as one pair, then the system's gap, so
+/// the next item keeps a glass shape of its own. The toolbar adds and removes them, so it lays itself out again.
+struct BackForwardItems: ToolbarContent {
     @Environment(AppModel.self) private var app
+    var placement: ToolbarItemPlacement = .automatic
+    /// The system's gap after the pair, where another item follows it.
+    var gapAfter = true
 
-    var body: some View {
-        ControlGroup {
-            Button(action: { app.goBack() }) { Image(systemName: "chevron.left") }
-                .help("Back (⌘[)")
-                .accessibilityLabel("Back")
-                .disabled(!app.canGoBack)
-            Button(action: { app.goForward() }) { Image(systemName: "chevron.right") }
-                .help("Forward (⌘])")
-                .accessibilityLabel("Forward")
-                .disabled(!app.canGoForward)
+    var body: some ToolbarContent {
+        // Each shows only while there is somewhere to go: a toolbar button is never greyed out.
+        if app.canGoBack {
+            ToolbarItem(placement: placement) {
+                Button(action: { app.goBack() }) { Image(systemName: "chevron.left") }
+                    .help("Go back (⌘[)")
+                    .accessibilityLabel("Back")
+                    .uiTestID("toolbar.back")
+            }
         }
-        .controlGroupStyle(.navigation)
+        if app.canGoForward {
+            ToolbarItem(placement: placement) {
+                Button(action: { app.goForward() }) { Image(systemName: "chevron.right") }
+                    .help("Go forward (⌘])")
+                    .accessibilityLabel("Forward")
+                    .uiTestID("toolbar.forward")
+            }
+        }
+        if gapAfter, app.canGoBack || app.canGoForward { ToolbarGap() }
     }
 }
 #endif
+
+extension View {
+    /// 20 points between a sidebar section's last row and the next section's heading. The iPhone's list takes it as
+    /// `listSectionSpacing`; the Mac's has no such setting, so its headings are 5 points taller (24, with the list's
+    /// `defaultMinListHeaderHeight`) and keep their text where it was above the rows.
+    func sidebarSectionGap() -> some View {
+        #if os(macOS)
+        // 12 pt in the secondary text color: the system's header (11 pt semibold, faint) was hard to read.
+        modifier(SidebarSectionFont()).foregroundStyle(Palette.secondaryText).textCase(nil)
+            .padding(.bottom, 2.5).frame(height: 24, alignment: .bottom)
+        #else
+        self
+        #endif
+    }
+}
+
+#if os(macOS)
+/// A round floating button as the system draws them: glass on macOS 26 and later, a bordered circle before.
+private struct FloatingGlassButton: ViewModifier {
+    func body(content: Content) -> some View {
+        // Clear glass with the text's color: the app's accent tints glass solid, and this button is not an
+        // accent of anything (he asked for it not to take the accent color).
+        if #available(macOS 26.0, *) {
+            content.buttonStyle(.glass).buttonBorderShape(.circle).controlSize(.extraLarge)
+                .tint(nil).foregroundStyle(Palette.text)
+        } else {
+            content.buttonStyle(.bordered).buttonBorderShape(.circle).controlSize(.extraLarge)
+                .tint(nil).foregroundStyle(Palette.text)
+        }
+    }
+}
+#endif
+
+/// The sidebar's section labels: 12 pt in the app's text font.
+private struct SidebarSectionFont: ViewModifier {
+    @Environment(Look.self) private var look
+    func body(content: Content) -> some View { content.font(look.sidebarSectionFont) }
+}

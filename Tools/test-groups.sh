@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Runs only the unit test suites and UI tests of the groups a change touches (see Tools/TEST_GROUPS.md).
-#   Tools/test-groups.sh documents chat     # named groups
+#   Tools/test-groups.sh folders chat       # named groups
 #   Tools/test-groups.sh --changed [base]   # groups for files changed since base (default HEAD), plus uncommitted
 #   Tools/test-groups.sh --list             # show the groups
 #   --unit-only / --ui-only                 # skip the UI tests / the unit tests
@@ -14,10 +14,11 @@ typeset -A groups
 # One feature each: a few unit suites and a few UI tests (UI_GROUPS in Tools/ui_tests.py has the same names).
 groups[smoke]=""                                  # UI: new chat, send, reply; added to every UI run
 groups[chat-turns]="ChatControllerTests ChatPathCacheTests ChatRequestTests WorkingChatTests SubAgentThreadTests SplitViewTests"
-groups[automations]="AutomationTests"
+groups[automations]="AutomationTests AutomationServerTests"
+groups[notifications]="InboxTests StubServerTests"   # Open WebUI's inbox: the sidebar's bell, its badge and page
 groups[composer]="PluginIconTests ComposerReturnTests SlashCommandTests AuthoringRowTests MimeTypeTests"
 groups[multi-model]="MultiModelTests"
-groups[machines]="MachinePickerTests"
+groups[machines]="MachinePickerTests DesktopTests"
 groups[stop]="StopTests"
 groups[regenerate]="HistoryMergeTests"
 groups[edit]="ConversationFeatureTests"
@@ -26,14 +27,11 @@ groups[ask-user]=""
 groups[reply-content]="InlineTagParsingTests CitationSliceTests ResponseEventTests ThinkingGroupTests RichContentTests ServerMessageTests"
 groups[rendering-markdown]="CitationLinkTests DisplayMathTests InlineHighlightTests AngleBracketTests SelectableTextTests HighlightRangeTests SourceTextTests MarkdownBlockQuoteAndFootnoteTests MarkdownImageTests"
 groups[rendering-visuals]="FullScreenArtifactTests"
-groups[documents]="ArtifactToolTests DocumentAutosaveTests DocumentRichBlockTests DocumentLatexCSVTests DocumentLibraryTests DocumentExportTests DocumentThemeTests DocumentEditingTests DocumentTitleTests SlideDeckTests SlideRenderTests SlideEditingTests SlideThemeLibraryTests HTMLDeckParserTests HTMLDeckSanitizerTests HTMLDeckThemeTests HTMLDeckEditTests HTMLDeckPPTXTests HTMLDeckStandaloneTests HTMLDeckConvertTests HTMLDeckRenderTests"
-groups[comments]="DocumentCommentTests"                # floating comments on documents
-groups[library]="LibraryTests"
-groups[sidebar-search]="SidebarOrganizationTests"
+groups[spotlight]="SpotlightTests"                     # chats and automations in the system's search
 groups[sidebar-rows]="SidebarOrganizationTests SidebarRowHoverTests WorkingChatTests"
-groups[folders]="SidebarOrganizationTests"
-groups[settings]="UserSettingsTests"
-groups[themes]="AppThemeTests"                         # the app's color themes (Settings › Appearance)
+groups[folders]="SidebarOrganizationTests FolderPageTests"
+groups[settings]="UserSettingsTests ServerConfigTests ServerAdminTests"
+groups[themes]="AppThemeTests AppIconTests"                         # the app's color themes (Settings › Appearance)
 groups[plugins]="PluginEventTests PluginModelTests ValveFieldTests ScriptRunnerTests PluginStabilityTests SkillTests SecretsProcessTests"
 groups[workspace]="WorkspaceTests SkillTests"
 groups[sign-in-session]="SessionTests"
@@ -43,16 +41,15 @@ groups[long]=""  # UI only: the long-thread test, opt-in
 # Source file → its groups (a file in no group runs only the smoke test).
 group_for() {
   case "$1" in
-    *AppTheme*|*DesignSystem/Theme.swift) echo themes ;;
-    *Features/Library/*) echo library ;;
-    *Features/Documents/DocumentComment*) echo comments documents ;;
-    *Features/Documents/*|*Slide*) echo documents ;;
+    *AppTheme*|*AppIcon*|*DesignSystem/Theme.swift) echo themes ;;
+    *Features/Notifications/*|*Inbox*) echo notifications ;;
     *FullScreenArtifact*|*Artifact*|*Mermaid*|*Math*) echo rendering-visuals ;;
     *Markdown*|*SourceText*|*Highlights*|*SelectableText*) echo rendering-markdown ;;
     *MultiReply*|*ModelPicker*) echo multi-model ;;
     *AskUser*) echo ask-user ;;
-    *MachinePicker*) echo machines ;;
-    *Sidebar/SidebarView*) echo sidebar-search sidebar-rows ;;
+    *MachinePicker*|*Features/Desktop/*) echo machines ;;
+    *Spotlight*) echo spotlight ;;
+    *Sidebar/SidebarView*) echo sidebar-rows ;;
     *SidebarOrganization*) echo sidebar-rows folders ;;
     *Folder*) echo folders ;;
     *Sidebar/*) echo sidebar-rows ;;
@@ -67,7 +64,7 @@ group_for() {
     *AppModel*|*Keychain*|*LindaApp*) echo sign-in-session ;;
     *Plugin*|*Valve*|*Skill*|*Secrets*) echo plugins ;;
     *Workspace*) echo workspace ;;
-    *Settings*) echo settings ;;
+    *Settings*|*ServerConfig*|*ServerAdmin*) echo settings ;;
     *APIClient*|*Socket*|*JSON*|*Session*) echo network ;;
     LindaTests/*) basename "$1" .swift ;;
   esac

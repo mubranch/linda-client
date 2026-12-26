@@ -10,6 +10,12 @@ struct SubAgentPanel: View {
     private var parent: ChatController? { state.parentChatId.map { app.loadedController(for: $0) ?? app.controller(for: $0) } }
     private var threads: [SubAgentThread] { parent.map(SubAgentThread.threads) ?? [] }
 
+    /// The chat this pane shows, if it shows one.
+    private var beside: ChatController? {
+        if state.isNew { return app.splitDraft }
+        return state.threadId.map { app.loadedController(for: $0) ?? app.controller(for: $0) }
+    }
+
     var body: some View {
         Group {
             if state.isNew, let draft = app.splitDraft {
@@ -33,12 +39,27 @@ struct SubAgentPanel: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Palette.canvas)
-        .modifier(PanelToolbar(icon: state.isSplit ? "square.split.2x1" : "text.append",
+        // A click anywhere in the split's pane makes it the one in use, as typing in its field does.
+        .onClickInside { if state.isSplit, !app.splitFocused { app.splitFocused = true } }
+        .bareWindowToolbar()
+        .modifier(PanelToolbar(icon: state.isSplit ? "square.split.2x1" : "square.stack.3d.up",
                                title: state.isSplit ? "Split View" : "Sub-agents", close: { app.openSubAgents = nil }) {
+            #if os(macOS)
+            // A sub-agent's thread: back to the list of them, where the strip over the thread had it.
+            if state.threadId != nil, !state.isSplit {
+                ToolbarItem {
+                    Button { app.openSubAgents?.threadId = nil } label: { Label("All Sub-agents", systemImage: "chevron.left") }
+                        .help("Go back to all sub-agents")
+                        .keyboardShortcut("[", modifiers: .command)
+                        .uiTestID("panel.back")
+                }
+            }
+            if let beside { ChatControls(app: app, chat: beside, placement: .automatic, inPane: true) }
+            #endif
             if let threadId = state.threadId {
                 ToolbarItem {
-                    Button { app.selection = .chat(threadId) } label: { Label("Open as Chat", systemImage: "scope") }
-                        .help("Open as a chat")
+                    Button { app.selection = .chat(threadId) } label: { Label("Open as Chat", systemImage: "arrow.up.left.and.arrow.down.right") }
+                        .help("Open as chat")
                         .uiTestID("panel.openAsChat.toolbar")
                 }
             }
@@ -63,9 +84,9 @@ struct SplitDropPane: View {
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(targeted ? Color.accentColor : Palette.hairline, style: StrokeStyle(lineWidth: targeted ? 2 : 1, dash: [6, 5]))
-                .background(targeted ? Color.accentColor.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+                .strokeBorder(targeted ? Palette.primary : Palette.hairline, style: StrokeStyle(lineWidth: targeted ? 2 : 1, dash: [6, 5]))
+                .background(targeted ? Palette.primary.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                 .padding(16)
         }
         .contentShape(Rectangle())

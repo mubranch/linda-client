@@ -15,6 +15,8 @@ struct ContextRing: View {
     let window: Int?
     /// Counted from the text because the server reported no usage.
     var estimated = false
+    /// The numbers written out, as a row of the chat's settings.
+    var asCard = false
     @State private var hovering = false
     @State private var showingCard = false
 
@@ -25,24 +27,47 @@ struct ContextRing: View {
 
     private var tint: Color {
         let f = fraction ?? 0
-        return f > 0.9 ? .red : f > 0.75 ? .orange : look.accent
+        return f > 0.9 ? .red : f > 0.75 ? .orange : Palette.secondaryText
     }
 
     var body: some View {
+        if asCard { numbers.uiTestContainer("chat.context") } else { compact }
+    }
+
+    @ViewBuilder private var compact: some View {
+        #if os(macOS)
+        // In the toolbar: a click shows the numbers in a popover.
+        Button { showingCard.toggle() } label: { ring.frame(width: 14, height: 14).padding(.horizontal, 3) }
+            .popover(isPresented: $showingCard, arrowEdge: .bottom) { numbers.padding(14).frame(width: 250, alignment: .leading) }
+            .help("Context: " + summary)
+            .accessibilityLabel("Context used")
+            .accessibilityValue(summary)
+            .uiTestID("chat.context")
+        #else
+        hoverRing
+        #endif
+    }
+
+    private var ring: some View {
         let f = fraction ?? 0
-        // A filled slice inside a thin outline, like a pie chart, not a short arc on a gray track:
-        // that is what an activity spinner looks like, and a nearly empty context read as one that
-        // spun forever.
-        ZStack {
-            Circle().strokeBorder(Palette.secondaryText.opacity(0.45), lineWidth: 1.25)
-            ContextSlice(fraction: used == nil ? 0 : max(f, 0.03))
-                .fill(tint)
-                .padding(2.5)
+        // A ring that fills: a faint track with a colored stroke over the used part, from twelve o'clock, clockwise.
+        // No center and no slice.
+        return ZStack {
+            Circle().stroke(Palette.secondaryText.opacity(0.3), lineWidth: 2)
+            Circle()
+                .trim(from: 0, to: used == nil ? 0 : max(f, 0.03))
+                .stroke(tint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                .rotationEffect(.degrees(-90))
                 .animation(.snappy, value: f)
         }
+    }
+
+    private var hoverRing: some View {
+        ring
+        .padding(1)
         .frame(width: 14, height: 14)
         .padding(7)
-        .background(Circle().fill(Palette.text.opacity(hovering ? 0.07 : 0)))
+        .background(Circle().fill(hovering ? Palette.hover : .clear))
         .contentShape(Circle())
         .onHover { inside in
             hovering = inside
@@ -66,11 +91,21 @@ struct ContextRing: View {
     private func fmt(_ n: Int) -> String { n.formatted(.number.notation(.compactName).precision(.fractionLength(0...1))) }
 
     private var card: some View {
+        numbers
+        .padding(12)
+        .frame(width: 230, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).fill(Palette.composerFill))
+        .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.composerBorder))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+    }
+
+    private var numbers: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Context window").font(.system(size: 12, weight: .semibold))
+                // A row's title in the chat's settings is the text; the popover's own heading is a title.
+                Text("Context window").textRole(asCard ? .text : .title)
                 Spacer(minLength: 16)
-                if let fraction { Text("\(Int((fraction * 100).rounded()))% used").font(.system(size: 12)).foregroundStyle(Palette.secondaryText) }
+                if let fraction { Text("\(Int((fraction * 100).rounded()))% used").textRole(.small).foregroundStyle(Palette.secondaryText) }
             }
             if let fraction {
                 GeometryReader { geo in
@@ -81,14 +116,9 @@ struct ContextRing: View {
                 }
                 .frame(height: 4)
             }
-            Text(detail).font(.system(size: 12)).foregroundStyle(Palette.secondaryText)
+            Text(detail).textRole(.small).foregroundStyle(Palette.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(12)
-        .frame(width: 230, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Palette.composerFill))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Palette.composerBorder))
-        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
         .foregroundStyle(Palette.text)
     }
 
@@ -109,28 +139,5 @@ struct ContextRing: View {
     private var summary: String {
         if let fraction { return "\(Int((fraction * 100).rounded())) percent, \(detail)" }
         return detail
-    }
-}
-
-/// The used part of the context as a pie slice from twelve o'clock, clockwise.
-private struct ContextSlice: Shape {
-    var fraction: Double
-
-    var animatableData: Double {
-        get { fraction }
-        set { fraction = newValue }
-    }
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        guard fraction > 0 else { return path }
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let radius = min(rect.width, rect.height) / 2
-        if fraction >= 1 { return Path(ellipseIn: rect) }
-        path.move(to: center)
-        path.addArc(center: center, radius: radius, startAngle: .degrees(-90),
-                    endAngle: .degrees(-90 + 360 * fraction), clockwise: false)
-        path.closeSubpath()
-        return path
     }
 }

@@ -247,7 +247,7 @@ struct PluginsView: View {
         }
     }
 
-    /// The Mac opens the editors as a palette over the window, as Search is; iPhone as a sheet.
+    /// The Mac opens the editors as a palette over the window; iPhone as a sheet.
     private func edit(_ request: SkillEditRequest) {
         #if os(macOS)
         app.workspaceEditor = .skill(request, onSaved: { [library, app] in await library.skillsChanged(app) })
@@ -346,10 +346,10 @@ struct PluginsView: View {
             } label: {
                 Label("Add", systemImage: "plus")
             }
-            .tip("Add a skill")
+            .tip("Add skill")
         } else if filter == .prompts {
             Button("New Prompt", systemImage: "plus") { edit(PromptEditRequest()) }
-                .tip("New prompt")
+                .tip("Create new prompt")
         } else {
             pluginAddMenu
         }
@@ -369,12 +369,12 @@ struct PluginsView: View {
             Label("Add", systemImage: "plus")
         }
         .disabled(!isAdmin)
-        .tip(isAdmin ? "Add a plugin" : "Adding plugins needs an admin account")
+        .tip(isAdmin ? "Add plugin" : "Adding plugins needs admin account")
     }
 
     private func section<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(look.uiFont.weight(.medium)).foregroundStyle(Palette.text)
+            Text(title).font(look.titleFont).foregroundStyle(Palette.text)
             content()
         }
     }
@@ -382,7 +382,7 @@ struct PluginsView: View {
     private func notice(_ text: String) -> some View {
         Text(text).font(look.uiFont).foregroundStyle(Palette.secondaryText)
             .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-            .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 10))
+            .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     // MARK: Installed
@@ -649,13 +649,13 @@ private struct CommunityCard: View {
             HStack(alignment: .top, spacing: 14) {
                 RemoteIcon(url: item.imageURL, fallback: item.kind.icon)
                 .frame(width: 36, height: 36)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Palette.hairline))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.hairline))
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(item.name).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
                         if let version = item.version {
-                            Text("v" + version).font(.system(size: 11, design: .monospaced)).foregroundStyle(Palette.secondaryText)
+                            Text("v" + version).textRole(.smallCode).foregroundStyle(Palette.secondaryText)
                         }
                         if installed {
                             Image(systemName: "checkmark.circle").font(.system(size: 12, weight: .light))
@@ -675,7 +675,7 @@ private struct CommunityCard: View {
             }
             .padding(.vertical, 14)
             .padding(.horizontal, 8)
-            .background(RoundedRectangle(cornerRadius: 10).fill(hovering ? PageMetrics.cardFill : .clear))
+            .background(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(hovering ? Palette.hover : .clear))
             .overlay(alignment: .bottom) { Rectangle().fill(Palette.hairline).frame(height: 0.5).padding(.leading, 58) }
             .contentShape(Rectangle())
         }
@@ -701,20 +701,20 @@ private struct PluginRow: View {
         HStack(spacing: 14) {
             RemoteIcon(url: plugin.iconURL, fallback: plugin.kind.icon)
                 .frame(width: 36, height: 36)
-                .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Palette.hairline))
+                .clipShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.hairline))
             VStack(alignment: .leading, spacing: 4) {
                 Text(plugin.name).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
                 HStack(spacing: 6) {
                     Text(plugin.kind.rawValue)
                         .font(look.captionFont).foregroundStyle(Palette.secondaryText)
                         .padding(.horizontal, 6).padding(.vertical, 1)
-                        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 5))
+                        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
                     if !plugin.isActive { Text("Off").font(look.captionFont).foregroundStyle(.orange) }
                     if plugin.isGlobal { Text("· On for all models").font(look.captionFont).foregroundStyle(Palette.secondaryText) }
                     if plugin.unused {
                         Text("· Not used by any model").font(look.captionFont).foregroundStyle(.orange)
-                            .tip("Choose “Use for all models” in the ⋯ menu, or add it to a model in Open WebUI.")
+                            .tip("Choose “Use for all models” in ⋯ menu, or add to model in Open WebUI")
                     }
                     if !plugin.description.isEmpty {
                         Text("· " + plugin.description).font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1)
@@ -743,7 +743,7 @@ private struct PluginRow: View {
                 }
                 .menuStyle(.button).buttonStyle(IconButtonStyle()).menuIndicator(.hidden).fixedSize()
                 .opacity(hovering ? 1 : 0.6)
-                .tip("More")
+                .tip("Show more actions")
                 .accessibilityLabel("More actions for \(plugin.name)")
             }
         }

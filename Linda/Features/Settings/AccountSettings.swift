@@ -65,6 +65,7 @@ struct AccountSettings: View {
                     Button("Change…") { changingPassword = true }.buttonStyle(SettingButtonStyle())
                 }
             }
+            if app.allows("features.api_keys") {
             SettingsGroup("API key") {
                 SettingRow("API key", detail: keyDetail) {
                     HStack(spacing: 6) {
@@ -78,6 +79,7 @@ struct AccountSettings: View {
                         }
                     }
                 }
+            }
             }
             SettingsGroup {
                 SettingRow("Log out", detail: app.sessionIsShared

@@ -23,6 +23,48 @@ struct CitationLinkTests {
         #expect(citationLinks(text, known: []).isEmpty)
     }
 
+    /// "[Wikipedia](https://…) [1]" is the source twice: it shows once, as a pill, with no link words and no bare number.
+    @Test func aCitedLinkShowsOnceAsAPill() {
+        let text = "Confirmed by [Wikipedia](https://en.wikipedia.org/wiki/K2) [1] and [Britannica](https://www.britannica.com/place/K2) [4]."
+        // The reply has source 4 only: its link gives way to the citation; the other becomes a pill of the page.
+        let runs = Markdown.inline(text, known: [4]).runs.compactMap(\.link)
+        #expect(runs.count == 2)
+        #expect(runs.first.flatMap(CitationPill.page)?.url.absoluteString == "https://en.wikipedia.org/wiki/K2")
+        #expect(runs.first.flatMap(CitationPill.page)?.name == "Wikipedia")
+        #expect(runs.last?.absoluteString == "linda-cite:4")
+        let shown = plain(text, known: [4])
+        #expect(!shown.contains("[1]") && !shown.contains("Britannica") && !shown.contains("Wikipedia"))
+        // While sources may still arrive, each is a pill of its page, so nothing is lost if they never do.
+        #expect(Markdown.inline(text, known: nil).runs.compactMap(\.link).allSatisfy { CitationPill.page($0) != nil })
+        // A link that is not cited stays a link.
+        let free = Markdown.inline("See [the docs](https://example.com/docs) for more.", known: [1]).runs.compactMap(\.link)
+        #expect(free.map(\.absoluteString) == ["https://example.com/docs"])
+    }
+
+    @Test func noSemicolonBetweenTwoPills() {
+        let text = "Sources: [Wikipedia](https://en.wikipedia.org/wiki/K2) [1]; [Thomas Cook](https://www.thomascook.in/blog) [2]."
+        #expect(!plain(text, known: [1]).contains(";"))
+        #expect(!plain(text, known: nil).contains(";"))
+        #expect(plain("Fast [1], [2] and cheap; done.", known: [1, 2]).contains("cheap; done"))
+        // The closing line is only its pills: no "Sources:" and no full stop.
+        let end = plain("K2 is second.\n\n" + text, known: [1])
+        #expect(!end.contains("Sources") && !end.hasSuffix("."))
+        #expect(Markdown.inline(text, known: [1]).runs.compactMap(\.link).count == 2)
+        #expect(plain("Sources: see [1] for more.", known: [1]).contains("Sources"))
+    }
+
+    @Test func aSourcesSentenceOfPlainLinksIsPills() {
+        let text = "Results can vary. Sources: [PUBG](https://www.protondb.com/app/578080), [Manor Lords](https://www.protondb.com/app/1363080), and [WARDOGS](https://www.protondb.com/app/9)."
+        let links = Markdown.inline(text, known: nil).runs.compactMap(\.link)
+        #expect(links.count == 3 && links.allSatisfy { $0.scheme == Markdown.sourceLinkScheme })
+        #expect(links.compactMap { CitationPill.page($0)?.name } == ["PUBG", "Manor Lords", "WARDOGS"])
+        #expect(CitationPill.page(links[0])?.url.absoluteString == "https://www.protondb.com/app/578080")
+        let words = plain(text, known: nil)
+        #expect(words.hasPrefix("Results can vary.") && !words.contains("Sources") && !words.contains(",") && !words.contains("and"))
+        // A sentence that only mentions sources keeps its links.
+        #expect(Markdown.inline("Sources vary: see [the docs](https://example.com/docs) for more.", known: nil).runs.compactMap(\.link).first?.scheme == "https")
+    }
+
     @Test func knownSourcesAreLinked() {
         #expect(citationLinks("Fast [1] and cheap [2].", known: [1]).count == 1)
         #expect(Markdown.linkCitations("a [2]", known: [1]) == "a [2]")
@@ -206,5 +248,116 @@ struct CRLFMarkdownTests {
 
     @Test func frontMatterGoesWithCRLF() {
         #expect(MarkdownFileView.body(of: "---\r\ntitle: A\r\n---\r\n# Page") == "# Page")
+    }
+}
+
+/// How a reply's blocks are laid out: what belongs to a list item, the space between blocks, and the marks of a
+/// reply that is still streaming.
+struct ReplyLayoutTests {
+    @Test func aParagraphIndentedUnderAnItemBelongsToIt() {
+        let blocks = Markdown.blocks("1. **Install**\n\n   Run the installer.\n   Accept the defaults.\n\n2. Check\n   - nested\n\nAfter.")
+        #expect(blocks == [
+            .bullet("**Install**\n\nRun the installer.\nAccept the defaults.", ordered: "1."),
+            .bullet("Check", ordered: "2."),
+            .bullet("nested", ordered: nil, level: 1),
+            .paragraph("After."),
+        ])
+        // A table or display math under an item stands on its own, and text at the margin is not the item's.
+        #expect(Markdown.blocks("- item\n\n  | a | b |\n  |---|---|\n  | 1 | 2 |").count == 2)
+        #expect(Markdown.blocks("- item\n\nNot indented.") == [.bullet("item", ordered: nil), .paragraph("Not indented.")])
+    }
+
+    private func gap(_ markdown: String, _ index: Int, first: Bool = false) -> CGFloat {
+        MarkdownText.spacing(before: index, in: Markdown.blocks(markdown), firstOfGroup: first, block: 12)
+    }
+
+    @Test func blocksThatBelongTogetherSitCloser() {
+        #expect(gap("One.\n\nTwo.", 1) == 12)
+        // A heading: more above it, less under it.
+        #expect(gap("One.\n\n## Head\n\nTwo.", 1) == 24)
+        #expect(gap("One.\n\n### Head\n\nTwo.", 1) == 20)
+        #expect(gap("One.\n\n### Head\n\nTwo.", 2) == 6)
+        #expect(gap("# Title\n## Sub", 1) == 8)
+        // Items of one list; a list of another kind at the same level is a new list.
+        #expect(gap("- a\n- b", 1) == 3)
+        #expect(gap("1. a\n   more\n2. b", 1) == 8)
+        #expect(gap("1. a\n   - b", 1) == 3)
+        #expect(gap("1. a\n\n- [ ] b", 1) == 12)
+        #expect(gap("- a\n\n1. b", 1) == 12)
+        // A list under the line that introduces it.
+        #expect(gap("**You need:**\n- a", 1) == 6)
+        #expect(gap("Some text.\n\n- a", 1) == 12)
+        // The first block of a text view, whose view is already a paragraph's space from the one above.
+        #expect(gap("```\ncode\n```\n\n## Head", 1, first: true) == 12)
+        #expect(gap("```\ncode\n```\n\nText.", 1, first: true) == 0)
+        #expect(gap("Text.", 0, first: true) == 0)
+    }
+
+    @Test func aStreamingBlockShowsItsOpenMarksClosed() {
+        let closed = Markdown.closingOpenMarks
+        #expect(closed("The **tallest") == "The **tallest**")
+        #expect(closed("The **tallest ") == "The **tallest**")
+        #expect(closed("The **tallest*") == "The **tallest**")
+        #expect(closed("The **") == "The ")
+        #expect(closed("The *") == "The ")
+        #expect(closed("An *open and **nested") == "An *open and **nested***")
+        #expect(closed("Run `git sta") == "Run `git sta`")
+        #expect(closed("See [the page](https://exa") == "See the page")
+        #expect(closed("~~gone") == "~~gone~~")
+        // Finished text, and asterisks that are not marks, stay as written.
+        for text in ["Plain.", "**Bold** and *italic* and `code`.", "2 * 3 = 6", "`a * b` and **c**", "[a](b) done"] {
+            #expect(closed(text) == text)
+        }
+    }
+
+    @Test func headingsAreTheTextsSizeAndHeavier() {
+        let look = Look().transient()
+        // Everything in a chat is one size: a heading differs by weight alone.
+        #expect((1...4).allSatisfy { look.headingSize($0) == look.bodySize })
+        #expect(look.replyHeadingWeight > look.replyStrongWeight)
+        // Bold is two steps over the text: Regular over ExtraLight on a dark page.
+        look.replyFont = .legible
+        look.lightReplies = true
+        #expect(look.replyWeight == 200 && look.replyStrongWeight == 400)
+        look.lightReplies = false
+        #expect(look.replyWeight == 300 && look.replyStrongWeight == 500 && look.replyHeadingWeight == 600)
+    }
+
+    @Test func onlyColumnsOfFiguresAreRightAligned() {
+        let table = MarkdownTable(header: ["Option", "Cost", "Life", "Share"], alignments: [.leading, .trailing, .trailing, .center],
+                                  rows: [["Gas furnace", "About $3,000–$6,000 installed", "15 years", "40%"],
+                                         ["Heat pump", "$8,000", "–", "60%"]])
+        #expect(table.alignment(of: 0) == .leading)
+        #expect(table.alignment(of: 1) == .leading)     // phrases, though marked right-aligned
+        #expect(table.alignment(of: 2) == .trailing)
+        #expect(table.alignment(of: 3) == .center)
+    }
+
+    @Test func aSourceChipIsSmallerAndPunctuationClosesUpToIt() {
+        #expect(CitationPill.labelSize(in: 15) == 13)
+        #expect(CitationPill.closingUp(" .") == "." && CitationPill.closingUp(" ; check") == "; check")
+        #expect(CitationPill.closingUp(" and more") == " and more" && CitationPill.closingUp(".") == ".")
+    }
+
+    @Test func aRangeOfFiguresStaysOnOneLine() {
+        let kept = Markdown.keepingRangesTogether
+        #expect(kept("About $3,000–$6,000 installed") == "About $3,000\u{2060}–\u{2060}$6,000 installed")
+        #expect(kept("10-15 years") == "10\u{2060}-\u{2060}15 years")
+        for text in ["a well-known fact", "Plain – with a dash", "x-1"] { #expect(kept(text) == text) }
+        #expect(RichTextBuilder.copied(kept("10-15") + "\u{2028}next\u{00A0}one") == "10-15\nnext one")
+    }
+
+    @Test func aTableOrCodeSitsCloseUnderItsHeading() {
+        let blocks = Markdown.blocks("Text.\n\n## Cost\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n## Code\n\n```\nx\n```\n\nText.\n\n```\ny\n```")
+        let space = { MarkdownText.spacing(beforeView: $0, in: blocks, block: 12) }
+        #expect(space(2) == 8 && space(4) == 8 && space(6) == 12)
+    }
+
+    @Test func aColumnKeepsItsLongestWordWhole() {
+        // Without word widths the first column is squeezed to the minimum; with them it keeps its word.
+        let ideal: [CGFloat] = [190, 420, 430, 400, 90]
+        #expect(TableLayout.widths(ideal: ideal, available: 624, minColumn: 64)[0] < 90)
+        let widths = TableLayout.widths(ideal: ideal, available: 624, minColumn: 64, wordWidths: [101, 130, 110, 140, 80])
+        #expect(widths[0] >= 101 && widths[4] == 90 && widths.reduce(0, +) <= 624)
     }
 }

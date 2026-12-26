@@ -49,6 +49,10 @@ final class AutomationWatcher {
 
     /// Called once at launch: the Mac's periodic check, and iPhone's background refresh handler (which iOS
     /// needs before launch ends). Neither asks for notification permission.
+    #if !os(macOS)
+    private var registered = false
+    #endif
+
     func install(_ app: AppModel) {
         self.app = app
         #if os(macOS)
@@ -66,6 +70,9 @@ final class AutomationWatcher {
         }
         activity = scheduler
         #else
+        // Once per launch: registering the same task again stops the app.
+        guard !registered else { return }
+        registered = true
         BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.taskIdentifier, using: nil) { task in
             Task { @MainActor in AutomationWatcher.shared.handle(task) }
         }
@@ -95,7 +102,7 @@ final class AutomationWatcher {
 
     private var account: String? {
         guard let app, let user = app.user else { return nil }
-        return LibraryStore.accountKey(server: app.serverURLString, userId: user.id)
+        return SpotlightStore.accountKey(server: app.serverURLString, userId: user.id)
     }
 
     /// A new automation: its first run is told about.

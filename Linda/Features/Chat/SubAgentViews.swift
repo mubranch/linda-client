@@ -16,9 +16,6 @@ enum SubAgent {
         return nil
     }
 
-    /// The community Sub Agent plugin, by its tool id (for example `sub_agent` or `sub_agent_7bfeb0b7`).
-    static func isPlugin(_ toolId: String) -> Bool { toolId == "sub_agent" || toolId.hasPrefix("sub_agent_") }
-
     static func isCall(_ item: JSONValue) -> Bool {
         ["function_call", "tool"].contains(item["type"]?.string ?? "") && source(of: item["name"]?.string ?? "") != nil
     }
@@ -129,6 +126,7 @@ struct SubAgentCallView: View {
     let result: String?
     let replyModel: String?
     @State private var expanded = false
+    @State private var headerHovering = false
 
     private var source: SubAgent.Source { SubAgent.source(of: item["name"]?.string ?? "") ?? .native }
     private var tasks: [SubAgent.Task] { SubAgent.tasks(item) }
@@ -152,10 +150,6 @@ struct SubAgentCallView: View {
     }
 
     private var modelId: String? { SubAgent.json(item["arguments"])?["model_id"]?.string }
-    private var modelLabel: String {
-        if let modelId { return app.modelName(modelId) }
-        return source == .plugin ? "Plugin's default model" : app.modelName(replyModel)
-    }
 
     private var title: String {
         if tasks.count > 1 { return "\(tasks.count) sub-agents in parallel" }
@@ -183,45 +177,34 @@ struct SubAgentCallView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            // With its own chat, the row opens that thread beside the chat;
-            // the chevron still shows the task and report in place.
-            HStack(spacing: 2) {
+        // A line under the reply, hung from it by a small curved connector, with no card (he sent the look he
+        // wants): one icon for how it's doing, then the title. The line is a link to the sub-agent's thread;
+        // one with no thread of its own shows its task and report in place.
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                SubAgentConnector()
+                    .stroke(Palette.secondaryText.opacity(0.45), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
+                    .frame(width: 12, height: 11)
+                    .offset(y: -5)
+                    .accessibilityHidden(true)
                 Button {
                     if let chatId { app.openSubAgentThread(chatId) } else { toggle() }
                 } label: {
-                    HStack(spacing: 10) {
-                        Image(systemName: "text.append")
-                            .font(.system(size: 14, weight: .light))
-                            .foregroundStyle(Palette.secondaryText)
-                            .frame(width: 20)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(title).font(look.uiFont).foregroundStyle(Palette.text).lineLimit(1)
-                            Text("Sub-agent · \(modelLabel)").font(look.captionFont).foregroundStyle(Palette.secondaryText).lineLimit(1)
-                        }
-                        Spacer(minLength: 8)
-                        if state == .working || state == .waiting { ProgressView().controlSize(.small) }
-                        Text(status).font(look.captionFont)
-                            .foregroundStyle(failed ? Color.red : Palette.secondaryText)
-                        if chatId == nil { chevron }
+                    HStack(spacing: 5) {
+                        statusView.frame(width: 14, height: 14)
+                        titleText
                     }
-                    .padding(.leading, 12).padding(.trailing, chatId == nil ? 12 : 4).padding(.vertical, 9)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(HoverButtonStyle(inset: 0, cornerRadius: 10))
+                .buttonStyle(.plain)
                 .tip(chatId != nil ? "Open thread" : expanded ? "Hide details" : "Show task and report")
                 .uiTestID("subagent.call.\(item["call_id"]?.string ?? item["id"]?.string ?? "")")
-                if chatId != nil {
-                    Button { toggle() } label: { chevron.frame(width: 16, height: 16) }
-                        .buttonStyle(IconButtonStyle())
-                        .tip(expanded ? "Hide details" : "Show task and report")
-                        .accessibilityLabel(expanded ? "Hide details" : "Show details")
-                        .padding(.trailing, 6)
-                }
+                Spacer(minLength: 0)
             }
+            .onHover { headerHovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: headerHovering)
 
             if expanded {
-                Divider()
                 VStack(alignment: .leading, spacing: 12) {
                     ForEach(Array(tasks.enumerated()), id: \.offset) { _, task in
                         section(tasks.count > 1 ? task.title : "Task") {
@@ -237,36 +220,57 @@ struct SubAgentCallView: View {
                         Text("Its report arrives in this chat when it finishes.")
                             .font(look.labelFont).foregroundStyle(Palette.secondaryText)
                     }
-                    if let chatId {
-                        Button { app.openSubAgentThread(chatId) } label: {
-                            Label("Open thread", systemImage: "sidebar.right")
-                        }
-                        .buttonStyle(SoftFieldButtonStyle())
-                        .tip("See every step the sub-agent took, and reply to it")
-                    }
                 }
-                .padding(12)
+                .padding(.leading, 18).padding(.bottom, 4)
             }
         }
-        .frame(maxWidth: 620, alignment: .leading)
-        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.hairline))
     }
 
     private func toggle() { withAnimation(.easeOut(duration: 0.15)) { expanded.toggle() } }
 
-    private var chevron: some View {
-        Image(systemName: "chevron.down")
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundStyle(Palette.secondaryText)
-            .rotationEffect(.degrees(expanded ? 180 : 0))
+    private var titleText: some View {
+        // The title is the text's color and only the curve is faint (he sent the look); a link, underlined
+        // under the pointer.
+        Text(title).font(look.labelFont).foregroundStyle(Palette.text).underline(headerHovering).lineLimit(1)
+    }
+
+    /// How it's doing, in the icon's place before the title: a tiny spinner while it works, a checkmark once
+    /// it's done (he asked for both there), and a sign for the rest.
+    @ViewBuilder private var statusView: some View {
+        switch state {
+        case .working, .waiting, .queued, .background:
+            ProgressView().controlSize(.mini).accessibilityLabel(status)
+        case .done:
+            stateIcon("checkmark", Palette.secondaryText)
+        case .failed:
+            stateIcon("exclamationmark.triangle", .red)
+        case .stopped:
+            stateIcon("stop.circle", Palette.secondaryText)
+        }
+    }
+
+    private func stateIcon(_ name: String, _ color: Color) -> some View {
+        Image(systemName: name).font(.system(size: 11, weight: .medium)).foregroundStyle(color).accessibilityLabel(status)
     }
 
     private func section<C: View>(_ title: String, @ViewBuilder content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(look.captionFont.weight(.medium)).foregroundStyle(Palette.secondaryText)
+            Text(title).font(look.titleFont).foregroundStyle(Palette.secondaryText)
             content()
         }
+    }
+}
+
+/// The connector from a reply down to a sub-agent's line under it: down from the top, then round to the right.
+struct SubAgentConnector: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let radius = min(rect.width, rect.height) * 0.8
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - radius))
+        path.addQuadCurve(to: CGPoint(x: rect.minX + radius, y: rect.maxY), control: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
+        return path
     }
 }
 
@@ -305,7 +309,7 @@ struct SubAgentReportView: View {
                         if !report.chatId.isEmpty {
                             Button("Open thread") { app.openSubAgentThread(report.chatId) }
                                 .buttonStyle(HoverButtonStyle()).font(look.captionFont).foregroundStyle(Palette.secondaryText)
-                                .tip("Show its messages beside the chat")
+                                .tip("Show messages beside chat")
                         }
                     }
                     .padding(.leading, 10)

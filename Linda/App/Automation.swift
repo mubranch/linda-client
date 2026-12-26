@@ -1,6 +1,7 @@
 #if DEBUG && os(macOS)
 import AppKit
 import SwiftUI
+import CoreSpotlight
 
 /// DEBUG only, and off unless Linda is launched with `-LindaAutomation <port>`: drives the running app
 /// from a script, for automated UI testing on a Mac where XCUITest or computer use can't send input.
@@ -115,6 +116,10 @@ enum Automation {
 
     // MARK: Commands
 
+    /// The screenshot `desktopTurn` was last asked to fetch.
+    private static var desktopShot: String?
+    private static var screenAnswers: [Bool] = []
+
     private static func handle(_ r: [String: Any]) throws -> [String: Any] {
         guard let cmd = r["cmd"] as? String else { throw Failure("missing cmd") }
         switch cmd {
@@ -158,9 +163,11 @@ enum Automation {
                     move(to: point, in: window)
                 } else {
                     let count = r["count"] as? Int ?? 1, right = r["right"] as? Bool == true
+                    // extend "cmd" or "shift": a list row is added to the picked rows as a ⌘-click or Shift-click adds it.
+                    let extend = r["extend"] as? String
                     clickedWindow = window
                     deferred.append {
-                        click(at: point, in: window, count: count, right: right, listRow: isListRow(mark.markerID))
+                        click(at: point, in: window, count: count, right: right, listRow: isListRow(mark.markerID), extend: extend)
                         // A text field in a panel that isn't key (a popover, while Linda is in the background)
                         // can miss the click's focus; give it the focus as the click would.
                         if !right, !(window.firstResponder is NSTextView),
@@ -259,6 +266,29 @@ enum Automation {
                   let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { throw Failure("no window") }
             view.cacheDisplay(in: view.bounds, to: rep)
             // `real=true`: the window server's picture of this window (an app may capture its own windows), with glass.
+            if r["all"] as? Bool == true, let image = Self.windowServerImage(all: window, union: r["union"] as? Bool == true) {
+                guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw Failure("no image") }
+                return ["png": png.base64EncodedString()]
+            }
+            // `each=true`: every visible window of the app on its own, back to front, with its frame (top-left origin
+            // on the main screen), for putting sheets, panels and open menus over the main window's picture.
+            if r["each"] as? Bool == true {
+                let height = NSScreen.screens.first?.frame.height ?? 0
+                let visible = NSApp.windows.filter { $0.isVisible && !String(describing: type(of: $0)).contains("StatusBar") && $0.frame.width > 40 }
+                    .sorted { ($0.level.rawValue, -$0.orderedIndex) < ($1.level.rawValue, -$1.orderedIndex) }
+                return ["windows": visible.compactMap { w -> [String: Any]? in
+                    guard let image = Self.windowServerImage(w),
+                          let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return nil }
+                    return ["class": String(describing: type(of: w)), "main": w === window, "level": w.level.rawValue,
+                            "frame": [w.frame.minX, height - w.frame.maxY, w.frame.width, w.frame.height], "png": png.base64EncodedString()]
+                }]
+            }
+            // `above=true`: the screen as the window server draws it within this window's frame: the window and every
+            // window of the app over it (popovers, sheets, menus), so glass shows what is behind it.
+            if r["above"] as? Bool == true, let image = Self.windowServerImage(above: window) {
+                guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { throw Failure("no image") }
+                return ["png": png.base64EncodedString()]
+            }
             if r["real"] as? Bool == true, let image = Self.windowServerImage(window) {
                 let real = NSBitmapImageRep(cgImage: image)
                 guard let png = real.representation(using: .png, properties: [:]) else { throw Failure("no image") }
@@ -283,6 +313,305 @@ enum Automation {
             return ["png": png.base64EncodedString()]
         case "newChat":
             app?.newChat()
+            return [:]
+        case "resizeWindow":
+            // Screenshots: gives the main window (or the visible one whose class name contains `window`) a size in points.
+            let target = (r["window"] as? String).flatMap { name in
+                NSApp.windows.first { $0.isVisible && String(describing: type(of: $0)).contains(name) }
+            } ?? mainWindow
+            guard let window = target, let width = r["width"] as? Int, let height = r["height"] as? Int else { throw Failure("missing width or height") }
+            let top = window.frame.maxY
+            window.setFrame(NSRect(x: window.frame.minX, y: top - CGFloat(height), width: CGFloat(width), height: CGFloat(height)), display: true, animate: false)
+            return ["frame": [window.frame.minX, window.frame.minY, window.frame.width, window.frame.height]]
+        case "windows":
+            // Every visible window: its class name, title and frame.
+            return ["windows": NSApp.windows.filter(\.isVisible).map { w in
+                ["class": String(describing: type(of: w)), "title": w.title, "frame": [w.frame.minX, w.frame.minY, w.frame.width, w.frame.height],
+                 "sheet": w.attachedSheet != nil] as [String: Any]
+            }]
+        case "fakeTodos":
+            // Board shots: the new chat shows a reply being written with a to-do list, `done` of its six items
+            // finished. `open` shows the whole list.
+            guard let app, let chat = app.draft else { throw Failure("no chat") }
+            var question = ChatMessage(id: "q1", parentId: nil, role: "user",
+                                       content: "Compare three home battery options for a 6 kW solar roof and recommend one.")
+            question.childrenIds = ["a1"]
+            var reply = ChatMessage(id: "a1", parentId: "q1", role: "assistant",
+                                    content: "I\u{2019}ll work through this in steps: usable capacity first, then cost for each kilowatt-hour, the warranty terms, and what an installer here would charge.\n\nSo far the three candidates hold 13.5, 10 and 9.6 kWh.")
+            if r["long"] as? Bool == true {
+                // Enough text to sit behind the open list.
+                reply.content += "\n\n" + (1...14).map { "Option \($0) holds \(9 + $0) kWh, costs about $\(6 + $0),400 installed and carries a \(8 + $0 % 5)-year warranty; the installer nearest here quotes \(2 + $0 % 4) weeks for the work and asks for a site visit first." }.joined(separator: "\n\n")
+            }
+            reply.done = false
+            chat.seed([question, reply], chatId: nil)
+            let steps = ["List the three candidates and their capacity", "Check prices and cost for each kilowatt-hour",
+                         "Compare warranties", "Read installer quotes for this area", "Work out payback time", "Write the recommendation"]
+            let done = r["done"] as? Int ?? 2
+            chat.todosForTesting(steps.enumerated().map { i, s in
+                TodoItem(id: "\(i)", content: s, status: i < done ? "completed" : i == done ? "in_progress" : "pending")
+            })
+            chat.streamForTesting("a1")
+            return ["todos": chat.todos.count]
+        case "computerUse":
+            // Shots and tests of the chat settings' Screen row. `driver` (tether or cua) is the choice in
+            // Settings › Computer Use and is saved like a pick there, so put it back after; `cuaTool` true shows
+            // the Linda Computer Use tool as installed, `machines` ([[id, name]]) replaces the machine list until
+            // it next loads, `machine` ("" for none) is the new chat's, `screen` picks this Mac (true) or None. Answers what the row is.
+            guard let app, let chat = app.draft else { throw Failure("no chat") }
+            if let driver = (r["driver"] as? String).flatMap(DesktopDriver.init(rawValue:)) { app.desktopDriver = driver }
+            if let on = r["cuaTool"] as? Bool {
+                app.setToolsForTesting(app.tools.filter { $0.id != CuaTool.id } + (on ? [ToolItem(id: CuaTool.id, name: CuaTool.name)] : []))
+            }
+            if let list = r["machines"] as? [[String]] {
+                app.setMachinesForTesting(list.compactMap { $0.count == 2 ? Machine(id: $0[0], name: $0[1]) : nil })
+            }
+            if let machine = r["machine"] as? String { chat.machineId = machine.isEmpty ? nil : machine }
+            if let screen = r["screen"] as? Bool { chat.setTool(CuaTool.id, on: screen) }
+            let row = ChatComputerUse.row(driver: app.desktopDriver, cuaActive: app.cuaActive, machineId: chat.machineId) { id in
+                app.machines.first { $0.id == id }?.displayName ?? app.deviceNames[id] ?? "Your device"
+            }
+            return ["driver": app.desktopDriver.rawValue, "cuaActive": app.cuaActive, "machine": chat.machineId ?? "",
+                    "row": row.map { $0 == .thisMac ? "thisMac" : "device" } ?? "", "screen": chat.usesThisMacsScreen, "tools": app.chatTools.map(\.id),
+                    "toolIds": chat.activeToolIds(models: [chat.composer.model] + chat.composer.also).sorted()]
+        case "fakeScreenAsk":
+            // Shots and tests: a reply being written asks for this Mac's screen, as a call for Cua Driver makes
+            // it ask (`forChat` false leaves out "for this chat"). `again` asks once more for the same reply
+            // without a new chat. Nothing is sent and Cua Driver isn't called; `screenAnswers` lists the answers.
+            guard let app, let chat = app.draft else { throw Failure("no chat") }
+            if r["again"] as? Bool != true {
+                var question = ChatMessage(id: "q1", parentId: nil, role: "user", content: "Put my notes into a new TextEdit document")
+                question.childrenIds = ["a1"]
+                var reply = ChatMessage(id: "a1", parentId: "q1", role: "assistant", content: "I'll open TextEdit and start a new document.")
+                reply.done = false
+                chat.sendsNothingForTesting = true
+                chat.seed([question, reply], chatId: nil)
+                chat.streamForTesting("a1")
+                Self.screenAnswers = []
+            }
+            chat.askForScreen(messageId: r["message"] as? String ?? "a1", forChat: r["forChat"] as? Bool ?? true) { Self.screenAnswers.append($0) }
+            return ["asked": chat.pendingQuestion != nil, "answers": Self.screenAnswers]
+        case "screenAnswers":
+            return ["answers": Self.screenAnswers]
+        case "approvalMode":
+            // The Tool Permissions choice of the chats (full, ask or auto; "" forgets it). It is the person's own
+            // saved choice: the answer has the one before, to put back.
+            let before = UserDefaults.standard.string(forKey: ToolApprovalMode.storageKey)
+            if let value = r["value"] as? String {
+                if value.isEmpty { UserDefaults.standard.removeObject(forKey: ToolApprovalMode.storageKey) }
+                else { UserDefaults.standard.set(value, forKey: ToolApprovalMode.storageKey) }
+            }
+            return ["before": before ?? "", "enabled": app?.toolPermissionsEnabled ?? false]
+        case "machinePick":
+            // The machine pick remembered for new chats (never, none or a machine's id), and the new chat's
+            // machine. `value` stores a pick, as the person's own choice: the answer has the one before.
+            func text(_ pick: MachineDefault.Pick) -> String {
+                switch pick { case .never: "never"; case .none: "none"; case .machine(let id): id }
+            }
+            let before = MachineDefault.stored()
+            if let value = r["value"] as? String {
+                MachineDefault.store(value == "never" ? .never : value == "none" ? .none : .machine(value))
+            }
+            let settingBefore = MachineDefault.setting().raw
+            if let setting = r["setting"] as? String {
+                // "automatic" or "", "none", or a machine's id: Settings › General › Default machine.
+                UserDefaults.standard.set(setting == "automatic" ? "" : setting, forKey: MachineDefault.settingKey)
+                app?.applyDefaultMachine()
+            }
+            return ["before": text(before), "settingBefore": settingBefore, "newChat": app?.draft.machineId ?? "",
+                    "machines": (app?.machines ?? []).map { ["id": $0.id, "url": $0.url ?? "", "own": $0.isServersOwn, "loopback": $0.isLoopback] }]
+        case "approvals":
+            // What waits for the person in the chat on screen: the question card, and tool calls the server
+            // saved as waiting (Tool Permissions). `answer` (allow, deny or chat) answers the card, or the
+            // first waiting call when there is no card.
+            guard let chat = currentChat else { throw Failure("no chat") }
+            let calls: [(message: String, call: String, name: String)] = chat.messages.values.flatMap { message in
+                message.output.compactMap { item in
+                    guard item["type"]?.string == "function_call", item["status"]?.string == "pending", item["approved"]?.bool != true,
+                          let id = item["call_id"]?.string ?? item["id"]?.string else { return nil }
+                    return (message.id, id, item["name"]?.string ?? "tool")
+                }
+            }
+            if let answer = r["answer"] as? String {
+                if let question = chat.pendingQuestion {
+                    if answer == "chat", let name = question.toolName { chat.allowForChat(name) } else { chat.answer(.bool(answer == "allow")) }
+                } else if let call = calls.first {
+                    if answer == "chat" { chat.allowForChat(call.name) }
+                    else { Task { await chat.resolveToolCall(messageId: call.message, callId: call.call, approve: answer == "allow") } }
+                } else { throw Failure("nothing waits") }
+            }
+            return ["question": chat.pendingQuestion?.title ?? "", "calls": calls.map { ["name": $0.name, "call": $0.call] }]
+        case "fakeQueue":
+            // Shots: the new chat shows a reply being written with `texts` queued above the chat bar, as the
+            // server holds them. Nothing is sent, whatever is pressed.
+            guard let app, let chat = app.draft else { throw Failure("no chat") }
+            var question = ChatMessage(id: "q1", parentId: nil, role: "user", content: "Plan a weekend in Lisbon for two")
+            question.childrenIds = ["a1"]
+            var reply = ChatMessage(id: "a1", parentId: "q1", role: "assistant",
+                                    content: "Saturday starts in Alfama while the streets are still quiet. Take tram 28 up to the Miradouro da Gra\u{E7}a, walk down past the cathedral, and stop for lunch near the river before the afternoon at the tile museum.")
+            reply.done = false
+            chat.sendsNothingForTesting = true
+            chat.seed([question, reply], chatId: nil)
+            chat.queued = (r["texts"] as? [String] ?? ["Add a day trip to Sintra"]).map {
+                ChatController.Queued(text: $0, attachments: [], model: "", codeInterpreter: false, state: .server)
+            }
+            chat.streamForTesting("a1")
+            return ["queued": chat.queued.count]
+        case "fakeDesktopReply":
+            // Tests: the new chat shows a reply that used `machine`'s screen, with `shots` as its screenshots.
+            // `server` reads the live screen from a stand-in server; `show` acts as if the reply were being written
+            // (the live card for another Mac, the Stop bar for this one); `hideStopBar` takes the bar away. `unsaved`
+            // leaves the chat without an id, so the real server shows the machine's screen (it refuses a chat it doesn't know).
+            // `working` leaves the reply being written, a fourth call running (the chat is then not a saved one, so
+            // Stop asks nothing of the server); `end` ends it, as the server's last event does.
+            guard let app, let chat = app.draft, let machine = r["machine"] as? String else { throw Failure("no machine") }
+            if r["hideStopBar"] as? Bool == true { app.desktop.replyEnded(chat: chat); return [:] }
+            if r["end"] as? Bool == true {
+                chat.streamForTesting(nil)
+                return ["streaming": chat.isStreaming]
+            }
+            if r["state"] as? Bool == true {
+                let session = app.desktop.session(for: chat)
+                return ["streaming": chat.isStreaming, "stopBar": app.desktop.stopBarShown,
+                        "stopBarShortcut": app.desktop.stopBarHasShortcut,
+                        "folded": session?.folded ?? false, "controlling": session?.controlling ?? false,
+                        "poppedOut": session?.poppedOut ?? false, "streamRunning": session?.stream.isRunning ?? false,
+                        "phase": session.map { String(describing: $0.stream.phase) } ?? "",
+                        "windows": NSApp.windows.filter(\.isVisible).map { w in
+                            ["class": String(describing: type(of: w)), "title": w.title, "subtitle": w.subtitle,
+                             "frame": NSStringFromRect(w.frame), "content": NSStringFromSize(w.contentView?.frame.size ?? .zero),
+                             "toolbar": w.toolbar?.items.map(\.itemIdentifier.rawValue) ?? [],
+                             "aspect": NSStringFromSize(w.contentAspectRatio), "autosave": w.frameAutosaveName] as [String: Any]
+                        }]
+            }
+            let working = r["working"] as? Bool == true
+            DesktopCenter.testServer = (r["server"] as? String).flatMap(URL.init(string:))
+            chat.machineId = machine
+            chat.sendsNothingForTesting = true
+            chat.seed(DesktopCenter.testReply(shots: r["shots"] as? [String] ?? [], working: working),
+                      chatId: working || r["unsaved"] as? Bool == true ? nil : "uitest-desktop")
+            if working { chat.streamForTesting("a1") }
+            if r["show"] as? Bool == true { app.desktop.replyUsedDesktop(chat: chat, messageId: "a1") }
+            return ["thisMac": app.desktop.isThisMac(machine, app: app)]
+        case "steerBar":
+            // The bar shown while the model uses this Mac. `look` puts it in a mode as it is drawn (working, pausing,
+            // typing, listening, transcribing, sending, resuming) with `text` as the note; `shared` lets pictures of
+            // the screen show it (false: hidden from them again). `steer`, `send` (with `text`), `cancel`, `note`
+            // (a note sent as a spoken one is, with `text`) and `stop` do what the bar's controls do. The answer is
+            // the bar's state.
+            guard let app else { throw Failure("no app") }
+            let bar = app.desktop.steerBar
+            if let shared = r["shared"] as? Bool { bar.setSharing(shared ? .readOnly : .none) }
+            let text = r["text"] as? String ?? ""
+            if let look = r["look"] as? String {
+                let modes: [String: DesktopSteer.Mode] = ["working": .working, "pausing": .pausing, "typing": .typing,
+                                                          "listening": .listening, "transcribing": .transcribing,
+                                                          "sending": .sending(text), "resuming": .resuming]
+                guard let mode = modes[look] else { throw Failure("no such mode") }
+                bar.showForTesting(mode, text: text)
+            }
+            if r["steer"] as? Bool == true { bar.beginTyping() }
+            if r["send"] as? Bool == true { bar.state.text = text; bar.sendTyped() }
+            if r["cancel"] as? Bool == true { bar.cancelTyping() }
+            if r["note"] as? Bool == true, let chat = currentChat {
+                bar.showForTesting(.sending(text), text: "")
+                Task { await chat.steer(text); bar.showForTesting(.working, text: "") }
+            }
+            if r["stop"] as? Bool == true { bar.stop() }
+            return ["shown": bar.isShown, "mode": String(describing: bar.state.mode), "key": bar.isKeyForTesting,
+                    "hotKeys": bar.hasShortcut, "linda": NSApp.isActive, "problem": bar.state.problem ?? ""]
+        case "desktopTurn":
+            // A real reply that uses the desktop: `machine` and `model` set the current chat's; the answer is what
+            // the desktop was asked to do so far, whether the Stop bar shows, and the reply's desktop calls as the
+            // server sent them (long strings cut).
+            guard let app, let chat = currentChat else { throw Failure("no chat") }
+            if let machine = r["machine"] as? String { chat.machineId = machine }
+            if let model = r["model"] as? String { chat.composer.model = model }
+            func cut(_ v: JSONValue) -> JSONValue {
+                switch v {
+                case .string(let s): return .string(s.count > 300 ? String(s.prefix(300)) + "… (\(s.count))" : s)
+                case .array(let a): return .array(a.map(cut))
+                case .object(let o): return .object(o.mapValues(cut))
+                default: return v
+                }
+            }
+            let calls = chat.path.flatMap(\.output).filter { item in
+                DesktopTool.isCall(item) || item["type"]?.string == "function_call_output"
+            }.map { DesktopCenter.text(cut($0)) }
+            // `shot`: the last screenshot a call returned is fetched, and given (as base64) by a later call.
+            if r["shot"] as? Bool == true, let api = app.api {
+                let links = chat.path.flatMap { message in
+                    message.output.filter { DesktopTool.isCall($0) }.flatMap { DesktopTool.screenshots(of: $0, in: message.output) }
+                }
+                if let link = links.last {
+                    Task { desktopShot = (try? await api.markdownImage(link))?.base64EncodedString() }
+                }
+            }
+            return ["trace": app.desktop.trace, "stopBar": app.desktop.stopBarShown, "calls": calls,
+                    "machine": chat.machineId ?? "", "model": chat.composer.model, "chatId": chat.chatId ?? "",
+                    "shot": desktopShot ?? ""]
+        case "desktopProbe":
+            // Connects to the screen of `machine` and reports what the stream has sent so far (see DesktopCenter.probe).
+            guard let app, let machine = r["machine"] as? String else { throw Failure("no machine") }
+            return app.desktop.probe(machine, app: app, picture: r["picture"] as? Bool == true, stop: r["stop"] as? Bool == true,
+                                     drop: r["drop"] as? Bool == true, move: r["move"] as? [Int],
+                                     key: r["key"] as? String, down: r["down"] as? Bool)
+        case "desktopLive":
+            // The current chat's screen, for the live test (Tools/desktop_live_test.py): who has the controls, and the
+            // input sent to the machine so far (`clear` empties that list first). `frame` and `screenFrame` place the
+            // main window and the screen's own window ([x, y, width, height], counted from the screen's top left; the
+            // screen's window is not held to the picture's shape, so it can be given bars beside the picture).
+            guard let app, let chat = currentChat else { throw Failure("no chat") }
+            let top = NSScreen.screens.first?.frame.height ?? 0
+            func place(_ window: NSWindow?, _ value: Any?) {
+                guard let window, let f = (value as? [Any])?.compactMap({ ($0 as? NSNumber)?.doubleValue }), f.count == 4 else { return }
+                window.setFrame(NSRect(x: f[0], y: top - f[1] - f[3], width: f[2], height: f[3]), display: true)
+            }
+            func rect(_ r: NSRect) -> [Int] { [Int(r.minX), Int(top - r.maxY), Int(r.width), Int(r.height)] }
+            let screenWindow = NSApp.windows.first { $0.isVisible && $0.frameAutosaveName.hasPrefix("DesktopScreen ") }
+            place(mainWindow, r["frame"])
+            place(screenWindow, r["screenFrame"])
+            let session = app.desktop.session(for: chat)
+            if r["clear"] as? Bool == true { session?.stream.sentForTesting = [] }
+            var out: [String: Any] = [
+                "active": NSApp.isActive, "streaming": chat.isStreaming, "chatId": chat.chatId ?? "",
+                "session": session != nil, "controlling": session?.controlling ?? false,
+                "stoppedReply": session?.stoppedReply ?? false, "folded": session?.folded ?? false,
+                "poppedOut": session?.poppedOut ?? false, "phase": session.map { String(describing: $0.stream.phase) } ?? "",
+                "picture": [Int(session?.stream.pictureSize.width ?? 0), Int(session?.stream.pictureSize.height ?? 0)],
+                "frames": session?.stream.framesDrawn ?? 0, "sent": session?.stream.sentForTesting ?? [],
+                "status": session?.statusText ?? "", "stopBar": app.desktop.stopBarShown,
+                "stopBarShortcut": app.desktop.stopBarHasShortcut, "forcedLive": DesktopCenter.forcesLive,
+                "screens": NSScreen.screens.map { rect($0.frame) }, "visible": NSScreen.screens.map { rect($0.visibleFrame) },
+            ]
+            if let mainWindow { out["window"] = rect(mainWindow.frame) }
+            if let screenWindow {
+                out["screenWindow"] = rect(screenWindow.frame)
+                out["screenWindowKey"] = screenWindow.isKeyWindow
+                // Its toolbar's buttons, and `toolbar`: a click on the one with that label.
+                let items = screenWindow.toolbar?.items ?? []
+                out["toolbar"] = items.map { ["label": $0.label, "enabled": $0.isEnabled, "shown": $0.view?.window != nil] as [String: Any] }
+                if let label = r["toolbar"] as? String {
+                    guard let view = items.first(where: { $0.label == label })?.view, let window = view.window else {
+                        throw Failure("no toolbar button \(label): \(items.map(\.label))")
+                    }
+                    let point = view.convert(CGPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil)
+                    clickedWindow = window
+                    deferred.append { click(at: point, in: window, count: 1, right: false, listRow: false) }
+                }
+            }
+            return out
+        case "flags":
+            // A modifier key going down or up, as the keyboard reports it (a flagsChanged event; `key` and `type` send
+            // none): `key` is shift, cmd, ctrl or option, `modifiers` the ones held after it.
+            let codes: [String: UInt16] = ["shift": 56, "cmd": 55, "command": 55, "ctrl": 59, "control": 59, "option": 58, "alt": 58]
+            guard let code = codes[(r["key"] as? String ?? "").lowercased()] else { throw Failure("missing key (shift, cmd, ctrl, option)") }
+            guard let window = eventWindow else { throw Failure("no window") }
+            guard let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero,
+                                               modifierFlags: modifierFlags(r["modifiers"] as? [String] ?? []),
+                                               timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                               context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+                                               keyCode: code) else { throw Failure("bad key event") }
+            if NSApp.isActive { NSApp.sendEvent(event) } else { window.sendEvent(event) }
             return [:]
         case "expandSidebarSections":
             // Opens every folded sidebar section (Folders, Pinned), as remembered in sidebar.collapsed.
@@ -353,11 +682,14 @@ enum Automation {
         case "wheel":
             // A scroll-wheel event over the conversation (or the marker `id`), `dy` points: positive scrolls
             // down towards newer messages, as a trackpad does.
-            guard let window = mainWindow else { throw Failure("no window") }
+            guard var window = mainWindow else { throw Failure("no window") }
             var point: CGPoint
             if r["id"] != nil || r["prefix"] != nil {
                 let mark = try one(marks(r), r)
-                point = mark.convert(CGPoint(x: mark.bounds.midX, y: mark.bounds.midY), to: nil)
+                // (offsetX, offsetY) points from the marker's centre; the marker may be in another window (the desktop screen's own).
+                point = mark.convert(CGPoint(x: mark.bounds.midX + (r["offsetX"] as? Double ?? 0),
+                                             y: mark.bounds.midY + (r["offsetY"] as? Double ?? 0)), to: nil)
+                window = mark.window ?? window
             } else {
                 guard let scroll = transcriptScrollView() else { throw Failure("no conversation on screen") }
                 point = scroll.convert(CGPoint(x: scroll.bounds.midX, y: scroll.bounds.midY), to: nil)
@@ -369,6 +701,15 @@ enum Automation {
             else { throw Failure("no scroll event") }
             cg.location = CGPoint(x: screen.x, y: primaryHeight - screen.y)
             guard let event = NSEvent(cgEvent: cg) else { throw Failure("no scroll event") }
+            // A machine's screen gets the event itself, at the place asked for: an event made this way belongs to no
+            // window, so its place in the window is moved to `point` first (the view sends the place along).
+            if let view = window.contentView?.superview?.hitTest(point) as? DesktopScreenNSView {
+                let at = event.locationInWindow
+                cg.location = CGPoint(x: cg.location.x + point.x - at.x, y: cg.location.y - (point.y - at.y))
+                guard let placed = NSEvent(cgEvent: cg) else { throw Failure("no scroll event") }
+                view.scrollWheel(with: placed)
+                return ["at": [placed.locationInWindow.x, placed.locationInWindow.y], "asked": [point.x, point.y]]
+            }
             window.sendEvent(event)
             return [:]
         case "scroll":
@@ -389,18 +730,34 @@ enum Automation {
             guard let id = r["id"] as? String, let title = r["title"] as? String, let app else { throw Failure("missing id or title") }
             Task { await app.rename(id, to: title) }
             return [:]
-        case "focusSearchField":
-            // The window's search field (the sidebar's `.searchable` field), which the accessibility walk doesn't reach.
-            func fields(_ v: NSView) -> [NSSearchField] { (v as? NSSearchField).map { [$0] } ?? v.subviews.flatMap(fields) }
-            // The visible one furthest left: the sidebar's (a page may have its own search field too).
-            guard let window = mainWindow, let root = window.contentView?.superview,
-                  let field = fields(root).filter({ !$0.isHiddenOrHasHiddenAncestor && $0.window != nil })
-                    .min(by: { $0.convert($0.bounds, to: nil).minX < $1.convert($1.bounds, to: nil).minX })
-            else { throw Failure("no search field") }
-            clickedWindow = window
-            window.makeFirstResponder(field)
-            let editing = (window.firstResponder as? NSTextView)?.delegate === field
-            return ["focused": editing, "fields": fields(root).count, "x": field.convert(field.bounds, to: nil).minX]
+        case "fakeCitedReply":
+            // Tests: the new chat shows a reply that cites web pages, so the inline citations can be seen. In memory only.
+            guard let app, let chat = app.draft else { throw Failure("no new chat") }
+            let pages = ["https://www.lenovo.com/us/en/thinkpad", "https://www.apple.com/macbook-pro", "https://en.wikipedia.org/wiki/Laptop",
+                         "https://www.theverge.com/laptops", "https://www.bbc.co.uk/news/technology"]
+            let sources: [JSONValue] = pages.map { page in
+                .object(["source": .object(["name": .string(page)]), "document": .array([.string("A passage from the page.")]),
+                         "metadata": .array([.object(["source": .string(page), "name": .string(page)])])])
+            }
+            var question = ChatMessage(id: "q1", parentId: nil, role: "user", content: "Which laptop should I buy for local models?")
+            question.childrenIds = ["a1"]
+            var reply = ChatMessage(id: "a1", parentId: "q1", role: "assistant", content: """
+                Memory matters more than the processor for local models: the whole model has to fit in it. [1][2][3][4][5]
+
+                A ThinkPad with 64 GB runs mid-size models at a usable speed. [1] A MacBook Pro shares its memory with the graphics chip, so larger models fit. [2][3]
+
+                - Battery life drops sharply while a model is answering. [4]
+                - Prices change often, so check before you buy. [5][1]
+                """)
+            reply.sources = sources
+            // `content` (with `question`) shows any reply instead, without sources.
+            if let content = r["content"] as? String {
+                reply.content = content
+                if r["keepSources"] as? Bool != true { reply.sources = [] }
+                question.content = r["question"] as? String ?? question.content
+            }
+            chat.seed([question, reply], chatId: "uitest-cited")
+            return ["sources": sources.count]
         case "openSettings":
             guard let app else { throw Failure("no app") }
             if let name = r["pane"] as? String {
@@ -410,24 +767,18 @@ enum Automation {
                 app.showingSettings = false
             }
             return [:]
-        case "openDocument":
-            guard let chat = currentChat, let id = (r["id"] as? String) ?? chat.documents.last?.id else { throw Failure("no document") }
-            chat.openDocument(id, version: r["version"] as? String)
-            return [:]
         case "modals":
             return ["open": openModals()]
         case "dismissAll":
             // Closes whatever an earlier test left open, so it can't block the next: menus, the palettes, Settings,
-            // the slide show, popovers and alerts or sheets (by their Cancel, Close, Done or OK button).
+            // popovers and alerts or sheets (by their Cancel, Close, Done or OK button).
             let before = openModals()
             for menu in openMenus { menu.cancelTracking() }
             openMenus.removeAll()
             if let app {
-                app.showingSearch = false
                 app.showingSettings = false
                 app.workspaceEditor = nil
             }
-            HTMLDeckPresentationWindow.close()
             for window in NSApp.windows where window.isVisible {
                 if let sheet = window.attachedSheet {
                     func buttons(_ v: NSView) -> [NSButton] { (v as? NSButton).map { [$0] } ?? v.subviews.flatMap(buttons) }
@@ -445,13 +796,60 @@ enum Automation {
                 if kind.contains("PopupMenuWindow"), openMenus.isEmpty { window.orderOut(nil) }
             }
             return ["closed": before]
-        case "showSearch":
-            app?.showingSearch = true
+        case "spotlight":
+            // What Spotlight holds of Linda's for a query, by title or text (the app's own items only), and opening one as a pick does.
+            if let id = r["open"] as? String {
+                // `open` is a chat's id; `automation` is an automation's id.
+                var target = ChatSpotlight.Target.chat(id)
+                if let automation = r["automation"] as? String { target = .automation(automation) }
+                let activity = NSUserActivity(activityType: CSSearchableItemActionType)
+                activity.userInfo = [CSSearchableItemActivityIdentifier: ChatSpotlight.identifier(target)]
+                guard let picked = ChatSpotlight.target(of: activity) else { throw Failure("not a Spotlight result") }
+                app?.open(picked)
+                return ["opened": ChatSpotlight.identifier(picked)]
+            }
+            let text = (r["query"] as? String ?? "").replacingOccurrences(of: "\"", with: "")
+            let context = CSSearchQueryContext(); context.fetchAttributes = ["title"]
+            let query = CSSearchQuery(queryString: "title == \"*\(text)*\"cd || textContent == \"*\(text)*\"cd", queryContext: context)
+            // The answer comes later: ask again with `read` for what has been found.
+            if r["read"] as? Bool == true { return ["titles": spotlightFound, "done": spotlightDone, "index": ChatSpotlight.lastResult, "error": spotlightError] }
+            spotlightFound = []; spotlightDone = false
+            query.foundItemsHandler = { items in
+                let titles = items.map { $0.attributeSet.title ?? "" }
+                DispatchQueue.main.async { spotlightFound += titles }
+            }
+            query.completionHandler = { error in DispatchQueue.main.async { spotlightDone = true; spotlightError = error.map { "\($0)" } ?? "" } }
+            query.start()
+            spotlightQuery = query
             return [:]
         case "selectChat":
             guard let id = r["id"] as? String else { throw Failure("missing id") }
             app?.selection = .chat(id)
             return [:]
+        case "history":
+            // Shots: Back or Forward (`go`: "back" or "forward"), as the toolbar's arrows and the View menu do it.
+            guard let app else { throw Failure("no app") }
+            if r["go"] as? String == "back" { app.goBack() } else if r["go"] as? String == "forward" { app.goForward() }
+            return ["canGoBack": app.canGoBack, "canGoForward": app.canGoForward]
+        case "sidebarWidth":
+            // Shots: drags the main window's sidebar divider to `width` points (the split view keeps it within its limits).
+            guard let window = mainWindow, let width = r["width"] as? Int else { throw Failure("missing width") }
+            func splits(_ view: NSView) -> [NSSplitView] {
+                ((view as? NSSplitView).map { [$0] } ?? []) + view.subviews.flatMap(splits)
+            }
+            // The sidebar's split view: side by side, with the sidebar as its first, narrower part.
+            guard let root = window.contentView?.superview ?? window.contentView,
+                  let s = splits(root).first(where: { $0.isVertical && $0.arrangedSubviews.count > 1 && $0.arrangedSubviews[0].frame.width < 500 })
+            else { throw Failure("no split view") }
+            s.setPosition(CGFloat(width), ofDividerAt: 0)
+            s.layoutSubtreeIfNeeded()
+            return ["width": s.arrangedSubviews[0].frame.width]
+        case "setAppearance":
+            // Shots: "light", "dark" or "system", as Settings sets it (and saved like it); answers with the one before.
+            guard let app, let value = r["value"] as? String, ["light", "dark", "system"].contains(value) else { throw Failure("value: light, dark or system") }
+            let before = app.appearance
+            app.appearance = value
+            return ["before": before]
         case "setTheme":
             // Picks the color theme by `id` (`AppTheme.all`); "" or no id is the system look.
             guard let app else { throw Failure("no app") }
@@ -594,10 +992,26 @@ enum Automation {
                     "id": .string(id), "role": .string("user"), "content": .string(question),
                     "parentId": .null, "childrenIds": .array([]), "timestamp": .number(Double(now)),
                 ])
+                var messages = [id: message], list = [message], current = id
+                // With `reply`, the chat also has that answer (a made-up one).
+                if let reply = r["reply"] as? String {
+                    let answer = UUID().uuidString.lowercased()
+                    let question: JSONValue = .object([
+                        "id": .string(id), "role": .string("user"), "content": .string(question),
+                        "parentId": .null, "childrenIds": .array([.string(answer)]), "timestamp": .number(Double(now)),
+                    ])
+                    let made: JSONValue = .object([
+                        "id": .string(answer), "role": .string("assistant"), "content": .string(reply), "done": .bool(true),
+                        "parentId": .string(id), "childrenIds": .array([]), "timestamp": .number(Double(now)),
+                    ])
+                    messages = [id: question, answer: made]
+                    list = [question, made]
+                    current = answer
+                }
                 let chat: JSONValue = .object([
                     "title": .string(title), "models": .array([]),
-                    "history": .object(["messages": .object([id: message]), "currentId": .string(id)]),
-                    "messages": .array([message]), "timestamp": .number(Double(now * 1000)),
+                    "history": .object(["messages": .object(messages), "currentId": .string(current)]),
+                    "messages": .array(list), "timestamp": .number(Double(now * 1000)),
                 ])
                 let created = try? await api.createChat(chat)
                 await app.reloadChats()
@@ -651,7 +1065,7 @@ enum Automation {
         out["modals"] = openModals()
         out["lastKeys"] = keyLog
         out["focusedText"] = (eventWindow?.firstResponder as? NSTextView)?.string ?? NSNull()
-        out["sidebarQuery"] = app.sidebarQuery
+        out["sidebarPicked"] = app.sidebarPicked.sorted()
         func searchFields(_ v: NSView) -> [NSSearchField] { (v as? NSSearchField).map { [$0] } ?? v.subviews.flatMap(searchFields) }
         out["searchFieldText"] = (mainWindow?.contentView?.superview).map { searchFields($0).map(\.stringValue) } ?? []
         out["folders"] = app.folders.map { f -> [String: Any] in
@@ -675,6 +1089,9 @@ enum Automation {
                 "composerText": chat.composer.text,
                 "composerModel": chat.composer.model,
                 "imageGeneration": chat.imageGeneration,
+                // What a message sent now would carry as tool_ids and filter_ids.
+                "toolIds": chat.activeToolIds(models: [chat.composer.model] + chat.composer.also).sorted(),
+                "filterIds": chat.activeFilterIds(models: [chat.composer.model] + chat.composer.also).sorted(),
                 "composerAlso": chat.composer.also,
                 "streamingPeers": Array(chat.streamingPeers),
                 "editing": chat.composer.editing?.id ?? NSNull(),
@@ -700,18 +1117,6 @@ enum Automation {
                      "followed": entry.shown.id == reply.id]
                 }
             }
-            c["documents"] = chat.documents.map { d -> [String: Any] in
-                ["id": d.id, "kind": d.kind.rawValue, "title": d.title, "streaming": d.isStreaming,
-                 "versions": d.versions.map { v -> [String: Any] in
-                     ["id": v.id, "number": v.number, "byPerson": v.byPerson, "streaming": v.streaming,
-                      "failure": v.failure ?? NSNull(), "length": v.content.count, "content": v.content]
-                 }]
-            }
-            c["comments"] = chat.documentComments.all.filter { !$0.deleted }.map { t -> [String: Any] in
-                ["id": t.id, "documentId": t.documentId, "quote": t.anchor.quote, "block": t.anchor.isBlock, "resolved": t.resolved,
-                 "sent": t.sent ?? NSNull(),
-                 "comments": t.comments.map { ["text": $0.text, "model": $0.author.isModel] as [String: Any] }]
-            }
             c["subAgents"] = SubAgentThread.threads(in: chat).map { t -> [String: Any] in
                 ["id": t.id, "title": t.title, "status": "\(t.status)"]
             }
@@ -719,16 +1124,7 @@ enum Automation {
         }
         out["panel"] = [
             "open": app.hasPanel, "collapsed": app.panelCollapsed, "title": app.panelTitle,
-            "documentId": app.openDocument?.documentId ?? NSNull(), "versionId": app.openDocument?.versionId ?? NSNull(),
             "subAgents": app.openSubAgents.map { ["parentChatId": $0.parentChatId ?? NSNull(), "threadId": $0.threadId ?? NSNull(), "isSplit": $0.isSplit, "isNew": $0.isNew] as [String: Any] } ?? NSNull(),
-        ] as [String: Any]
-        out["documentsToolReady"] = app.documentsToolReady
-        let library = app.library.items
-        out["library"] = [
-            "count": library.count, "loaded": app.library.loaded, "refreshing": app.library.refreshing,
-            "error": app.library.error ?? NSNull(),
-            "items": library.map { ["chatId": $0.chatId, "documentId": $0.documentId, "kind": $0.kind.rawValue, "title": $0.title,
-                                    "chatTitle": $0.chatTitle, "versions": $0.versionCount, "date": $0.date.timeIntervalSince1970] },
         ] as [String: Any]
         return out
     }
@@ -769,7 +1165,6 @@ enum Automation {
         if NSApp.modalWindow != nil { open.append("modal \(NSApp.modalWindow!.title)") }
         if !openMenus.isEmpty { open.append("menu") }
         if let app {
-            if app.showingSearch { open.append("Search palette") }
             if app.showingSettings { open.append("Settings") }
             if app.workspaceEditor != nil { open.append("editor palette") }
         }
@@ -783,6 +1178,34 @@ enum Automation {
         let fn = unsafeBitCast(sym, to: Fn.self)
         // .null rect, optionIncludingWindow (8), boundsIgnoreFraming (1)
         return fn(.null, 8, UInt32(window.windowNumber), 1)?.takeRetainedValue()
+    }
+
+    static func windowServerImage(above window: NSWindow) -> CGImage? {
+        typealias Fn = @convention(c) (CGRect, UInt32, UInt32, UInt32) -> Unmanaged<CGImage>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImage"),
+              let screen = NSScreen.screens.first else { return nil }
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        let frame = window.frame
+        let bounds = CGRect(x: frame.minX, y: screen.frame.height - frame.maxY, width: frame.width, height: frame.height)
+        // optionOnScreenAboveWindow (2) | optionIncludingWindow (8), bestResolution (8)
+        return fn(bounds, 2 | 8, UInt32(window.windowNumber), 8)?.takeRetainedValue()
+    }
+
+    /// The window server's picture of every visible window of the app together (sheets, panels and open menus over the
+    /// main window), cut to the main window's frame, or to all of them with `union`.
+    static func windowServerImage(all main: NSWindow, union: Bool) -> CGImage? {
+        typealias Fn = @convention(c) (CGRect, CFArray, UInt32) -> Unmanaged<CGImage>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "CGWindowListCreateImageFromArray"),
+              let screen = NSScreen.screens.first else { return nil }
+        let fn = unsafeBitCast(sym, to: Fn.self)
+        let windows = NSApp.windows.filter { $0.isVisible && !String(describing: type(of: $0)).contains("StatusBar") && $0.frame.width > 40 }
+        var frame = main.frame
+        if union { for w in windows { frame = frame.union(w.frame) } }
+        let bounds = CGRect(x: frame.minX, y: screen.frame.height - frame.maxY, width: frame.width, height: frame.height)
+        var ids = windows.map { UnsafeRawPointer(bitPattern: UInt($0.windowNumber)) }
+        guard let array = CFArrayCreate(nil, &ids, ids.count, nil) else { return nil }
+        // boundsIgnoreFraming (1) | bestResolution (8)
+        return fn(bounds, array, 9)?.takeRetainedValue()
     }
 
     private static func firstOutline(in view: NSView) -> NSOutlineView? {
@@ -836,6 +1259,11 @@ enum Automation {
 
     /// Elements matching `id` (exact), `label` (exact, or `contains` for a substring), `role` and `value`,
     /// in all visible windows (panels and sheets too); `within` narrows to descendants of an element with that id.
+    private static var spotlightFound: [String] = []
+    private static var spotlightDone = false
+    private static var spotlightError = ""
+    private static var spotlightQuery: CSSearchQuery?
+
     private static func matches(_ r: [String: Any]) throws -> [(element: Any, window: NSWindow)] {
         let id = r["id"] as? String
         let label = r["label"] as? String
@@ -909,7 +1337,6 @@ enum Automation {
 
     /// Where keys go: an alert or sheet over the window when one is up (its text field), else the key window.
     private static var eventWindow: NSWindow? {
-        // The slide presentation window takes keys while it is up, even with Linda in the background.
         let window = NSApp.keyWindow
             ?? NSApp.orderedWindows.first { $0.isVisible && $0.canBecomeKey && $0.level.rawValue > NSWindow.Level.normal.rawValue }
             ?? mainWindow
@@ -918,6 +1345,12 @@ enum Automation {
         // while Linda is in the background, but its field has the focus.
         if let popover = clickedWindow, popover !== window, popover.isVisible, popover.firstResponder is NSTextView {
             return popover
+        }
+        // A machine's screen in its own window, clicked while the person has its controls: it isn't key while
+        // Linda is in the background, but it is where they type.
+        if let screen = clickedWindow, screen !== window, screen.isVisible,
+           (screen.firstResponder as? DesktopScreenNSView)?.isControlling == true {
+            return screen
         }
         return window
     }
@@ -962,7 +1395,7 @@ enum Automation {
         return id.hasPrefix("sidebar.chat.") || SidebarItem.defaultItems.contains { id == "sidebar.\($0)" }
     }
 
-    private static func click(at point: CGPoint, in window: NSWindow, count: Int, right: Bool, listRow: Bool = false) {
+    private static func click(at point: CGPoint, in window: NSWindow, count: Int, right: Bool, listRow: Bool = false, extend: String? = nil) {
         let down: NSEvent.EventType = right ? .rightMouseDown : .leftMouseDown
         let up: NSEvent.EventType = right ? .rightMouseUp : .leftMouseUp
         clickNumber += 1
@@ -973,7 +1406,11 @@ enum Automation {
         if let table = hit as? NSTableView, !right {
             let row = table.row(at: table.convert(point, from: nil))
             if row >= 0, table.delegate?.tableView?(table, shouldSelectRow: row) ?? true {
-                table.selectRowIndexes([row], byExtendingSelection: false)
+                if extend == "shift", table.selectedRow >= 0 {
+                    table.selectRowIndexes(IndexSet(integersIn: min(table.selectedRow, row)...max(table.selectedRow, row)), byExtendingSelection: true)
+                } else {
+                    table.selectRowIndexes([row], byExtendingSelection: extend != nil)
+                }
                 return
             }
         }
@@ -989,12 +1426,22 @@ enum Automation {
             window.sendEvent(downEvent)
             return
         }
+        // A machine's screen while Linda is in the background (the live test's machine is this Mac, and its own click
+        // puts another app in front): the window would keep a click that only brings it forward (the view takes no
+        // first click), so the screen's view gets the events itself.
+        let screen = !NSApp.isActive || !window.isKeyWindow ? window.contentView?.superview?.hitTest(point) as? DesktopScreenNSView : nil
         for n in 1...max(1, count) {
             for type in [down, up] {
                 if let e = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
                                               windowNumber: window.windowNumber, context: nil, eventNumber: clickNumber, clickCount: n,
                                               pressure: type == down ? 1 : 0) {
-                    window.sendEvent(e)
+                    guard let screen else { window.sendEvent(e); continue }
+                    switch type {
+                    case .leftMouseDown: screen.mouseDown(with: e)
+                    case .leftMouseUp: screen.mouseUp(with: e)
+                    case .rightMouseDown: screen.rightMouseDown(with: e)
+                    default: screen.rightMouseUp(with: e)
+                    }
                 }
             }
         }

@@ -39,10 +39,10 @@ struct OpenFullScreenButton: View {
         .buttonStyle(IconButtonStyle())
         // Over content (a diagram, an image), so it reads on anything.
         .background {
-            RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.canvas.opacity(0.88))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.hairline))
+            RoundedRectangle(cornerRadius: Radius.control, style: .continuous).fill(Palette.canvas.opacity(0.88))
+                .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.hairline))
         }
-        .tip("Open Full Screen")
+        .tip("Open in full screen")
         .accessibilityLabel("Open Full Screen")
         .uiTestID("fullScreen.open")
     }

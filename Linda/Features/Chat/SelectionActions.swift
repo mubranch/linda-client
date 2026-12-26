@@ -79,7 +79,7 @@ struct SelectionPill: View {
         }
         .buttonStyle(PillActionStyle())
         .labelStyle(.titleAndIcon)
-        .font(.system(size: 13, weight: .medium))
+        .textRole(.title)
         .padding(4)
         .background(Palette.panel, in: Capsule())
         .overlay(Capsule().strokeBorder(Palette.hairline))

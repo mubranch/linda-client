@@ -29,6 +29,9 @@ struct AutomationSchedule: Hashable, Sendable {
     var minute = 0
     /// The start date (Once: the day it runs). Its time of day is ignored: `hour` and `minute` hold it.
     var start = Date()
+    /// False for a stored rule without a DTSTART line: it is written back without one until a start is picked
+    /// (the web's editor does the same), and `start` is only the date shown for it.
+    var hasStart = true
 
     /// The RRULE (with its DTSTART line) the server takes.
     func rule(calendar: Calendar = .current) -> String {
@@ -44,7 +47,7 @@ struct AutomationSchedule: Hashable, Sendable {
         if frequency != .hourly { parts.append("BYHOUR=\(hour)") }
         parts.append("BYMINUTE=\(minute)")
         let startTime = frequency == .hourly ? String(format: "00%02d", minute) : String(format: "%02d%02d", hour, minute)
-        return "DTSTART:\(date)T\(startTime)00\nRRULE:\(parts.joined(separator: ";"))"
+        return (hasStart ? "DTSTART:\(date)T\(startTime)00\n" : "") + "RRULE:\(parts.joined(separator: ";"))"
     }
 
     /// Reads a rule this editor (or the web's) can show; nil for one it can't (several hours, COUNT other
@@ -55,10 +58,10 @@ struct AutomationSchedule: Hashable, Sendable {
         let known: Set<String> = ["FREQ", "INTERVAL", "BYDAY", "BYMONTHDAY", "BYHOUR", "BYMINUTE", "COUNT"]
         guard Set(parts.keys).isSubset(of: known), !(parts["BYHOUR"] ?? "").contains(","),
               !(parts["BYMINUTE"] ?? "").contains(","), !(parts["BYMONTHDAY"] ?? "").contains(",") else { return nil }
-        if let startDate = start.flatMap({ Self.date($0, calendar: calendar) }) { self.start = startDate }
+        if let startDate = start.flatMap({ Self.date($0, calendar: calendar) }) { self.start = startDate } else { hasStart = false }
         let startTime = start.flatMap(Self.time)
         if let count = parts["COUNT"] {
-            guard count == "1", let startTime else { return nil }
+            guard count == "1", let startTime, hasStart else { return nil }
             frequency = .once
             (hour, minute) = startTime
             return
@@ -159,6 +162,29 @@ struct AutomationSchedule: Hashable, Sendable {
     }
 
     static func sorted(_ days: [String]) -> [String] { weekdays.filter(days.contains) }
+
+    /// The weekday code (MO…SU) of a date.
+    static func weekday(of date: Date, calendar: Calendar = .current) -> String {
+        weekdays[(calendar.component(.weekday, from: date) + 5) % 7]
+    }
+
+    /// The days a rule without BYDAY runs on: a weekly one on its start's weekday, the others every day.
+    func defaultDays(calendar: Calendar = .current) -> [String] {
+        frequency == .weekly ? [Self.weekday(of: start, calendar: calendar)] : Self.weekdays
+    }
+
+    /// The days it runs on, as the day buttons show them.
+    func activeDays(calendar: Calendar = .current) -> [String] {
+        days.isEmpty ? defaultDays(calendar: calendar) : Self.sorted(days)
+    }
+
+    /// Turns a day on or off. The last day stays on; days that match the rule's default are written as none.
+    mutating func toggleDay(_ day: String, calendar: Calendar = .current) {
+        var active = activeDays(calendar: calendar)
+        if active.contains(day) { active.removeAll { $0 == day } } else { active.append(day) }
+        guard !active.isEmpty else { return }
+        days = Set(active) == Set(defaultDays(calendar: calendar)) ? [] : Self.sorted(active)
+    }
 
     static func dayName(_ code: String) -> String {
         ["MO": "Monday", "TU": "Tuesday", "WE": "Wednesday", "TH": "Thursday", "FR": "Friday", "SA": "Saturday",

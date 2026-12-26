@@ -7,7 +7,7 @@ enum PageMetrics {
     static let maxWidth: CGFloat = 960
     static let horizontalInset: CGFloat = 48
     static var cardFill: Color { Palette.primary.opacity(0.04) }
-    static var cardHover: Color { Palette.primary.opacity(0.07) }
+    static var cardHover: Color { Palette.hover }
 }
 
 extension Date {
@@ -34,12 +34,12 @@ struct PrimaryPillStyle: ButtonStyle {
         var body: some View {
             let fill = configuration.role == .destructive ? Color.red : Palette.text
             configuration.label
-                .font(Look.font(Look.baseUISize, weight: 450))
+                .textRole(.title)
                 .foregroundStyle(configuration.role == .destructive ? Color.white : Palette.canvas)
                 .padding(.horizontal, 13)
                 .frame(height: 30)
                 .background(fill.opacity(configuration.isPressed ? 0.8 : 1),
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .opacity(isEnabled ? 1 : 0.45)
                 .contentShape(Rectangle())
         }
@@ -48,7 +48,7 @@ struct PrimaryPillStyle: ButtonStyle {
 
 /// A soft gray rounded card that darkens slightly on hover.
 struct CardButtonStyle: ButtonStyle {
-    var cornerRadius: CGFloat = 12
+    var cornerRadius: CGFloat = Radius.card
     func makeBody(configuration: Configuration) -> some View {
         CardBody(configuration: configuration, cornerRadius: cornerRadius)
     }
@@ -97,7 +97,7 @@ struct PageSearchField: View {
         }
         .padding(.horizontal, 10)
         .frame(height: 30)
-        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         .background {
             Button("") { focused = true }.keyboardShortcut("f", modifiers: .command).hidden()
         }
@@ -105,9 +105,9 @@ struct PageSearchField: View {
 
     private func keycap(_ key: String) -> some View {
         Text(key)
-            .font(.system(size: 10))
+            .textRole(.small)
             .foregroundStyle(Palette.secondaryText)
-            .frame(width: 16, height: 16)
-            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Palette.secondaryText.opacity(0.4)))
+            .frame(width: 18, height: 18)
+            .overlay(RoundedRectangle(cornerRadius: Radius.small, style: .continuous).strokeBorder(Palette.secondaryText.opacity(0.4)))
     }
 }

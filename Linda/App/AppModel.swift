@@ -2,8 +2,9 @@ import Foundation
 import SwiftUI
 
 enum SettingsPane: String, CaseIterable, Identifiable {
-    case account, server, secrets, general, appearance, reader, slides, docs, personalization, voice, notifications, quickAsk, models,
-         prompts, skills, tools, functions, integrations, subagents, authoring, archived, data
+    case account, server, secrets, general, appearance, reader, personalization, voice, notifications, quickAsk, desktop, models,
+         prompts, skills, tools, functions, integrations, subagents, authoring, archived, data,
+         serverGeneral, serverUsers, serverGroups, serverPermissions, serverConnections, serverSignIn, serverModels, webSearch, serverDocuments, serverCode, serverInterface, serverAudio, serverImages, serverMachines, serverRuntimes, serverRouterModels, serverPipelines, serverEvaluations, serverDatabase, webhooks
     var id: Self { self }
 }
 
@@ -78,7 +79,7 @@ final class AppModel {
     private(set) var customChats: [ChatSummary]?
     /// What the sidebar's Chats section lists.
     var sidebarChats: [ChatSummary] { customChats ?? chats }
-    /// The newest chats wherever they are (folders and Pinned included), latest first: what Search,
+    /// The newest chats wherever they are (folders and Pinned included), latest first: what
     /// Quick Ask and the new chat's Recents offer. nil until loaded (or when the load failed).
     private var loadedRecentChats: [ChatSummary]?
     var recentChats: [ChatSummary] {
@@ -104,9 +105,113 @@ final class AppModel {
     private(set) var knowledge: [KnowledgeBase] = []
     /// Plugins (tools, tool servers, MCP servers) and Open Terminal machines the user can turn on per chat.
     private(set) var tools: [ToolItem] = []
+
+    /// Settings › Computer Use: what the model controls a desktop with, Tether or Cua Driver. One or the other.
+    var desktopDriver: DesktopDriver = .saved {
+        didSet {
+            guard desktopDriver != oldValue else { return }
+            UserDefaults.standard.set(desktopDriver.rawValue, forKey: DesktopDriver.key)
+            #if os(macOS)
+            if desktopDriver != .cua {
+                // A job the other model is still doing with Cua Driver ends with the choice.
+                desktopAgent.cancelAll()
+                Task { await CuaDriverLink.shared.stop() }
+            }
+            #endif
+        }
+    }
+    /// Settings › Computer Use › "Where it works": Cua Driver always in the background (the default), or always in
+    /// the foreground. Linda asks it of the CuaDriver app with each action, so a change holds from the next one.
+    var cuaForeground: Bool = UserDefaults.standard.bool(forKey: CuaWire.foregroundKey) {
+        didSet {
+            guard cuaForeground != oldValue else { return }
+            UserDefaults.standard.set(cuaForeground, forKey: CuaWire.foregroundKey)
+        }
+    }
+    /// Settings › Computer Use › Model: the model that does desktop work with Cua Driver, whatever model a chat uses.
+    /// Empty means the chat's own model does it.
+    var desktopModelId: String = UserDefaults.standard.string(forKey: DesktopAgentWire.modelKey) ?? "" {
+        didSet { UserDefaults.standard.set(desktopModelId, forKey: DesktopAgentWire.modelKey) }
+    }
+    /// Settings › Computer Use › "Let the chat's model plan and guide it": the chat's model hands the chosen model one
+    /// small step at a time and decides the next from what happened. On unless switched off, since a small model
+    /// varies without steering (he said so of UI-TARS).
+    /// When Linda asks before Cua Driver uses this Mac for a reply.
+    var screenApproval: ScreenApproval = .saved {
+        didSet { UserDefaults.standard.set(screenApproval.rawValue, forKey: ScreenApproval.key) }
+    }
+    /// The server holds every tool call of a chat for the person (Open WebUI's Tool Permissions set to Ask for
+    /// approval), the Linda Computer Use tool's too: Linda doesn't ask a second time for the same action.
+    var serverAsksForEveryTool: Bool {
+        toolPermissionsEnabled && ToolApprovalMode.resolved(UserDefaults.standard.string(forKey: ToolApprovalMode.storageKey),
+                                                            autoEnabled: toolAutoReviewEnabled) == .ask
+    }
+    var desktopPlans: Bool = UserDefaults.standard.object(forKey: DesktopAgentWire.planKey) as? Bool ?? true {
+        didSet { UserDefaults.standard.set(desktopPlans, forKey: DesktopAgentWire.planKey) }
+    }
+    /// Settings › Computer Use: how the chosen model works the screen, when its name doesn't tell.
+    var desktopModelMode: DesktopModelMode = DesktopModelMode(rawValue: UserDefaults.standard.string(forKey: DesktopModelMode.key) ?? "") ?? .automatic {
+        didSet { UserDefaults.standard.set(desktopModelMode.rawValue, forKey: DesktopModelMode.key) }
+    }
+    /// How the chosen model works the screen: by tool calls, or from screenshots.
+    var desktopModelWorks: DesktopModelMode {
+        desktopModel.map { desktopModelMode.resolved(id: $0.id, name: $0.name) } ?? .tools
+    }
+    /// The chosen model, when one is chosen and the server still has it.
+    var desktopModel: AIModel? { desktopModelId.isEmpty ? nil : models.first { $0.id == desktopModelId } }
+    /// Desktop work is handed to the chosen model: one is chosen, it exists, and the server's tool has `cua_task`.
+    var desktopDelegates: Bool {
+        cuaActive && desktopModel != nil && cuaTool.map { CuaTool.revision(of: ["meta": $0.meta ?? .null]) >= CuaTool.taskRevision } == true
+    }
+    #if os(macOS)
+    @ObservationIgnored let desktopAgent = DesktopAgent()
+    #endif
+
+    /// The Linda Computer Use tool as the server has it, or nil when it isn't installed there.
+    var cuaTool: ToolItem? { tools.first { $0.id == CuaTool.id } }
+    /// The server's copy has cua_menu, cua_keys and cua_window; an older one takes them as actions of cua_computer.
+    var cuaHasCommands: Bool { cuaTool.map { CuaTool.revision(of: ["meta": $0.meta ?? .null]) >= CuaTool.commandRevision } == true }
+    /// The server's copy is older than this Linda's.
+    var cuaToolOutdated: Bool { cuaTool.map { CuaTool.revision(of: ["meta": $0.meta ?? .null]) < CuaTool.revision } ?? false }
+    /// Cua Driver is the choice and its tool is on the server: the tool goes with this Mac's turns.
+    var cuaActive: Bool {
+        #if os(macOS)
+        desktopDriver == .cua && cuaTool != nil
+        #else
+        false
+        #endif
+    }
+    /// Cua Driver is the choice on this Mac but its tool isn't on the server yet: nothing can use the desktop.
+    var cuaUnfinished: Bool {
+        #if os(macOS)
+        desktopDriver == .cua && cuaTool == nil && phase == .signedIn && !tools.isEmpty
+        #else
+        false
+        #endif
+    }
+    /// The tools a chat lists with a switch each. The Linda Computer Use tool is not one of them: its switch is
+    /// the chat settings' Computer Use section, on the Mac while Cua Driver is the choice.
+    var chatTools: [ToolItem] { tools.filter { $0.id != CuaTool.id } }
+
+    /// Settings › Computer Use's Install and Update: puts the Linda Computer Use tool on the server. Nil when it worked.
+    func installCuaTool() async -> String? {
+        guard let api else { return "Linda isn't signed in." }
+        do {
+            if cuaTool == nil { try await api.createTool(CuaTool.body) } else { try await api.updateTool(CuaTool.id, body: CuaTool.body) }
+            await reloadTools()
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
+    }
     private(set) var machines: [Machine] = []
     /// Whether each machine answered when last checked, by id; the machine picker shows it.
     private(set) var machineStatus: [String: MachineStatus] = [:]
+    /// Whether a machine answers; one that left the list is offline.
+    func status(ofMachine id: String) -> MachineStatus {
+        guard let machine = machines.first(where: { $0.id == id }) else { return .offline }
+        return machineStatus[id] ?? (machine.startsOnDemand ? .onDemand : .checking)
+    }
     @ObservationIgnored private var machinesChecked: Date?
     /// Whether this server lets chats use machines at all (Open WebUI's tool servers switch).
     var machinesAvailable: Bool { config?.feature("enable_tool_servers") != false }
@@ -123,7 +228,9 @@ final class AppModel {
     var commandsReady: Bool { promptsReady && skillsReady }
     /// Toasts from plugins (`notification` events), newest last; each goes away by itself.
     private(set) var notices: [PluginNotice] = []
-    var webSearchAvailable: Bool { config?.feature("enable_web_search") ?? false }
+    var webSearchAvailable: Bool { (config?.feature("enable_web_search") ?? false) && allows("features.web_search") }
+    /// Whether the signed-in account may use what an Open WebUI permission (`chat.export`) covers.
+    func allows(_ permission: String) -> Bool { UserPermission.allows(permission, role: user?.role, permissions: user?.permissions) }
     /// Admin Settings › Images › Image Generation (the server checks the person's permission when asked).
     var imageGenerationAvailable: Bool { config?.feature("enable_image_generation") ?? false }
     /// A cancelled request (a view went away, or a newer load replaced it) is not an error worth showing.
@@ -131,17 +238,40 @@ final class AppModel {
         didSet { if let lastError, ErrorText.isCancellation(lastError) { self.lastError = nil } }
     }
 
-    /// The documents and slide decks of every chat, for the Library page.
-    let library = LibraryStore()
     let automations = AutomationStore()
+    /// Open WebUI's inbox: the sidebar's Notifications row, its badge and its page.
+    let inbox = InboxStore()
+    /// Keeps the system's Spotlight index current with the chats: the only search Linda has.
+    let spotlight = SpotlightStore()
+    /// A Spotlight result picked before the session was ready (Linda was opened by the pick): opened once signed in.
+    @ObservationIgnored private var pendingSpotlight: ChatSpotlight.Target?
 
     // Navigation
+    /// In split view, the pane beside the main chat is the one in use (clicked or typed in last): the sidebar
+    /// marks its chat (he asked for the sidebar to follow the chat in focus).
+    var splitFocused = false
+
+    /// A chat was clicked or its field took the keyboard: in split view, which of the two panes it is.
+    func noteFocus(_ chat: ChatController) {
+        guard let pane = openSubAgents, pane.isSplit else { return }
+        let beside = chat === splitDraft || pane.threadId.map { controllers[$0] === chat } == true
+        if splitFocused != beside { splitFocused = beside }
+    }
+
+    /// The row the sidebar marks: the open chat, or in split view the chat of the pane in use. A new chat in
+    /// that pane has no row yet, so nothing is marked. It only marks: no chat is opened or moved by it.
+    var sidebarShown: SidebarItem? {
+        guard let pane = openSubAgents, pane.isSplit, splitFocused else { return selection }
+        if let thread = pane.threadId { return .chat(thread) }
+        return pane.isNew ? nil : selection
+    }
+
     var selection: SidebarItem? = .newChat {
         // A source belongs to the page it was opened from; close it when moving elsewhere.
         didSet {
             guard selection != oldValue else { return }
-            // Search opens as a palette over the current page rather than a page of its own.
-            if selection == .search { showingSearch = true; selection = oldValue; return }
+            // A chat picked in the sidebar opens in the main column, which is then the one in use.
+            splitFocused = false
             // As the web app does, the chat being left and the one opened are both read up to now.
             if case .chat(let left)? = oldValue { markRead(left) }
             if case .chat(let opened)? = selection {
@@ -149,8 +279,15 @@ final class AppModel {
                 // Its controller is made now, so the page never makes it while it is being drawn.
                 _ = controller(for: opened)
             }
-            openSource = nil; openArtifact = nil; openDocument = nil
+            openSource = nil; openArtifact = nil
             openSubAgents = SubAgentPanelState.kept(openSubAgents, selecting: selection)
+            // A folder's page starts chats in that folder with the new chat; New Chat itself starts them outside.
+            if case .folder(let id)? = selection {
+                if draft.chatId == nil { draft.newChatFolderId = id }
+            } else {
+                showingFolderSettings = false
+                if case .folder? = oldValue, selection == .newChat, draft.chatId == nil { draft.newChatFolderId = nil }
+            }
             if !movingThroughHistory, let oldValue {
                 // A new chat that just got its id replaces "New" rather than adding a step.
                 let replacesDraft = oldValue == .newChat && selection.map { if case .chat = $0 { true } else { false } } == true && draftJustSaved
@@ -176,6 +313,28 @@ final class AppModel {
     var canGoBack: Bool { !backStack.isEmpty }
     var canGoForward: Bool { !forwardStack.isEmpty }
 
+    #if os(macOS)
+    /// The chat the person is looking at, when it is open.
+    private var shownChat: ChatController? {
+        switch selection {
+        case .newChat?: return draft
+        case .chat(let id)?: return controllers[id]
+        default: return nil
+        }
+    }
+
+    /// Stop (⌘.): the reply of the chat whose screen is the window in front, else the one of the chat in front.
+    /// With no reply running, ⌘. stays what it is on the Mac, Cancel for whatever has the focus (a sheet, a field).
+    func stopReply() {
+        let inWindow = desktop.chat(inWindow: NSApp.keyWindow)
+        guard let chat = inWindow?.isStreaming == true ? inWindow : shownChat, chat.isStreaming else {
+            NSApp.sendAction(#selector(NSResponder.cancelOperation(_:)), to: nil, from: nil)
+            return
+        }
+        Task { await chat.stop() }
+    }
+    #endif
+
     func goBack() {
         guard let target = backStack.popLast() else { return }
         if let selection { forwardStack.append(selection) }
@@ -200,11 +359,7 @@ final class AppModel {
     private var controllers: [String: ChatController] = [:]
     /// The Settings sheet and the pane it opens on.
     var showingSettings = false
-    /// The search palette over the window (⌘K, or Search in the sidebar).
-    var showingSearch = false
-    /// The text in the sidebar's search field.
-    var sidebarQuery = ""
-    /// A skill or prompt editor open as a palette over the window, as Search is (the Mac; iPhone uses a sheet).
+    /// A skill or prompt editor open as a palette over the window (the Mac; iPhone uses a sheet).
     var workspaceEditor: WorkspaceEditor?
     /// Opens Settings on a workspace pane (Skills or Prompts, from the composer's Manage Skills… and Add Prompts…).
     func openWorkspace(_ filter: PluginsView.Filter) {
@@ -215,19 +370,22 @@ final class AppModel {
     /// Files to put back in the new chat's composer with `pendingComposerText` (a first message not sent).
     var pendingComposerAttachments: [Attachment] = []
     var settingsPane = SettingsPane.general
-    func openSettings(_ pane: SettingsPane = .general) { settingsPane = pane; showingSettings = true }
+    /// Counts each ask to open Settings, so the Mac's Settings window comes forward when it is already open.
+    var settingsRequests = 0
+    func openSettings(_ pane: SettingsPane = .general) { settingsPane = pane; showingSettings = true; settingsRequests += 1 }
     /// The source shown in the right-hand panel (a sheet on iPhone).
     var openSource: SourceSelection? {
-        didSet { if openSource != nil { openArtifact = nil; openSubAgents = nil; openDocument = nil; panelCollapsed = false } }
+        didSet { if openSource != nil { openArtifact = nil; openSubAgents = nil; panelCollapsed = false; showingChatSettings = false; showingFolderSettings = false } }
     }
     /// An HTML or SVG artifact previewed in the same panel.
     var openArtifact: Artifact? {
-        didSet { if openArtifact != nil { openSource = nil; openSubAgents = nil; openDocument = nil; panelCollapsed = false } }
+        didSet { if openArtifact != nil { openSource = nil; openSubAgents = nil; panelCollapsed = false; showingChatSettings = false; showingFolderSettings = false } }
     }
     /// Sub-agent threads in the same panel: the chat's list, or one thread to read and reply to.
     var openSubAgents: SubAgentPanelState? {
         didSet {
-            if openSubAgents != nil { openSource = nil; openArtifact = nil; openDocument = nil; panelCollapsed = false }
+            if openSubAgents != nil { openSource = nil; openArtifact = nil; panelCollapsed = false; showingChatSettings = false; showingFolderSettings = false }
+            if openSubAgents?.isSplit != true { splitFocused = false }
             // The panel's chats get their controllers now, so the panel never makes them while it is being drawn.
             if let parent = openSubAgents?.parentChatId { _ = controller(for: parent) }
             if let thread = openSubAgents?.threadId { _ = controller(for: thread) }
@@ -244,27 +402,47 @@ final class AppModel {
             }
         }
     }
-    /// A document or slide deck the model wrote in this chat, in the same panel.
-    var openDocument: DocumentPanelState? {
-        didSet {
-            // Another document, or none: the panel goes back beside the page.
-            if oldValue?.documentId != openDocument?.documentId { panelExpanded = false }
-            guard openDocument != nil else { return }
-            if oldValue == nil || oldValue?.documentId != openDocument?.documentId { panelCollapsed = false }
-            openSource = nil; openArtifact = nil; openSubAgents = nil
-        }
-    }
     /// The artifact or source pane is tucked away; it stays open and comes back with one click.
     var panelCollapsed = false
-    /// The document fills the window in place of the chat (Full Screen on the Mac), still editable; its button
-    /// or Escape puts it back beside the chat.
-    var panelExpanded = false
-    var hasPanel: Bool { openSource != nil || openArtifact != nil || openSubAgents != nil || openDocument != nil }
+    /// The chat's settings (model, machine, features, context) in the same panel, for the chat in the main column.
+    var showingChatSettings = false {
+        didSet {
+            if showingChatSettings { openSource = nil; openArtifact = nil; openSubAgents = nil; panelCollapsed = false; showingFolderSettings = false }
+        }
+    }
+    /// The open folder's settings in a pane of their own beside its page; opening it closes the chat's settings
+    /// and anything else in the pane, and they close it.
+    var showingFolderSettings = false {
+        didSet {
+            if showingFolderSettings { openSource = nil; openArtifact = nil; openSubAgents = nil; panelCollapsed = false; showingChatSettings = false }
+        }
+    }
+    /// The folder whose settings pane shows: only beside that folder's page.
+    var folderSettingsShown: String? {
+        guard showingFolderSettings, case .folder(let id)? = selection else { return nil }
+        return id
+    }
+    /// The settings pane shows beside a chat only, not beside Automations.
+    var chatSettingsShown: Bool {
+        guard showingChatSettings else { return false }
+        switch selection {
+        case .automations, .notifications, .folder: return false
+        default: return true
+        }
+    }
+    var hasPanel: Bool {
+        #if os(macOS)
+        let folderSettings = folderSettingsShown != nil
+        #else
+        // On the iPhone and iPad a folder's settings are a screen of their own, not a pane.
+        let folderSettings = false
+        #endif
+        return openSource != nil || openArtifact != nil || openSubAgents != nil || chatSettingsShown || folderSettings
+    }
     var panelTitle: String {
         if let openArtifact { return openArtifact.title }
         if let openSource { return openSource.citation.title }
         if let openSubAgents { return openSubAgents.isSplit ? (openSubAgents.threadId.flatMap { chatSummary($0)?.title } ?? "Chat") : "Sub-agents" }
-        if let openDocument { return openDocument.title }
         return ""
     }
     /// Secrets from the shared 1Password vault.
@@ -276,6 +454,10 @@ final class AppModel {
     }
     /// Visual customization (accent, fonts, size, width, density).
     let look = Look()
+    #if os(macOS)
+    /// Machines' screens shown live, and the Stop bar while the model uses this Mac.
+    let desktop = DesktopCenter()
+    #endif
 
     // Preferences
     /// The model new chats start with: the person's default on the server, else the server's Default Models
@@ -335,7 +517,6 @@ final class AppModel {
         sendWithReturn = d.object(forKey: "sendWithReturn") as? Bool ?? true
         appearance = d.string(forKey: "appearance") ?? "system"
         draft = ChatController(app: self)
-        userSettings.syncsThemes = true
         ReplyNotifier.shared.install()
         AutomationWatcher.shared.install(self)
         ReplyNotifier.shared.openChat = { [weak self] id in self?.selection = .chat(id) }
@@ -343,7 +524,11 @@ final class AppModel {
         socket.onCall = { [weak self] event, reply in self?.routeCall(event, reply: reply) }
         socket.onNamed = { [weak self] name, data in self?.routeNamed(name, data) }
         // Events sent while the socket was down are lost: catch up on the list and streaming replies.
-        socket.onReconnect = { [weak self] in self?.resyncStreams(refreshingOpenChat: true) }
+        socket.onReconnect = { [weak self] in
+            self?.resyncStreams(refreshingOpenChat: true)
+            // A notification that came, or was read elsewhere, while the socket was down.
+            self?.notificationsChanged()
+        }
         // APIClient posts this for a 401 on a request that carried a token (expired or revoked session).
         unauthorizedObserver = NotificationCenter.default.addObserver(forName: Notification.Name("Linda.unauthorized"), object: nil, queue: .main) { [weak self] note in
             let sender = (note.object as AnyObject?).map(ObjectIdentifier.init)
@@ -371,6 +556,7 @@ final class AppModel {
         guard phase == .signedIn else { return }
         socket.reconnectNow()
         resyncStreams()
+        notificationsChanged()
     }
 
     private func resyncStreams(refreshingOpenChat: Bool = false) {
@@ -556,6 +742,7 @@ final class AppModel {
         self.user = user
         phase = .signedIn
         if let token = api.token { socket.connect(baseURL: api.baseURL, token: token) }
+        if let target = pendingSpotlight { pendingSpotlight = nil; open(target) }
         await refreshAll()
         #if DEBUG
         // LINDA_PROBE: what the server offers as plugins, for checking tool and function support.
@@ -584,6 +771,77 @@ final class AppModel {
             }
         }
         #endif
+    }
+
+    /// Opens what a Spotlight result stands for: the chat or the automation.
+    /// Picked while Linda was closed or still starting, it opens once the session is ready.
+    func open(_ target: ChatSpotlight.Target) {
+        guard phase == .signedIn else {
+            if phase != .signedOut { pendingSpotlight = target }
+            return
+        }
+        switch target {
+        case .chat(let id):
+            selection = .chat(id)
+        case .automation(let id):
+            automations.requestedOpen = id
+            selection = .automations
+        }
+    }
+
+    // MARK: Notifications
+
+    /// The server has its notifications on (Admin › Settings), and answers for them.
+    var notificationsAvailable: Bool {
+        config?.features?["enable_notifications"]?.bool == true && !inbox.unavailable
+    }
+
+    /// The number on the bell again, and the page's list while it shows.
+    func notificationsChanged() {
+        guard phase == .signedIn, config?.features?["enable_notifications"]?.bool == true else { return }
+        inbox.changed(api: api)
+        // The cleared ones too, while the page shows: another device may have cleared some.
+        if inbox.showing, let api { Task { await userSettings.load(api: api) } }
+    }
+
+    /// The notifications cleared in Linda, from the person's Open WebUI settings.
+    var clearedNotifications: ClearedNotifications { ClearedNotifications(json: userSettings.ui[ClearedNotifications.key]) }
+
+    /// The page's list: the server's, less the cleared ones.
+    var shownNotifications: [InboxItem] { inbox.shown(clearedNotifications) }
+
+    /// Whether the next page is worth asking for when little shows.
+    var notificationsNeedMore: Bool { inbox.needsMore(clearedNotifications) }
+
+    /// Clears one notification (`InboxStore.clear`).
+    func clearNotification(_ item: InboxItem) async {
+        await inbox.clear([item], all: false, settings: userSettings, api: api)
+    }
+
+    /// Clears everything there is, on pages not loaded yet too.
+    func clearAllNotifications() async {
+        await inbox.clear(shownNotifications, all: true, settings: userSettings, api: api)
+    }
+
+    func undoClearNotifications() { inbox.undoClear(settings: userSettings) }
+
+    /// A click on a notification: it is read on the server, then what it is about opens, as in Open WebUI: the
+    /// chat, or the automation. For what Linda has no page for (a channel, the calendar, a task) the answer is
+    /// its page on the server's site, for the browser.
+    func openNotification(_ item: InboxItem) async -> URL? {
+        guard let api, let current = await inbox.read(item, api: api), self.api === api else { return nil }
+        switch current.target {
+        case .chat(let id):
+            selection = .chat(id)
+        case .automation(let id):
+            automations.requestedOpen = id
+            selection = .automations
+        case .web(let path):
+            return URL(string: path, relativeTo: api.baseURL)?.absoluteURL
+        case nil:
+            break
+        }
+        return nil
     }
 
     /// Picks up profile changes (a new name) made in Settings.
@@ -622,13 +880,22 @@ final class AppModel {
         // Questions the server is waiting on are declined before their chats (and the socket) go.
         for controller in unsavedChats + Array(controllers.values) { Self.declineQuestions(of: controller) }
         socket.disconnect()
+        #if os(macOS)
+        desktop.closeAll()
+        desktopAgent.cancelAll()
+        Task { await CuaDriverLink.shared.stop() }
+        #endif
         userSettings.reset()
         // The last machine picked is this server's: a new chat on the next one doesn't start on it.
-        UserDefaults.standard.removeObject(forKey: ChatController.lastMachineKey)
+        MachineDefault.store(.never)
+        UserDefaults.standard.removeObject(forKey: MachineDefault.settingKey)
         api = nil
         user = nil
         config = nil
         chats = []; pinned = []; loadedRecentChats = nil; knowledge = []; models = []
+        // Chat text is private: none of it stays in the system's index after signing out.
+        spotlight.clear()
+        pendingSpotlight = nil
         folders = []; foldersAvailable = false; folderChats = [:]; customChats = nil; readMarks = [:]
         tools = []; machines = []; machineStatus = [:]; machinesChecked = nil; userValveTools = []; knownValveTools = []
         notices = []
@@ -643,12 +910,12 @@ final class AppModel {
         draft = ChatController(app: self)
         selection = .newChat
         backStack = []; forwardStack = []
-        openSource = nil; openArtifact = nil; openSubAgents = nil; openDocument = nil
+        openSource = nil; openArtifact = nil; openSubAgents = nil; showingChatSettings = false
+        showingFolderSettings = false; folderPages = [:]
         automations.reset()
+        inbox.reset()
         lastRefresh = nil
         authoringChecked = false
-        documentsToolReady = false
-        themeSkillChecked = false
         lastError = nil
         phase = .signedOut
     }
@@ -679,6 +946,8 @@ final class AppModel {
         await settings
         guard self.api === api else { return }
         self.config = loadedConfig
+        // The bell's number, once it is known whether the server has notifications on.
+        if loadedConfig?.features?["enable_notifications"]?.bool == true { inbox.changed(api: api, delay: .zero) }
         if let loadedConfig { userSettings.defaults = loadedConfig.ui?["default_interface_settings"]?.object ?? [:] }
         if let draft, draft.isEmpty, userSettings.webSearchByDefault, webSearchAvailable { draft.webSearch = true }
         let loaded = await models ?? []
@@ -798,15 +1067,9 @@ final class AppModel {
         }
     }
 
-    /// The documents tool is on the server and goes with every turn.
-    private(set) var documentsToolReady = false
-    /// The Theme designer skill was checked (and installed or updated) this session.
-    private var themeSkillChecked = false
-
-    /// Reloads the person's settings for their saved themes, which the model's save_theme writes on the server.
-    func refreshThemes() async {
-        guard let api else { return }
-        await userSettings.load(api: api)
+    /// New chats with no machine pick take the default again: the list loaded, or the setting changed.
+    func applyDefaultMachine() {
+        for chat in unsavedChats { chat.takeDefaultMachine() }
     }
 
     /// Reloads the machine list. A Tether device is on it only while it's connected, so the names of
@@ -816,6 +1079,7 @@ final class AppModel {
         let loadedMachines = config?.feature("enable_tool_servers") == false ? [] : ((try? await api.machines()) ?? [])
         guard self.api === api else { return }
         machines = loadedMachines
+        applyDefaultMachine()
         machineStatus = machineStatus.filter { id, _ in loadedMachines.contains { $0.id == id } }
         var names = deviceNames
         for device in loadedMachines where device.isDevice && !device.name.isEmpty { names[device.id] = device.name }
@@ -832,15 +1096,6 @@ final class AppModel {
 
     func reloadTools() async {
         guard let api else { return }
-        if DocumentTool.enabled, !documentsToolReady {
-            let ready = await DocumentTool.ensureInstalled(api)
-            guard self.api === api else { return }
-            documentsToolReady = ready
-        }
-        if DocumentTool.enabled, documentsToolReady, !themeSkillChecked {
-            themeSkillChecked = true
-            await ThemeSkill.ensureInstalled(api)
-        }
         let loadedTools = ((try? await api.tools()) ?? []).sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
         guard self.api === api else { return }
         tools = loadedTools
@@ -884,6 +1139,7 @@ final class AppModel {
 
     /// Bumped by each chat list load; only the newest one may assign, so an older response can't land last.
     @ObservationIgnored private var chatLoad = 0
+    @ObservationIgnored private var folderPages: [String: FolderPageModel] = [:]
     /// Bumped when a folder is opened or closed here, so a list load that began before keeps that choice.
     @ObservationIgnored private var folderToggles = 0
     @ObservationIgnored private var chatListReload: Task<Void, Never>?
@@ -935,6 +1191,12 @@ final class AppModel {
             (loadedInFolders[id] ?? folderChats[id]).map { (id, $0) }
         })
         noteActivity(in: newPinned + newChats + (customChats ?? []) + folderChats.values.flatMap { $0 })
+        // Every chat is findable in Spotlight, by its title and text: the ones these lists hold that are new or
+        // changed are read now, the rest by the store's walk.
+        if let user {
+            spotlight.sync(newPinned + newChats + folderChats.values.flatMap { $0 } + (loadedRecent ?? []), api: api,
+                           account: SpotlightStore.accountKey(server: serverURLString, userId: user.id))
+        }
     }
 
     /// Several folders' chats at once; a folder whose load failed is left out.
@@ -954,6 +1216,20 @@ final class AppModel {
 
     /// Asks before deleting a chat (MainView's alert), as the web app does: the chat and its threads go for good.
     var deleteAsk: String?
+    /// The chats picked together in the Mac sidebar (⌘-click, Shift-click), when more than one; the open chat stays open.
+    var sidebarPicked: Set<String> = []
+    /// Asks before deleting several chats at once (MainView's alert).
+    var deleteAskMany: [String]?
+
+    func delete(_ chatIds: [String]) async {
+        for id in chatIds { await delete(id) }
+        sidebarPicked.subtract(chatIds)
+    }
+
+    func archive(_ chatIds: [String]) async {
+        for id in chatIds where !isArchived(id) { await archive(id) }
+        sidebarPicked.subtract(chatIds)
+    }
 
     /// A chat from any list the sidebar has loaded.
     func chatSummary(_ id: String) -> ChatSummary? {
@@ -975,9 +1251,6 @@ final class AppModel {
         guard let api else { return }
         if let list = try? await api.knowledgeBases(), self.api === api { knowledge = list }
     }
-
-    var localModels: [AIModel] { models.filter { !$0.isCloudBridge } }
-    var bridgeModels: [AIModel] { models.filter(\.isCloudBridge) }
 
     func modelName(_ id: String?) -> String {
         guard let id else { return "" }
@@ -1004,6 +1277,19 @@ final class AppModel {
         selection = .newChat
     }
 
+    /// A new chat that's saved in a folder with its first message, on the folder's own model when it has one.
+    func newChat(inFolder folderId: String) {
+        newChat()
+        let chat: ChatController = draft
+        chat.newChatFolderId = folderId
+        guard let api else { return }
+        Task {
+            guard let settings = try? FolderSettings(json: await api.folder(folderId)), !settings.modelId.isEmpty,
+                  models.contains(where: { $0.id == settings.modelId }), chat.isEmpty else { return }
+            chat.composer.model = settings.modelId
+        }
+    }
+
     /// New chats whose first message is on its way, other than `draft`: the split's, and a draft that New
     /// Chat replaced. The server sends events for them before the POST returns their id.
     @ObservationIgnored private var sendingDrafts: [ChatController] = []
@@ -1026,7 +1312,10 @@ final class AppModel {
             draftJustSaved = selection == .newChat
             if draftJustSaved { savedDraftId = id }
             // Only while its page is still shown: someone who went elsewhere since sending stays there.
-            if draftJustSaved { selection = .chat(id) }
+            // A chat started on a folder's page opens as the web app opens it, and Back returns to the folder.
+            var onFolderPage = false
+            if case .folder(let folder)? = selection { onFolderPage = controller.newChatFolderId == folder }
+            if draftJustSaved || onFolderPage { selection = .chat(id) }
             draft = ChatController(app: self)
         }
     }
@@ -1037,17 +1326,6 @@ final class AppModel {
         if let reply = controller.path.last, !reply.isUser, reply.error == nil, !controller.stopped.contains(reply.id) {
             ReplyNotifier.shared.replyFinished(chatId: controller.chatId, title: controller.title,
                                                text: reply.text, settings: userSettings)
-        }
-        // The model saved or deleted a theme on the server: pick it up now, before a settings save could
-        // send the old list back.
-        if let reply = controller.path.last, reply.output.contains(where: DocumentTool.isThemeCall) {
-            Task { await refreshThemes() }
-        }
-        // The model answered a comment thread: its reply is on the server (and came by event while it streamed).
-        if let reply = controller.path.last, reply.output.contains(where: { item in
-            DocumentTool.readOperation(of: item["name"]?.string ?? "") == .replyComment
-        }) {
-            Task { await controller.documentComments.reload() }
         }
         // One follow-up for a burst of replies: a newer one replaces a pending one.
         replyFollowUp?.cancel()
@@ -1071,6 +1349,69 @@ final class AppModel {
         if event["data"]?["type"]?.string == "canvas:screenshot" {
             // Linda has no canvases: the server draws its own picture of the saved canvas.
             reply(.null)
+            return
+        }
+        if event["data"]?["type"]?.string == CuaTool.eventType {
+            // The Linda Computer Use tool passes on a call for Cua Driver: run here, on this Mac, when that is the choice.
+            let data = event["data"]?["data"] ?? .null
+            #if os(macOS)
+            guard desktopDriver == .cua else {
+                reply(["error": "Cua Driver isn't chosen in Linda's Settings on this Mac (Settings › Computer Use)."])
+                return
+            }
+            guard let tool = data["tool"]?.string, CuaTool.functions[tool] != nil else {
+                reply(["error": "Linda doesn't pass this tool on to Cua Driver."])
+                return
+            }
+            let owner = (unsavedChats + Array(controllers.values)).first { $0.owns(event) }
+            // A reply the person stopped asks nothing more of the Mac. The server is told to stop after the
+            // reply ends here, so the call it was at can still arrive: with the border and the Stop bar gone,
+            // it would act on the Mac unseen and bring Cua Driver's cursor back.
+            if let id = event["message_id"]?.string, owner?.stopped.contains(id) == true {
+                reply(["error": .string(CuaTool.stoppedAnswer)])
+                return
+            }
+            // Nothing touches the Mac before the person allowed this reply (Settings › Computer Use), unless the
+            // server already held this very call for them.
+            let run: () -> Void = { [self] in
+                if let id = event["message_id"]?.string { owner?.noteCuaCall(id) }
+                if tool == "task" {
+                    guard let model = desktopModel, let api else {
+                        reply(["error": "No model is chosen for desktop control in Linda's Settings. Do the job yourself with cua_apps and cua_computer."])
+                        return
+                    }
+                    let task = data["arguments"]?["task"]?.string ?? ""
+                    guard !task.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        reply(["error": "cua_task needs the job in task."])
+                        return
+                    }
+                    let job = DesktopAgent.Job(task: task, context: data["arguments"]?["context"]?.string ?? "",
+                                               expect: data["arguments"]?["expect"]?.string ?? "",
+                                               planned: desktopPlans, mode: desktopModelWorks, model: model)
+                    Task { @MainActor in reply(await desktopAgent.run(job, api: api, owner: owner)) }
+                    return
+                }
+                let arguments = data["arguments"]?.object ?? [:]
+                // The tool says whether it hands the window's picture to the model; a copy on the server from
+                // before it said so only ever kept the one of cua_computer. A picture nobody reads isn't sent.
+                let pictures = data["pictures"]?.bool ?? (tool == "computer")
+                Task { @MainActor in
+                    let answer = await CuaDriverLink.shared.call(tool: tool, arguments: .object(arguments), pictures: pictures)
+                    reply(pictures ? answer : CuaTool.withoutPictures(answer))
+                }
+            }
+            if screenApproval == .never || serverAsksForEveryTool {
+                run()
+            } else if let owner {
+                owner.askForScreen(messageId: event["message_id"]?.string, forChat: screenApproval == .oncePerChat) { allowed in
+                    if allowed { run() } else { reply(["error": .string(CuaTool.deniedAnswer)]) }
+                }
+            } else {
+                reply(["error": "Nothing was done: the chat isn't open in Linda on this Mac, so Linda couldn't ask the user whether its screen may be used."])
+            }
+            #else
+            reply(["error": "Desktop control works only in chats sent from Linda on the Mac."])
+            #endif
             return
         }
         let owner = (unsavedChats + Array(controllers.values)).first { $0.owns(event) }
@@ -1099,6 +1440,8 @@ final class AppModel {
             refreshChatList()
         }
         if event["data"]?["type"]?.string == "access:updated" { Task { await accessUpdated() } }
+        // The inbox changed: a new notification, or one seen or read in any window or device (Open WebUI included).
+        if event["data"]?["type"]?.string == "notifications:changed" { notificationsChanged() }
         // A Tether device connected, left or changed what it offers, or an admin changed the machines.
         if event["data"]?["type"]?.string == "machines:changed" {
             Task {
@@ -1222,6 +1565,14 @@ final class AppModel {
         await reloadChats()
     }
 
+    /// A forked chat's title: the original's, or the server's with its "Fork of " taken off.
+    static func forkTitle(_ served: String, original: String?) -> String {
+        if let original = original?.trimmingCharacters(in: .whitespacesAndNewlines), !original.isEmpty { return original }
+        let prefix = "Fork of "
+        let rest = served.hasPrefix(prefix) ? String(served.dropFirst(prefix.count)) : served
+        return rest.isEmpty ? served : rest
+    }
+
     /// A copy of a chat, holding the conversation up to `messageId` (the whole visible branch when nil),
     /// made by Open WebUI's /fork as the web app does: the copy keeps the folder, tags and pin and says what it
     /// was forked from. The copy opens; the original is unchanged. Not while a reply is being written.
@@ -1235,6 +1586,9 @@ final class AppModel {
         let point = messageId ?? controllers[chatId]?.currentId
         await perform {
             let created = try await api.forkChat(chatId, at: point)
+            // The server names the copy "Fork of …"; it keeps the chat's own title (he asked for no "fork" in it).
+            let title = Self.forkTitle(created.title, original: controllers[chatId]?.title)
+            if title != created.title { try? await api.renameChat(created.id, title: title) }
             // The fork keeps the chat's tool switches.
             if let tools = ChatTools.load(chatId) { ChatTools.save(created.id, tools) }
             if OnePasswordChats.isOn(chatId) { OnePasswordChats.set(created.id, true) }
@@ -1250,12 +1604,17 @@ final class AppModel {
         await perform { try await api?.toggleArchive(chatId); done = true }
         guard done else { return }
         controllers[chatId]?.archived = !wasArchived
+        // An archived chat isn't found in Spotlight; unarchived, the next list load indexes it again.
+        if !wasArchived { spotlight.remove(chatId) }
         if !wasArchived, selection == .chat(chatId) { selection = .newChat }
         await reloadChats()
     }
 
     func delete(_ chatId: String) async {
         guard let api else { return }
+        // A reply still running in the chat is stopped first: its calls would go on being answered (it may be
+        // using the Mac) with no chat left to show them or to stop them from.
+        if let controller = controllers[chatId], controller.isStreaming { await controller.stop() }
         do {
             try await api.deleteChat(chatId)
         } catch let error as APIError where Self.chatAlreadyGone(status: error.status) {
@@ -1267,6 +1626,7 @@ final class AppModel {
         }
         if let controller = controllers[chatId] { Self.declineQuestions(of: controller) }
         controllers[chatId] = nil
+        spotlight.remove(chatId)
         if selection == .chat(chatId) { selection = .newChat }
         // Nor does it stay beside, or a step back or forward, to be opened again.
         if openSubAgents?.threadId == chatId || openSubAgents?.parentChatId == chatId { openSubAgents = nil }
@@ -1277,7 +1637,11 @@ final class AppModel {
 
     /// After Delete All Chats: no chat stays open, beside, or a step back or forward, to be opened again.
     func forgetAllChats() {
-        for controller in controllers.values { Self.declineQuestions(of: controller) }
+        spotlight.clear()
+        for controller in controllers.values {
+            if controller.isStreaming { Task { await controller.stop() } }
+            Self.declineQuestions(of: controller)
+        }
         controllers = [:]
         openSubAgents = nil
         backStack.removeAll { if case .chat = $0 { return true } else { return false } }
@@ -1298,6 +1662,11 @@ final class AppModel {
     func useForTesting(api: APIClient) { self.api = api }
     func setModelsForTesting(_ list: [AIModel]) { models = list }
     func setFoldersForTesting(_ list: [ChatFolder]) { folders = list }
+    func setToolsForTesting(_ list: [ToolItem]) { tools = list }
+    func setMachinesForTesting(_ list: [Machine]) {
+        machines = list
+        applyDefaultMachine()
+    }
 
     /// Tests: one of the person's folders shown as shared with them, until the list next loads.
     func showFolderAsSharedForTesting(_ id: String, owner: String, writeAccess: Bool) {
@@ -1377,10 +1746,65 @@ final class AppModel {
         await reloadChats()
     }
 
+    /// Saves a folder's settings; throws so its pane can say why it couldn't.
+    func saveFolder(_ folderId: String, _ settings: FolderSettings) async throws {
+        try await api?.updateFolder(folderId, name: settings.name.trimmingCharacters(in: .whitespacesAndNewlines), data: settings.data)
+        await reloadChats()
+    }
+
     /// Deletes a folder and its subfolders; their chats move out to the chat list, not deleted.
     func deleteFolder(_ folderId: String) async {
+        // Its page and its subfolders' pages go with it, from the window and from Back and Forward.
+        let gone = Set(FolderNode.tree(folders).flatMap { Self.subtree($0, of: folderId) })
         await perform { try await api?.deleteFolder(folderId, deleteContents: false) }
+        func isGone(_ item: SidebarItem) -> Bool { if case .folder(let id) = item { gone.contains(id) } else { false } }
+        if let selection, isGone(selection) { newChat() }
+        // After leaving its page, which would otherwise be the first step Back.
+        backStack.removeAll(where: isGone); forwardStack.removeAll(where: isGone)
+        for id in gone { folderPages[id] = nil }
         await reloadChats()
+    }
+
+    /// `folderId` and every folder under it, found in the tree under `node`.
+    private static func subtree(_ node: FolderNode, of folderId: String) -> [String] {
+        node.id == folderId ? node.allIds : node.children.flatMap { subtree($0, of: folderId) }
+    }
+
+    /// Whether `folderId` may move into `parentId`: not into itself or a folder under it, only between the
+    /// person's own folders (the server moves no shared ones), and not to where it already is.
+    func canMoveFolder(_ folderId: String, toParent parentId: String?) -> Bool {
+        guard let folder = folders.first(where: { $0.id == folderId }), !folder.isShared, folder.parentId != parentId else { return false }
+        guard let parentId else { return true }
+        guard let parent = folders.first(where: { $0.id == parentId }), !parent.isShared else { return false }
+        return !Set(FolderNode.tree(folders).flatMap { Self.subtree($0, of: folderId) }).contains(parentId)
+    }
+
+    /// Moves a folder into another one, or to the top with nil.
+    func moveFolder(_ folderId: String, toParent parentId: String?) async {
+        guard canMoveFolder(folderId, toParent: parentId) else { return }
+        await perform { try await api?.moveFolder(folderId, toParent: parentId) }
+        if let parentId { setFolderExpanded(parentId, true) }
+        await reloadChats()
+    }
+
+    /// Opens a folder's page.
+    func openFolder(_ folderId: String) {
+        splitFocused = false
+        selection = .folder(folderId)
+    }
+
+    /// Opens a folder's page with its settings: the pane beside it on the Mac, their own screen on the iPhone.
+    func openFolderSettings(_ folderId: String) {
+        openFolder(folderId)
+        showingFolderSettings = true
+    }
+
+    /// What a folder's page and its settings show, kept while the folder exists so the page opens as it was left.
+    func folderPage(for folderId: String) -> FolderPageModel {
+        if let page = folderPages[folderId] { return page }
+        let page = FolderPageModel(folderId: folderId, app: self)
+        folderPages[folderId] = page
+        return page
     }
 
     func markFolderRead(_ folderId: String) async {

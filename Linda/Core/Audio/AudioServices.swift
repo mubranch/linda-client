@@ -139,8 +139,6 @@ final class SpeechPlayer: NSObject, AVAudioPlayerDelegate {
     private var finished: CheckedContinuation<Void, Never>?
     private var holdsSession = false
 
-    var isSpeaking: Bool { speakingId != nil }
-
     /// Speaks text and returns when playback ends or is stopped.
     func speak(_ text: String, id: String, api: APIClient, voice: String?, rate: Double = 1) async throws {
         stop()

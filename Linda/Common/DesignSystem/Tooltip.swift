@@ -18,11 +18,11 @@ struct TipLabel: View {
             Text(text).foregroundStyle(.white)
             if let shortcut { Text(shortcut).foregroundStyle(.white.opacity(0.55)) }
         }
-        .font(.system(size: 12))
+        .textRole(.small)
         .lineLimit(1)
         .padding(.horizontal, 8).padding(.vertical, 5)
-        .background(Color(white: 0.13), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(.white.opacity(0.08)))
+        .background(Color(white: 0.13), in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.small, style: .continuous).strokeBorder(.white.opacity(0.08)))
         .fixedSize()
     }
 }
@@ -72,12 +72,14 @@ final class TipWindow {
     /// Moving between controls shows the next tooltip at once, as menus do.
     private var lastHidden = Date.distantPast
 
-    func schedule(_ text: String, shortcut: String?, below view: NSView) {
+    /// `always`: also for a window that is neither key nor main, while another app is in front (the bar shown
+    /// over every app while the model uses this Mac).
+    func schedule(_ text: String, shortcut: String?, below view: NSView, always: Bool = false) {
         pending?.cancel()
         owner = view
         let item = DispatchWorkItem { [weak self, weak view] in
-            guard let self, let view, view.window?.isKeyWindow == true || view.window?.isMainWindow == true else { return }
-            self.show(text, shortcut: shortcut, below: view)
+            guard let self, let view, always || view.window?.isKeyWindow == true || view.window?.isMainWindow == true else { return }
+            self.show(text, shortcut: shortcut, below: view, always: always)
         }
         pending = item
         let delay = Date.now.timeIntervalSince(lastHidden) < 0.4 ? 0.05 : 0.5
@@ -93,7 +95,7 @@ final class TipWindow {
         panel?.orderOut(nil)
     }
 
-    private func show(_ text: String, shortcut: String?, below view: NSView) {
+    private func show(_ text: String, shortcut: String?, below view: NSView, always: Bool = false) {
         guard let window = view.window else { return }
         let label = TipLabel(text: text, shortcut: shortcut)
         if hosting == nil {
@@ -118,7 +120,9 @@ final class TipWindow {
             origin.x = min(max(origin.x, screen.minX + 4), screen.maxX - size.width - 4)
         }
         panel.setFrame(CGRect(origin: origin, size: size), display: true)
-        panel.orderFront(nil)
+        // Over another app, also a full-screen one, the tooltip follows the bar it belongs to.
+        panel.collectionBehavior = always ? [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle] : []
+        if always { panel.orderFrontRegardless() } else { panel.orderFront(nil) }
     }
 
     private func installMonitor() {

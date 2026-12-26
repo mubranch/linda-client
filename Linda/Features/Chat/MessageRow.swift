@@ -16,6 +16,8 @@ struct MessageRow: View {
     /// row hangs below the bubble, past the message's edge).
     @State private var lingering = false
     @State private var hoverExits = 0
+    /// A menu opened from this message's row of actions is open: the row stays under it.
+    @State private var menuOpen = false
     @State private var confirmingDelete = false
     @State private var isEditing = false
     @State private var editText = ""
@@ -66,13 +68,21 @@ struct MessageRow: View {
             hovering = inside
             hoverExits += 1
             guard !inside else { lingering = false; return }
-            lingering = true
-            let exit = hoverExits
-            Task {
-                try? await Task.sleep(for: .milliseconds(800))
-                if exit == hoverExits { lingering = false }
-            }
+            linger()
         }
+        #if os(macOS)
+        // A menu opened while this message's actions show is theirs (or its context menu): they stay while it is
+        // open and for the delay after it closes, wherever the pointer is by then.
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+            if hovering || actionsHovering || lingering { menuOpen = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+            guard menuOpen else { return }
+            menuOpen = false
+            hoverExits += 1
+            linger()
+        }
+        #endif
         .uiTestContainer("message.\(message.role).\(message.id)")
         .sheet(isPresented: $reading) {
             ReaderView(reply: message, in: chat, scheme: colorScheme, modelName: { app.modelName($0) })
@@ -117,10 +127,21 @@ struct MessageRow: View {
 
     private var isLatest: Bool { latest ?? (chat.path.last?.id == message.id) }
 
-    /// The row under a reply: always under the latest reply, on hover under earlier ones (desktop).
+    /// The actions stay for a moment (the question's row has the same delay), so the pointer can cross to them.
+    private func linger() {
+        lingering = true
+        let exit = hoverExits
+        Task {
+            try? await Task.sleep(for: .milliseconds(400))
+            if exit == hoverExits { lingering = false }
+        }
+    }
+
+    /// The row under a reply shows while the pointer is on the reply or the row, a moment after it leaves, and
+    /// while a menu of the row is open (desktop; his rule, 2026-12-24: the latest reply's too).
     private var showsActions: Bool {
         #if os(macOS)
-        isLatest || hovering || lingering || actionsHovering
+        hovering || lingering || actionsHovering || menuOpen
         #else
         true
         #endif
@@ -130,11 +151,13 @@ struct MessageRow: View {
 
     private var showsUserActions: Bool {
         #if os(macOS)
-        message.done && (hovering || actionsHovering || lingering)
+        message.done && (hovering || actionsHovering || lingering || menuOpen)
         #else
         true
         #endif
     }
+
+    @AppStorage(FollowUpLimit.key) private var followUpLimit = FollowUpLimit.all
 
     private var userBubble: some View {
         VStack(alignment: .trailing, spacing: 6) {
@@ -146,21 +169,18 @@ struct MessageRow: View {
                       systemImage: file["type"]?.string == "collection" ? "book" : "doc")
                     .font(look.labelFont)
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(Palette.canvasStyle, in: RoundedRectangle(cornerRadius: 10))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.separator))
+                    .background(Palette.canvasStyle, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: Radius.control, style: .continuous).strokeBorder(Palette.separator))
             }
             if isEditing { editor } else {
             SelectableText(text: userText, hugsWidth: true)
                 .padding(.horizontal, look.userBubbles ? 16 : 0).padding(.vertical, look.userBubbles ? 11 : 0)
                 .background {
                     if look.userBubbles {
-                        // Hovering lightens the bubble a little.
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(look.tint)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(.white.opacity(bubbleHovering ? 0.12 : 0))
-                            }
+                        // Your messages sit on a deep shade of the tint (pale in light mode), under ordinary text;
+                        // hovering lightens the bubble a little.
+                        RoundedRectangle(cornerRadius: Radius.card, style: .continuous)
+                            .fill(bubbleHovering ? look.tintHover : look.tint)
                     }
                 }
                 .onHover { bubbleHovering = $0 }
@@ -170,7 +190,7 @@ struct MessageRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
         .padding(.leading, 60)
-        .contextMenu {
+        .iconContextMenu {
             Button("Copy", systemImage: "square.on.square") { copy(SkillMentions.readable(message.content, skills: app.skills)) }
             Button("Edit", systemImage: "square.and.pencil") { startEdit() }
         }
@@ -182,28 +202,19 @@ struct MessageRow: View {
         HStack(spacing: 0) {
             branchSwitcher.padding(.trailing, 4)
             Button { copy(SkillMentions.readable(message.content, skills: app.skills)) } label: { Image(systemName: "square.on.square") }
-                .tip("Copy").accessibilityLabel("Copy").uiTestID("message.copy")
-            Button { startEdit() } label: { Image(systemName: "square.and.pencil") }
-                .tip("Edit").accessibilityLabel("Edit").uiTestID("message.edit")
-                .disabled(chat.isStreaming)
-            PanelMenu {
-                Button("Fork from Here", systemImage: "arrow.triangle.branch") {
-                    if let id = chat.chatId { Task { await app.fork(id, at: message.id) } }
-                }
-                .disabled(chat.isStreaming || chat.chatId == nil)
-                .uiTestID("menu.fork")
-                Button("Delete Message", systemImage: "trash", role: .destructive) { confirmingDelete = true }
-                    .disabled(chat.isStreaming || chat.chatId == nil)
-                    .uiTestID("menu.deleteMessage")
-            } label: { Image(systemName: "ellipsis") }
-            .menuStyle(.button).menuIndicator(.hidden)
-            .tip("More").accessibilityLabel("More").uiTestID("message.more")
+                .tip("Copy message").accessibilityLabel("Copy").uiTestID("message.copy")
+            if !chat.isStreaming {
+                Button { startEdit() } label: { Image(systemName: "square.and.pencil") }
+                    .tip("Edit message").accessibilityLabel("Edit").uiTestID("message.edit")
+            }
+            SystemMenu { messageItems } panel: { messageItems } label: { Image(systemName: "ellipsis") }
+            .tip("Show more actions").accessibilityLabel("More").uiTestID("message.more")
         }
-        .buttonStyle(IconButtonStyle())
+        .buttonStyle(IconButtonStyle(compact: true))
         .font(look.messageActionFont)
         .imageScale(.small)
         // The last glyph lines up with the bubble's edge.
-        .padding(.trailing, look.userBubbles ? 0 : -8)
+        .padding(.trailing, look.userBubbles ? 0 : -6)
         // The row hangs below the message's frame, so it keeps itself shown while the pointer is on it.
         .onHover { actionsHovering = $0 }
         .opacity(showsUserActions ? 1 : 0)
@@ -211,24 +222,65 @@ struct MessageRow: View {
         .animation(.easeOut(duration: 0.12), value: showsUserActions)
     }
 
+    /// A source's line in the "+N" menu: its title, or the site's name when the title is only the address.
+    static func sourceMenuTitle(_ citation: Citation) -> String {
+        let title = citation.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isAddress = title.hasPrefix("http://") || title.hasPrefix("https://") || title.isEmpty
+        let text = isAddress ? citation.label : title
+        return text.count > 60 ? String(text.prefix(59)) + "…" : text
+    }
+
+    /// The address under it, without the scheme and "www.", cut in the middle when long. Nil for a file.
+    static func sourceMenuAddress(_ citation: Citation) -> String? {
+        guard let url = citation.url, let host = url.host() else { return nil }
+        var text = (host.hasPrefix("www.") ? String(host.dropFirst(4)) : host) + url.path()
+        if text.hasSuffix("/") { text.removeLast() }
+        text = text.removingPercentEncoding ?? text
+        return text.count > 48 ? String(text.prefix(30)) + "…" + String(text.suffix(16)) : text
+    }
+
+    /// One capsule of the source row under a reply, drawn as the inline citation's.
+    private func sourceCapsule(_ title: String) -> some View {
+        Text(title).lineLimit(1)
+            .font(Look.font(CitationPill.labelSize(in: look.bodySize), weight: look.replyWeight,
+                            design: look.replyFont.design, family: look.replyFamily))
+            .foregroundStyle(Palette.text)
+            .padding(.horizontal, CitationPill.inset(in: look.bodySize))
+            .frame(height: CitationPill.height(in: look.bodySize))
+            .background(CitationPill.fill, in: Capsule())
+            .modifier(PillHover())
+            .contentShape(Capsule())
+    }
+
+    /// The shared hover gray laid over a pill's own fill, each pill on its own.
+    private struct PillHover: ViewModifier {
+        @State private var hovering = false
+        func body(content: Content) -> some View {
+            content
+                .overlay(Capsule().fill(hovering ? Palette.hover : .clear).allowsHitTesting(false))
+                .onHover { hovering = $0 }
+                .animation(.easeOut(duration: 0.12), value: hovering)
+        }
+    }
+
     /// The question as selectable text, in the plain (not reply) font.
     private var userText: NSAttributedString {
         let builder = RichTextBuilder(look: look, citationScheme: MarkdownText.citationScheme)
         let text = builder.inline(message.content, plain: true)
-        let font = builder.font(look.bodySize, weight: Look.textWeight, design: .default)
+        let font = builder.font(look.fieldSize, weight: look.uiWeight, design: .default, family: look.uiFamily)
         // Skill mentions (`<$id|Name>`) read as `$Name` in the accent colour, never as the raw token.
         let content = text.string
         for mention in SkillMentions.matches(in: content, skills: app.skills).reversed() {
             let range = NSRange(mention.range, in: content)
             text.replaceCharacters(in: range, with: NSAttributedString(string: "$" + mention.label, attributes: [
-                .font: builder.font(look.bodySize, weight: Look.strongWeight, design: .default),
-                .foregroundColor: PlatformColorType(look.accent),
+                .font: builder.font(look.fieldSize, weight: look.uiStrongWeight, design: .default, family: look.uiFamily),
+                .foregroundColor: PlatformColorType(Palette.text),
             ]))
         }
-        let style = builder.paragraphStyle(lineHeight: look.lineHeight, spacingBefore: 0)
+        let style = builder.paragraphStyle(lineHeight: look.fieldLineHeight, spacingBefore: 0)
         let range = NSRange(location: 0, length: text.length)
         text.addAttribute(.paragraphStyle, value: style, range: range)
-        text.addAttribute(.baselineOffset, value: max(0, (look.lineHeight - font.ascender + font.descender) / 4), range: range)
+        text.addAttribute(.baselineOffset, value: max(0, (look.fieldLineHeight - font.ascender + font.descender) / 4), range: range)
         return text
     }
 
@@ -270,6 +322,23 @@ struct MessageRow: View {
         return message.liveStatusLine ?? ""
     }
 
+    /// The steps line's status: it spins from the reply's start to its end, through the quiet between steps and
+    /// while text is written, so it alone says that a reply is still running (he asked for no second sign).
+    private var stepsLive: String? {
+        if let liveStatus { return liveStatus }
+        guard !message.done, chat.streamingMessageId == message.id, pendingCalls.isEmpty, !waitingForAnswer,
+              message.error == nil else { return nil }
+        return ""
+    }
+
+    /// The reply's clock for the steps line: from when it was sent to when it ended. The end is the moment this
+    /// Mac saw it finish, or for a reply loaded later, when its last step ended; a reply with neither shows no time.
+    private var replyStarted: Date? { message.timestamp.map { Date(timeIntervalSince1970: Double($0)) } }
+    private var replyEnded: Date? {
+        guard message.done else { return nil }
+        return chat.finishedAt[message.id] ?? ReplyDuration.lastStepEnd(message.output)
+    }
+
     private var reply: some View {
         // Worked out once per body: each is a walk over the reply.
         let citations = self.citations
@@ -297,41 +366,62 @@ struct MessageRow: View {
             if let summary = message.contextSummary { ContextCompactionLabel(summary: summary) }
             // The reply's items, with thinking written inline in the text lifted out.
             let items = message.displayOutput
-            let segments = OutputSegment.split(items, fold: look.collapseSteps)
+            // One line for all of the reply's thinking and tool use (he asked for one step), over what it wrote.
+            let segments = OutputSegment.gathered(OutputSegment.split(items))
             let lastStepsId = segments.last(where: \.isSteps)?.id
             let replyFiles = message.replyFiles
             if isEditingReply {
                 replyEditor
-            } else if message.output.isEmpty && !ReplyContent.hasInlineSteps(message.content) && !DocumentTags.has(message.content) {
+            } else if message.output.isEmpty && !ReplyContent.hasInlineSteps(message.content) {
                 if !message.content.isEmpty {
-                    SmoothMarkdown(message.content)
+                    SmoothMarkdown(OldDocumentTags.plain(message.content))
                 }
             } else {
+                // Before any step arrives, and in a reply that takes none, the status is a line of its own in the
+                // same place: the line is there from the reply's start to its end and never leaves in between.
+                if let stepsLive, !segments.contains(where: \.isSteps) {
+                    ReasoningChainView(items: [], live: stepsLive, started: replyStarted, ended: replyEnded)
+                }
                 ForEach(segments) { segment in
                     switch segment.kind {
                     case .steps(let items):
                         // The live status rides on the latest chain while the reply has no text.
-                        ReasoningChainView(items: items, live: segment.id == lastStepsId ? liveStatus : nil,
-                                           waiting: segment.id == lastStepsId && waitingForAnswer)
-                            // Leave a wider gap between the thoughts line and the answer under it.
-                            .padding(.bottom, segment.id == segments.last?.id ? 0 : 6)
-                    case .item(_, let item) where DocumentTool.isCall(item):
-                        DocumentCallCard(item: item, chat: chat, result: ArtifactStore.output(of: item, in: items))
+                        ReasoningChainView(items: items, live: segment.id == lastStepsId ? stepsLive : nil,
+                                           waiting: segment.id == lastStepsId && waitingForAnswer,
+                                           settled: message.done,
+                                           started: segment.id == lastStepsId ? replyStarted : nil,
+                                           ended: segment.id == lastStepsId ? replyEnded : nil)
                     case .item(_, let item) where SubAgent.isCall(item):
-                        SubAgentCallView(item: item, result: SubAgent.output(for: item, in: items), replyModel: message.model)
+                        // Sub-agents are lines under the reply, below.
+                        EmptyView()
                     case .item(_, let item):
                         OutputItemView(item: item)
                     }
                 }
+                // The reply's sub-agents, one line each, under what it wrote (he asked for them there).
+                let calls = items.filter { SubAgent.isCall($0) }
+                if !calls.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(Array(calls.enumerated()), id: \.offset) { _, item in
+                            SubAgentCallView(item: item, result: SubAgent.output(for: item, in: items), replyModel: message.model)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
             }
             // Rich UI from tools (HTMLResponse results), then from actions and `embeds` events, as Open WebUI places them.
-            // The Linda Artifacts tool's pages are for plain Open WebUI: here the card and the panel show the document.
-            ForEach(Array(message.toolEmbeds.filter { !DocumentTool.isToolName($0.name) }.enumerated()), id: \.offset) { _, embed in
+            ForEach(Array(message.toolEmbeds.enumerated()), id: \.offset) { _, embed in
                 EmbedView(embed: embed.embed, args: embed.arguments, onMessage: embedMessage)
             }
             ForEach(Array(message.embeds.enumerated()), id: \.offset) { _, embed in
                 EmbedView(embed: embed, onMessage: embedMessage)
             }
+            #if os(macOS)
+            // Another Mac's screen, live, under the steps of the reply that used it.
+            if !isEditingReply, DesktopTool.driver(in: message.output) == .tether {
+                DesktopReplyCard(chat: chat, messageId: message.id, isLatest: isLatest)
+            }
+            #endif
             if !replyFiles.isEmpty {
                 ReplyFilesView(files: replyFiles)
             }
@@ -386,6 +476,7 @@ struct MessageRow: View {
                 ApprovalCard(title: "Use \(request.references.count == 1 ? "a secret" : "\(request.references.count) secrets") from 1Password?",
                              message: "The values are sent to the model for this chat only. They aren't saved in the chat.",
                              arguments: request.references.map { $0.replacingOccurrences(of: "op://", with: "") }.joined(separator: "\n"),
+                             argumentsLabel: request.references.count == 1 ? "Secret" : "Secrets",
                              allowForChat: { Task { await chat.answerSecretRequest(allow: true, forChat: true) } }) { allow in
                     Task { await chat.answerSecretRequest(allow: allow) }
                 }
@@ -393,53 +484,88 @@ struct MessageRow: View {
             if let question = chat.pendingQuestion, question.messageId == message.id || (question.messageId == nil && chat.streamingMessageId == message.id) {
                 QuestionCard(question: question, answer: { chat.answer($0) }, allowForChat: { chat.allowForChat($0) })
             }
-            // Before any step arrives, the live status is a chain line of its own.
-            if let liveStatus, !segments.contains(where: \.isSteps) {
-                ReasoningChainView(items: [], live: liveStatus)
-            }
-            if let error = message.error {
+            if let attempt = chat.retrying[message.id] {
+                // Linda is asking again by itself (Settings › General › Reply Limits): said plainly, not as an error.
+                Label(ReplyRetry.notice(attempt: attempt, limit: chat.retryLimit), systemImage: "arrow.clockwise")
+                    .font(look.labelFont).foregroundStyle(.secondary)
+                    .uiTestID("reply.retrying")
+            } else if let error = message.error {
                 Label(error, systemImage: "exclamationmark.triangle")
                     .font(look.labelFont).foregroundStyle(.red)
+                    .uiTestID("reply.error")
+                // The reply failed part way: Continue goes on with it, with the steps it already took in front of the model.
+                if chat.offersContinueAfterError(message, isLatest: isLatest) {
+                    HStack(spacing: 8) {
+                        Button("Continue", systemImage: "arrow.right.to.line") {
+                            Task { await chat.continueReply(message, codeInterpreter: composer.codeInterpreter) }
+                        }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                        .uiTestID("reply.continueAfterError")
+                        if ReplyRetry.toolsRan(in: message.output) {
+                            Text(ReplyRetry.continueHint).font(look.labelFont).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            // Linda stopped it at a limit: said plainly, not as an error.
+            if let notice = chat.limitNotices[message.id] {
+                Label(notice, systemImage: "pause.circle")
+                    .font(look.labelFont).foregroundStyle(.secondary)
+                    .uiTestID("reply.limitNotice")
             }
             // Sources the reply doesn't cite inline still get a row of chips.
             if !citations.isEmpty, !Self.citesInline(message.text) {
-                FlowLayout(spacing: 6) {
-                    ForEach(citations) { citation in
+                // As the inline citation: the first source's name in a small grey capsule and, beside it, the count
+                // of the others in a second one, which lists them.
+                HStack(spacing: CitationPill.gap) {
+                    if let first = citations.first {
                         Button {
-                            app.openSource = SourceSelection(citation: citation, passages: citation.passages)
+                            app.openSource = SourceSelection(citation: first, passages: first.passages)
                         } label: {
-                            HStack(spacing: 5) {
-                                Text("\(citation.number)").foregroundStyle(Palette.secondaryText)
-                                Image(systemName: citation.url != nil ? "globe" : "doc.text")
-                                    .foregroundStyle(Palette.secondaryText)
-                                Text(citation.title).lineLimit(1).foregroundStyle(Palette.text)
-                            }
-                            .font(look.captionFont)
-                            .padding(.horizontal, 9).padding(.vertical, 4)
-                            .frame(maxWidth: 260)
+                            sourceCapsule(first.label)
                         }
-                        .buttonStyle(PillButtonStyle(compact: true))
-                        .tip(citation.title)
+                        .buttonStyle(.plain)
+                        .tip(first.title)
+                        .uiTestID("reply.sources.first")
+                    }
+                    if citations.count > 1 {
+                        Menu {
+                            ForEach(citations.dropFirst()) { citation in
+                                Button {
+                                    app.openSource = SourceSelection(citation: citation, passages: citation.passages)
+                                } label: {
+                                    // The page's title over its address; a source without a title of its own (the
+                                    // title is the address) shows the site's name instead.
+                                    Text(Self.sourceMenuTitle(citation))
+                                    if let address = Self.sourceMenuAddress(citation) { Text(address) }
+                                }
+                            }
+                        } label: {
+                            sourceCapsule("+\(citations.count - 1)")
+                        }
+                        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden).fixedSize()
+                        .uiTestID("reply.sources.more")
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.top, 2)
             }
-            if message.done { actions.padding(.top, 2) }
+            if message.done, !actionsHang { actions.padding(.top, 2) }
             // A new version paused on a question still lets the person look back at the versions before it.
-            else if waitingForAnswer { branchSwitcher.buttonStyle(IconButtonStyle()).font(look.messageActionFont).imageScale(.small).padding(.top, 2) }
+            else if waitingForAnswer { branchSwitcher.buttonStyle(IconButtonStyle(compact: true)).font(look.messageActionFont).imageScale(.small).padding(.top, 2) }
             if message.done, ratingForm, let rating = message.rating {
                 RatingForm(message: message, rating: rating, chat: chat) { ratingForm = false }
                     .id(rating)
                     .padding(.top, 6)
                     .transition(.opacity)
             }
-            if message.done, isLatest || app.userSettings.keepFollowUpPrompts, !message.followUps.isEmpty, !chat.isStreaming {
-                FollowUpsView(followUps: message.followUps) { followUp($0) }
+            if showsFollowUps {
+                FollowUpsView(followUps: FollowUpLimit.shown(message.followUps, limit: followUpLimit)) { followUp($0) }
                     .padding(.top, 4)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .hangingBelow(alignment: .leading) { if message.done, actionsHang { actions } }
         .environment(\.openURL, OpenURLAction { url in
             guard url.scheme == MarkdownText.citationScheme else { return Self.opensExternally(url) ? .systemAction : .discarded }
             let ids = String(url.absoluteString.dropFirst(MarkdownText.citationScheme.count + 1)).removingPercentEncoding ?? ""
@@ -448,7 +574,7 @@ struct MessageRow: View {
         })
         #if os(macOS)
         // On iPhone a long press selects text; the same actions sit in the row under the reply.
-        .contextMenu {
+        .iconContextMenu {
             Button("Copy", systemImage: "square.on.square") { copy(message.text) }
             Button("Read Aloud", systemImage: "speaker.wave.2") { readAloud() }
             Button("Open in Reader", systemImage: "doc.plaintext") { reading = true }
@@ -458,8 +584,25 @@ struct MessageRow: View {
         #endif
     }
 
-    /// The row under a reply: copy, read aloud, Reader, retry and more, then the reply's details
+    /// The row under a reply: copy, retry, the ratings and more, then the reply's details
     /// (when, which model, tokens, the server's status) inline in gray.
+    private var showsFollowUps: Bool {
+        message.done && (isLatest || app.userSettings.keepFollowUpPrompts) && app.userSettings.autoFollowUps
+            && !message.followUps.isEmpty && !chat.isStreaming
+    }
+
+    /// On the Mac the reply's row of buttons, hidden until the pointer comes, hangs below the reply as the
+    /// question's does and takes no room: a reply is then as far from the next message as a message is from its
+    /// reply (the hidden row's room made that gap twice the other; he asked for the spacing cleaned up). It keeps
+    /// its place in the reply when something follows it there.
+    private var actionsHang: Bool {
+        #if os(macOS)
+        !(ratingForm && message.rating != nil) && !showsFollowUps && !inReplyColumn
+        #else
+        false
+        #endif
+    }
+
     private var actions: some View {
         Group {
             if inReplyColumn {
@@ -475,11 +618,11 @@ struct MessageRow: View {
                 }
             }
         }
-        .buttonStyle(IconButtonStyle())
+        .buttonStyle(IconButtonStyle(compact: true))
         .font(look.messageActionFont)
         .imageScale(.small)
-        // The first glyph lines up with the reply's text (it sits centred in its 28-point button).
-        .padding(.leading, -11)
+        // The first glyph lines up with the reply's text (it sits centred in its 24-point button).
+        .padding(.leading, -6)
         // Kept shown while the pointer is on the row itself, as the question's row is.
         .onHover { actionsHovering = $0 }
         .opacity(showsActions ? 1 : 0)
@@ -487,58 +630,71 @@ struct MessageRow: View {
         .animation(.easeOut(duration: 0.12), value: showsActions)
     }
 
+    /// Only what's used on most replies: copy, retry and the ratings. The rest is in ···.
     @ViewBuilder private var actionButtons: some View {
             Button { copy(message.text) } label: { Image(systemName: "square.on.square") }
-                .tip("Copy").accessibilityLabel("Copy").uiTestID("reply.copy")
-            Button { readAloud() } label: {
-                Image(systemName: speech.speakingId == message.id ? "stop.circle" : "speaker.wave.2")
+                .tip("Copy reply").accessibilityLabel("Copy").uiTestID("reply.copy")
+            // Gone while a reply runs, and the row closes up: no hole between the buttons (he said the gap
+            // shouldn't exist).
+            if !chat.isStreaming {
+                RegenerateMenu { guidance in regenerate(guidance: guidance) }
+                    .uiTestID("reply.retry")
             }
-            .tip(speech.speakingId == message.id ? "Stop reading" : "Read aloud")
-            .accessibilityLabel(speech.speakingId == message.id ? "Stop reading" : "Read aloud")
-            .uiTestID("reply.readAloud")
-            Button { reading = true } label: { Image(systemName: "doc.plaintext") }
-                .tip("Reader").accessibilityLabel("Open in Reader").uiTestID("reply.reader")
             rateButton(1)
             rateButton(-1)
-            #if os(macOS)
-            // On a phone it's in More, so the row fits the width.
-            Button { startReplyEdit() } label: { Image(systemName: "square.and.pencil") }
-                .tip("Edit").accessibilityLabel("Edit").uiTestID("reply.edit")
-                .disabled(chat.isStreaming || chat.chatId == nil)
-            #endif
-            RegenerateMenu { guidance in regenerate(guidance: guidance) }
-                .disabled(chat.isStreaming)
-                .uiTestID("reply.retry")
-            if chat.offersContinue(message, isLatest: isLatest) {
-                Button { Task { await chat.continueReply(message, codeInterpreter: composer.codeInterpreter) } } label: {
-                    Image(systemName: "arrow.right.to.line")
-                }
-                .tip("Continue Response").accessibilityLabel("Continue Response").uiTestID("reply.continue")
+            // While a reply is read aloud, its Stop is in reach without opening the menu.
+            if speech.speakingId == message.id {
+                Button { readAloud() } label: { Image(systemName: "stop.circle") }
+                    .tip("Stop reading aloud").accessibilityLabel("Stop Reading").uiTestID("reply.readAloud")
             }
-            // The model's Action functions, as buttons beside Retry.
-            ForEach(modelActions) { action in
-                ActionButton(action: action, running: chat.runningActions.contains(action.id + "|" + message.id)) {
-                    Task { await chat.runAction(action, on: message) }
-                }
-                .disabled(chat.isStreaming || chat.chatId == nil)
-            }
-            PanelMenu {
-                #if os(iOS)
-                Button("Edit", systemImage: "square.and.pencil") { startReplyEdit() }
-                    .disabled(chat.isStreaming || chat.chatId == nil)
-                #endif
-                Button("Fork from Here", systemImage: "arrow.triangle.branch") {
-                    if let id = chat.chatId { Task { await app.fork(id, at: message.id) } }
-                }
-                .disabled(chat.isStreaming || chat.chatId == nil)
-                .uiTestID("menu.fork")
-                Button("Delete Message", systemImage: "trash", role: .destructive) { confirmingDelete = true }
-                    .disabled(chat.isStreaming || chat.chatId == nil)
-                    .uiTestID("menu.deleteMessage")
-            } label: { Image(systemName: "ellipsis") }
-            .menuStyle(.button).menuIndicator(.hidden)
-            .tip("More").accessibilityLabel("More").uiTestID("reply.more")
+            SystemMenu(debugName: "reply") { moreItems } panel: { moreItems } label: { Image(systemName: "ellipsis") }
+                .tip("Show more actions").accessibilityLabel("More").uiTestID("reply.more")
             branchSwitcher.padding(.leading, 4)
+    }
+
+    /// The ··· menu under a reply.
+    @ViewBuilder private var moreItems: some View {
+        Button(speech.speakingId == message.id ? "Stop Reading" : "Read Aloud",
+               systemImage: speech.speakingId == message.id ? "stop.circle" : "speaker.wave.2") { readAloud() }
+            .uiTestID("menu.readAloud")
+        Button("Open in Reader", systemImage: "doc.plaintext") { reading = true }.uiTestID("menu.reader")
+        Button("Edit", systemImage: "square.and.pencil") { startReplyEdit() }
+            .disabled(chat.isStreaming || chat.chatId == nil)
+            .uiTestID("menu.edit")
+        if chat.offersContinue(message, isLatest: isLatest) {
+            Button("Continue Response", systemImage: "arrow.right.to.line") {
+                Task { await chat.continueReply(message, codeInterpreter: composer.codeInterpreter) }
+            }
+            .uiTestID("menu.continue")
+        }
+        if !modelActions.isEmpty {
+            // The model's Action functions.
+            MenuDivider()
+            ForEach(modelActions) { action in
+                Button(action.name, systemImage: "sparkles") { Task { await chat.runAction(action, on: message) } }
+                    .disabled(chat.isStreaming || chat.chatId == nil || chat.runningActions.contains(action.id + "|" + message.id))
+            }
+        }
+        MenuDivider()
+        messageItems
+        // When it was sent and which model answered: a gray line that does nothing, as a menu's notes are.
+        if let about = sentDetail {
+            MenuDivider()
+            Text(about).foregroundStyle(Palette.secondaryText).uiTestID("menu.about")
+        }
+    }
+
+    /// What every message's ··· menu ends with: Fork and Delete.
+    @ViewBuilder private var messageItems: some View {
+        Button("Fork from Here", systemImage: "arrow.triangle.branch") {
+            if let id = chat.chatId { Task { await app.fork(id, at: message.id) } }
+        }
+        .disabled(chat.isStreaming || chat.chatId == nil)
+        .uiTestID("menu.fork")
+        MenuDivider()
+        Button("Delete Message…", systemImage: "trash", role: .destructive) { confirmingDelete = true }
+            .disabled(chat.isStreaming || chat.chatId == nil)
+            .uiTestID("menu.deleteMessage")
     }
 
     /// Tokens the model wrote for this reply, and what it read, when the server reported them.
@@ -549,18 +705,13 @@ struct MessageRow: View {
         return (usage["prompt_tokens"]?.int ?? usage["input_tokens"]?.int ?? usage["prompt_eval_count"]?.int, output)
     }
 
-    /// "42 minutes ago · Qwen 3 · 512 tokens · status", one gray line.
+    /// "512 tokens · status", one gray line, when the server reported them. When the reply was sent and the
+    /// model's name are in the ··· menu, not under the reply (his rule, 2026-12-24).
     private var replyDetails: some View {
         HStack(spacing: 0) {
             let parts = detailParts
-            if let date = sentDate {
-                TimelineView(.everyMinute) { context in
-                    Text(Self.relative(date, now: context.date))
-                }
-                .help(date.formatted(date: .abbreviated, time: .shortened))
-            }
             ForEach(Array(parts.enumerated()), id: \.offset) { index, part in
-                if sentDate != nil || index > 0 { Text(" · ") }
+                if index > 0 { Text(" · ") }
                 Text(part.text).lineLimit(1).truncationMode(.tail).help(part.help)
             }
         }
@@ -569,16 +720,22 @@ struct MessageRow: View {
         .lineLimit(1)
     }
 
+    /// "Dec 23, 2026 at 4:02 PM · Qwen 3", for the ··· menu.
+    private var sentDetail: String? {
+        let parts = [sentDate?.formatted(date: .abbreviated, time: .shortened), modelDetail].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// The model that answered (an Arena model names the one it picked).
+    private var modelDetail: String? {
+        if let picked = message.selectedModelId, let model = message.model, picked != model {
+            return "\(app.modelName(model)) picked \(app.modelName(picked))"
+        }
+        return message.model.map { app.modelName($0) }
+    }
+
     private var detailParts: [(text: String, help: String)] {
         var parts: [(String, String)] = []
-        // A column's header names the model already.
-        if inReplyColumn {
-        } else if let picked = message.selectedModelId, let model = message.model, picked != model {
-            // An Arena model: the one it picked answered.
-            parts.append((app.modelName(picked), "\(app.modelName(model)) picked \(picked)"))
-        } else if let model = message.model {
-            parts.append((app.modelName(model), model))
-        }
         if let tokens = tokenCounts {
             let output = tokens.output.formatted()
             parts.append(("\(output) tokens", tokens.input.map { "\($0.formatted()) in, \(output) out" } ?? "\(output) tokens out"))
@@ -587,25 +744,21 @@ struct MessageRow: View {
         return parts
     }
 
-    /// "Just now", "42 minutes ago", "Yesterday"…
-    static func relative(_ date: Date, now: Date) -> String {
-        if now.timeIntervalSince(date) < 60 { return "Just now" }
-        return Date.RelativeFormatStyle(presentation: .named, unitsStyle: .wide, capitalizationContext: .beginningOfSentence).format(date)
-    }
-
     @ViewBuilder private var branchSwitcher: some View {
         let position = branch ?? chat.branchPosition(of: message)
         if position.count > 1 {
             HStack(spacing: 2) {
                 Button { chat.switchBranch(of: message, by: -1) } label: { Image(systemName: "chevron.left") }
-                    .accessibilityLabel("Previous version").tip("Previous version").uiTestID("version.previous")
+                    .accessibilityLabel("Previous version").tip("Show previous version").uiTestID("version.previous")
                     .disabled(position.index <= 1)
                 Text("\(position.index) / \(position.count)").font(look.captionFont).monospacedDigit().uiTestID("version.position")
                 Button { chat.switchBranch(of: message, by: 1) } label: { Image(systemName: "chevron.right") }
-                    .accessibilityLabel("Next version").tip("Next version").uiTestID("version.next")
+                    .accessibilityLabel("Next version").tip("Show next version").uiTestID("version.next")
                     .disabled(position.index >= position.count)
             }
-            .disabled(chat.isStreaming)
+            .opacity(chat.isStreaming ? 0 : 1)
+            .allowsHitTesting(!chat.isStreaming)
+            .accessibilityHidden(chat.isStreaming)
         }
     }
 
@@ -666,7 +819,7 @@ struct MessageRow: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity)
-        .background(look.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(look.tint, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     private var modelActions: [ModelAction] {
@@ -721,10 +874,12 @@ struct MessageRow: View {
         } label: {
             Image(systemName: (up ? "hand.thumbsup" : "hand.thumbsdown") + (on ? ".fill" : ""))
         }
-        .tip(up ? "Good Response" : "Bad Response")
+        .tip(up ? "Rate reply as good" : "Rate reply as bad")
         .accessibilityLabel(up ? "Good Response" : "Bad Response")
         .accessibilityAddTraits(on ? .isSelected : [])
-        .disabled(chat.isStreaming || chat.chatId == nil)
+        // A finished reply can be rated while another runs: the save sends this reply alone, and the server
+        // merges it by id. The one still being written can't, as its saved copy is behind.
+        .disabled(!message.done || chat.chatId == nil)
         .uiTestID(up ? "reply.thumbsUp" : "reply.thumbsDown")
     }
 
@@ -768,7 +923,7 @@ struct MessageRow: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity)
-        .background(look.tint, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(look.tint, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     private func readAloud() {
@@ -811,7 +966,8 @@ private struct HangingBelow<Accessory: View>: ViewModifier {
         // Desktop: the action row sits in the gap under the message, so it never adds to message spacing.
         content.overlay(alignment: Alignment(horizontal: alignment, vertical: .bottom)) {
             accessory
-                .padding(.top, 4)
+                // With the 28-point row this leaves the same 3 points under it, over the next message.
+                .padding(.top, 3)
                 .alignmentGuide(.bottom) { $0[.top] }
         }
         #else
@@ -846,27 +1002,13 @@ struct OutputSegment: Identifiable {
 
     static let stepTypes: Set<String> = ["reasoning", "function_call", "function_call_output", "tool", "open_webui:code_interpreter"]
 
-    /// `next` as the card for a run of edits ending in it, when `previous` (the run so far) edits the same
-    /// document (passages, sections or slides, such as the sections of a document being filled in); it carries the
-    /// run's length in `_edits`.
-    static func mergedDocumentEdit(_ previous: JSONValue, _ next: JSONValue) -> JSONValue? {
-        guard DocumentTool.isCall(previous), DocumentTool.isCall(next),
-              let first = DocumentTool.operation(of: previous["name"]?.string ?? ""), !first.makesWhole,
-              let second = DocumentTool.operation(of: next["name"]?.string ?? ""), !second.makesWhole,
-              let id = DocumentTool.fields(of: next)["id"], id.complete,
-              DocumentTool.fields(of: previous)["id"]?.value == id.value,
-              var object = next.object else { return nil }
-        object["_edits"] = .number(Double((previous["_edits"]?.int ?? 1) + 1))
-        return .object(object)
-    }
-
     static func split(_ output: [JSONValue], fold: Bool = false) -> [OutputSegment] {
         var segments: [OutputSegment] = []
         var groups: [Int: [JSONValue]] = [:]
         var openGroup: Int?
         var groupOfCall: [String: Int] = [:]
-        // Sub-agent and document calls get rows of their own; their outputs are shown in them.
-        let subAgentCalls = Set(output.filter { SubAgent.isCall($0) || DocumentTool.isCall($0) }.compactMap { $0["call_id"]?.string })
+        // Sub-agent calls get rows of their own; their outputs are shown in them.
+        let subAgentCalls = Set(output.filter { SubAgent.isCall($0) }.compactMap { $0["call_id"]?.string })
         for (index, item) in output.enumerated() {
             let type = item["type"]?.string ?? ""
             if type == "function_call_output", let id = item["call_id"]?.string {
@@ -876,7 +1018,7 @@ struct OutputSegment: Identifiable {
                 if let group = groupOfCall[id] { groups[group]?.append(item); continue }
             }
             // Sub-agent calls get their own row, so they stay visible when steps are collapsed.
-            if stepTypes.contains(type) && !SubAgent.isCall(item) && !DocumentTool.isCall(item) {
+            if stepTypes.contains(type) && !SubAgent.isCall(item) {
                 if openGroup == nil {
                     openGroup = segments.count
                     segments.append(OutputSegment(id: index, kind: .steps([])))
@@ -888,10 +1030,6 @@ struct OutputSegment: Identifiable {
             } else if type == "message" && isBlank(item) {
                 // An empty message item (one just started) doesn't break a run of steps.
                 continue
-            } else if let last = segments.last, case .item(_, let previous) = last.kind,
-                      let merged = Self.mergedDocumentEdit(previous, item) {
-                // Edits to one document in a row show as one card, of the last version (the Claude app's way).
-                segments[segments.count - 1] = OutputSegment(id: last.id, kind: .item(index, merged))
             } else {
                 openGroup = nil
                 segments.append(OutputSegment(id: index, kind: .item(index, item)))
@@ -901,6 +1039,25 @@ struct OutputSegment: Identifiable {
             segments[at] = OutputSegment(id: segments[at].id, kind: .steps(items))
         }
         return fold ? folded(segments) : segments
+    }
+
+    /// Every run of steps as one group, where the first run was: a reply shows one line for all of its thinking
+    /// and tool use, and the text it wrote between steps stays in the open under that line, in order.
+    static func gathered(_ segments: [OutputSegment]) -> [OutputSegment] {
+        guard let first = segments.firstIndex(where: \.isSteps) else { return segments }
+        var work: [JSONValue] = []
+        var rest: [OutputSegment] = []
+        for (index, segment) in segments.enumerated() {
+            if case .steps(let items) = segment.kind {
+                work += items
+                if index == first { rest.append(segment) }
+            } else {
+                rest.append(segment)
+            }
+        }
+        // The line is first, over everything the reply wrote, whenever its first step came: it does not move
+        // down the reply when a step follows text.
+        return [OutputSegment(id: segments[first].id, kind: .steps(work))] + rest.filter { !$0.isSteps }
     }
 
     /// Open WebUI's `foldOutputSteps`: everything before the trailing answer text in one group, when the
@@ -936,49 +1093,53 @@ struct ApprovalCard: View {
     let title: String
     let message: String
     let arguments: String?
+    /// A plain word over the arguments when they are a list and not JSON ("Secrets"); they are then drawn uncolored.
+    var argumentsLabel: String? = nil
     var allowForChat: (() -> Void)? = nil
     let decide: (Bool) -> Void
-    @State private var showArguments = true
     @State private var sent = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "hand.raised").foregroundStyle(.tint)
-                Text(title).font(look.uiFont.weight(.semibold))
-            }
-            if !message.isEmpty {
-                Text(message).font(look.labelFont).foregroundStyle(Palette.secondaryText).textSelection(.enabled)
-            }
-            if let arguments {
-                ScrollView {
-                    Text(arguments).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "hand.raised").foregroundStyle(Palette.secondaryText)
+                        Text(title).font(look.titleFont).foregroundStyle(Palette.text)
+                    }
+                    if !message.isEmpty {
+                        Text(message).font(look.captionFont).foregroundStyle(Palette.secondaryText).textSelection(.enabled)
+                    }
                 }
-                .frame(maxHeight: 160)
-                .fixedSize(horizontal: false, vertical: true)
-                .background(look.tint, in: RoundedRectangle(cornerRadius: 8))
+                if let arguments {
+                    // The call's arguments as the same code block replies use: its name, Copy, and the soft card.
+                    ScrollView {
+                        CodeBlock(code: arguments, language: argumentsLabel == nil ? "json" : "text", title: argumentsLabel)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 200)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+                }
             }
-            HStack {
+            .padding(.horizontal, ChatCard.inset).padding(.top, 14).padding(.bottom, 12)
+            Divider()
+            // No keyboard shortcuts: the card stays in the transcript, so Escape or Return
+            // pressed for something else would answer it, and several cards would share them.
+            // Deny sits apart on the left, as Cancel does on a question, so a slip beside it doesn't allow.
+            HStack(spacing: 16) {
+                Button("Deny") { sent = true; decide(false) }.buttonStyle(CardQuietButtonStyle())
                 Spacer()
-                // No keyboard shortcuts: the card stays in the transcript, so Escape or Return
-                // pressed for something else would answer it, and several cards would share them.
-                Button("Deny") { sent = true; decide(false) }
                 if let allowForChat {
-                    Button("Allow for this chat") { sent = true; allowForChat() }
+                    Button("Allow for this chat") { sent = true; allowForChat() }.buttonStyle(CardQuietButtonStyle())
                 }
                 Button(allowForChat == nil ? "Allow" : "Allow once") { sent = true; decide(true) }
-                    .prominentButton()
+                    .buttonStyle(PrimaryPillStyle())
             }
-            .controlSize(.regular)
+            .padding(.horizontal, ChatCard.inset).padding(.vertical, 10)
             .disabled(sent)
         }
-        .padding(14)
-        .frame(maxWidth: 560, alignment: .leading)
-        .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
-        .shadow(color: .black.opacity(0.06), radius: 6, y: 2)
+        .chatCard()
     }
 }
 
@@ -1003,11 +1164,17 @@ struct QuestionCard: View {
         case .elicitation(let request):
             ElicitationCard(request: request, reply: answer).id(question.id)
         case .input(let input):
-            VStack(alignment: .leading, spacing: 10) {
-                Text(question.title).font(look.uiFont.weight(.semibold))
-                if !question.message.isEmpty {
-                    Text(LocalizedStringKey(question.message)).font(look.labelFont).foregroundStyle(Palette.secondaryText)
-                        .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 0) {
+              VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "questionmark.bubble").foregroundStyle(Palette.secondaryText)
+                        Text(question.title).font(look.titleFont).foregroundStyle(Palette.text)
+                    }
+                    if !question.message.isEmpty {
+                        Text(LocalizedStringKey(question.message)).font(look.captionFont).foregroundStyle(Palette.secondaryText)
+                            .textSelection(.enabled)
+                    }
                 }
                 Group {
                     if !input.options.isEmpty {
@@ -1026,17 +1193,18 @@ struct QuestionCard: View {
                 }
                 .onAppear { text = input.value }
                 .onSubmit { answer(.string(text)) }
-                HStack {
-                    Spacer()
-                    // No Escape shortcut: the card stays in the transcript, so Escape pressed for something else would answer it.
-                    Button("Cancel") { answer(.bool(false)) }
-                    Button("Submit") { answer(.string(text)) }.prominentButton()
-                }
+              }
+              .padding(.horizontal, ChatCard.inset).padding(.top, 14).padding(.bottom, 12)
+              Divider()
+              HStack(spacing: 16) {
+                  // No Escape shortcut: the card stays in the transcript, so Escape pressed for something else would answer it.
+                  Button("Cancel") { answer(.bool(false)) }.buttonStyle(CardQuietButtonStyle())
+                  Spacer()
+                  Button("Submit") { answer(.string(text)) }.buttonStyle(PrimaryPillStyle())
+              }
+              .padding(.horizontal, ChatCard.inset).padding(.vertical, 10)
             }
-            .padding(14)
-            .frame(maxWidth: 560, alignment: .leading)
-            .background(Palette.canvas, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
+            .chatCard()
         }
     }
 }
@@ -1047,7 +1215,14 @@ struct RegenerateMenu: View {
     let regenerate: (String?) -> Void
 
     var body: some View {
-        PanelMenu(width: 260) {
+        SystemMenu(width: 260) {
+            Button("Try Again", systemImage: "arrow.clockwise") { regenerate(nil) }
+            Button("Add Details", systemImage: "text.badge.plus") { regenerate("Add Details") }
+            Button("More Concise", systemImage: "text.badge.minus") { regenerate("More Concise") }
+            Divider()
+            // A system menu holds no text field: the change to suggest is typed in a dialog.
+            Button("Suggest a Change…", systemImage: "text.bubble") { suggestion = ""; suggesting = true }
+        } panel: {
             GuidanceField(submit: regenerate)
             MenuDivider()
             Button("Try Again", systemImage: "arrow.clockwise") { regenerate(nil) }.uiTestID("retry.tryAgain")
@@ -1055,8 +1230,21 @@ struct RegenerateMenu: View {
             Button("More Concise", systemImage: "text.badge.minus") { regenerate("More Concise") }.uiTestID("retry.moreConcise")
         } label: { Image(systemName: "arrow.clockwise") }
         .menuStyle(.button).menuIndicator(.hidden)
-        .tip("Regenerate").accessibilityLabel("Regenerate")
+        .tip("Regenerate reply").accessibilityLabel("Regenerate")
+        .alert("Suggest a Change", isPresented: $suggesting) {
+            TextField("What should be different?", text: $suggestion)
+            Button("Regenerate") {
+                let hint = suggestion.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !hint.isEmpty { regenerate(hint) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The new reply takes this as a hint.")
+        }
     }
+
+    @State private var suggesting = false
+    @State private var suggestion = ""
 
     /// "Suggest a change": what's typed goes with the new reply as a hint.
     private struct GuidanceField: View {
@@ -1074,7 +1262,7 @@ struct RegenerateMenu: View {
                     .onSubmit(send)
                 Button(action: send) { Image(systemName: "arrow.up.circle.fill").font(.system(size: 16)) }
                     .buttonStyle(.plain)
-                    .foregroundStyle(text.trimmingCharacters(in: .whitespaces).isEmpty ? AnyShapeStyle(Palette.secondaryText) : AnyShapeStyle(.tint))
+                    .foregroundStyle(text.trimmingCharacters(in: .whitespaces).isEmpty ? AnyShapeStyle(Palette.secondaryText) : AnyShapeStyle(look.accent))
                     .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
                     .accessibilityLabel("Submit suggestion")
                     .uiTestID("retry.submitSuggestion")
@@ -1154,8 +1342,8 @@ struct RatingForm: View {
                     Button { reason = on ? nil : key } label: {
                         Text(title).font(look.captionFont)
                             .padding(.horizontal, 9).padding(.vertical, 4)
-                            .background(on ? Palette.text.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.text.opacity(on ? 0.18 : 0.1)))
+                            .background(on ? Palette.text.opacity(0.1) : .clear, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: Radius.small, style: .continuous).strokeBorder(Palette.text.opacity(on ? 0.18 : 0.1)))
                     }
                     .buttonStyle(HoverButtonStyle())
                     .foregroundStyle(on ? Palette.text : Palette.secondaryText)
@@ -1168,7 +1356,7 @@ struct RatingForm: View {
                 .font(look.uiFont)
                 .lineLimit(1...5)
                 .padding(.horizontal, 10).padding(.vertical, 7)
-                .background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .uiTestID("rating.comment")
             HStack {
                 Spacer()
@@ -1188,8 +1376,8 @@ struct RatingForm: View {
             }
         }
         .padding(14)
-        .background(Palette.text.opacity(0.03), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.hairline))
+        .background(Palette.text.opacity(0.03), in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.hairline))
         .frame(maxWidth: 560, alignment: .leading)
         .onAppear {
             reason = message.ratingReason.flatMap { $0.isEmpty ? nil : $0 }

@@ -27,6 +27,10 @@ final class ComposerState {
     /// the saved chat) takes the focus over, so what's typed right after Send lands in the field.
     var isFocused = false
     var focusLeftAt: Date?
+    /// Set for a new chat on the Mac: its bar takes the focus when it shows.
+    var wantsFocus = false
+    /// When the field last took the focus: of two chats side by side, the later one has the toolbar's controls.
+    var focusedAt: Date?
 
     /// Whether a bar appearing now should take the focus.
     var focusHandedOver: Bool {
@@ -81,7 +85,9 @@ struct ChatBar: View {
     var onVoice: () -> Void
 
     @State private var importing = false
+    #if !os(macOS)
     @State private var valvesTarget: ValvesTarget?
+    #endif
     @State private var recorder = AudioRecorder()
     @State private var transcribing = false
     @State private var slashMenu = SlashCommandMenu()
@@ -92,40 +98,103 @@ struct ChatBar: View {
     @FocusState private var focused: Bool
     #endif
 
+    /// The one box holding the field and its buttons: a new chat's large bar, and every bar off the Mac.
+    private var box: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+            HStack(alignment: .bottom) {
+                if style == .inline {
+                    addMenu
+                }
+                textField(placeholder: style == .inline ? placeholder : "How can I help you today?")
+                    .lineLimit(style == .inline ? 1...6 : 2...6)
+                if style == .inline {
+                    micButton
+                    sendButtons
+                }
+            }
+            if style == .large {
+                HStack {
+                    addMenu
+                    Spacer()
+                    micButton
+                    sendButtons
+                }
+            }
+        }
+        .padding(8)
+        .glassPanel(cornerRadius: Self.cornerRadius)
+        // A visible 1 pt edge, as in the reference app.
+        .overlay { RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous).strokeBorder(Palette.chatBarBorder, lineWidth: 1) }
+        .slashCommandMenu(slashMenu, text: $state.text, mentions: $state.mentions, focus: Binding(get: { focused }, set: { focused = $0 }))
+    }
+
+    #if os(macOS)
+    /// One piece of the bar under a conversation: glass with fully round ends at one line's height.
+    private struct BarPiece: ViewModifier {
+        static let inset: CGFloat = 4
+        static var radius: CGFloat { (ChatBarButtonStyle.size + inset * 2) / 2 }
+        func body(content: Content) -> some View {
+            content
+                .padding(Self.inset)
+                .glassPanel(cornerRadius: Self.radius)
+                .overlay { RoundedRectangle(cornerRadius: Self.radius, style: .continuous).strokeBorder(Palette.chatBarBorder, lineWidth: 1).allowsHitTesting(false) }
+        }
+    }
+    #endif
+
+    /// The bar's corners. On the Mac, half the height of a one-line bar, so the bar under a conversation is the
+    /// system's capsule, and stays round-cornered (not a pill around a block of text) as it grows by lines.
+    static var cornerRadius: CGFloat {
+        #if os(macOS)
+        (ChatBarButtonStyle.size + 16) / 2
+        #else
+        Radius.sheet
+        #endif
+    }
+
     var body: some View {
         // One layout for both styles, with the text field always in the same place: a new chat's large bar
         // turning into the one under the conversation keeps the same field, its focus and what's typed,
         // so a second message typed straight after the first Send isn't lost in the swap.
         VStack(spacing: 4) {
-            VStack(alignment: .leading, spacing: 10) {
-                header
-                HStack(alignment: .bottom) {
-                    if style == .inline {
-                        addMenu
+            #if os(macOS)
+            // As wide as the field under a conversation (between the + and the microphone), else as the box.
+            queueCard
+                .padding(.horizontal, style == .inline ? ChatBarButtonStyle.size + BarPiece.inset * 2 + 8 : 0)
+                .padding(.bottom, 4)
+            #else
+            queueCard.padding(.bottom, 4)
+            #endif
+            #if os(macOS)
+            if style == .inline {
+                // Under a conversation, as the system's own ask bars: a round + button, the field as a capsule,
+                // and the microphone round beside it. Send and Stop sit inside the field's end.
+                HStack(alignment: .bottom, spacing: 8) {
+                    addMenu.modifier(BarPiece())
+                    VStack(alignment: .leading, spacing: 10) {
+                        header
+                        HStack(alignment: .bottom) {
+                            textField(placeholder: placeholder)
+                                .lineLimit(1...6)
+                                .padding(.leading, 6)
+                            sendButtons
+                        }
                     }
-                    textField(placeholder: style == .inline ? placeholder : "How can I help you today?")
-                        .lineLimit(style == .inline ? 1...6 : 2...6)
-                    if style == .inline {
-                        micButton
-                        sendButtons
-                    }
+                    .modifier(BarPiece())
+                    .slashCommandMenu(slashMenu, text: $state.text, mentions: $state.mentions, focus: Binding(get: { focused }, set: { focused = $0 }))
+                    micButton.modifier(BarPiece())
                 }
-                if style == .large {
-                    HStack {
-                        addMenu
-                        Spacer()
-                        micButton
-                        sendButtons
-                    }
-                }
+            } else {
+                box
             }
-            .padding(8)
-            .glassPanel(cornerRadius: 15)
-            // A visible 1 pt edge, as in the reference app.
-            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.chatBarBorder, lineWidth: 1) }
-            .slashCommandMenu(slashMenu, text: $state.text, mentions: $state.mentions, focus: Binding(get: { focused }, set: { focused = $0 }))
+            #else
+            box
+            #endif
 
-            // The row under the box: the chat's machine on the left, the model on the right, as in the reference.
+            #if !os(macOS)
+            // The row under the box: the chat's machine on the left, the model on the right. On the Mac these are in
+            // the window's toolbar (`ChatControls`).
             HStack {
                 if app.machinesAvailable { MachinePicker(chat: chat) }
                 Spacer(minLength: 8)
@@ -133,6 +202,7 @@ struct ChatBar: View {
             }
             .lineLimit(1)
             .padding(.horizontal, 8)
+            #endif
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             if case .success(let urls) = result { urls.forEach(upload) }
@@ -151,6 +221,12 @@ struct ChatBar: View {
             return true
         }
         .onAppear { if state.focusHandedOver { refocus() } }
+        // A new chat's bar takes the focus, whether the bar is new or was showing the chat before this one.
+        .task(id: ObjectIdentifier(state)) {
+            guard state.wantsFocus else { return }
+            state.wantsFocus = false
+            refocus()
+        }
         .onDisappear {
             if state.isFocused { state.focusLeftAt = Date() }
             state.isFocused = false
@@ -158,21 +234,22 @@ struct ChatBar: View {
             // belongs to the chat, not to this view), and the microphone and audio session are let go.
             if recorder.isRecording { Task { await toggleDictation() } }
         }
-        .onChange(of: focused) { _, now in state.isFocused = now }
+        .onChange(of: focused) { _, now in
+            state.isFocused = now
+            if now { state.focusedAt = Date(); app.noteFocus(chat) }
+        }
         .onChange(of: state.editing) { _, editing in if editing != nil { focused = true } }
         .onChange(of: state.quote) { _, quote in if quote != nil { focused = true } }
     }
 
     // MARK: Pieces
 
-    /// Queued messages, the message being edited and attachments, above the text.
+    /// The message being edited and attachments, above the text. (Queued messages are in `queueCard`, over the bar.)
     @ViewBuilder var header: some View {
-        if chat.isStreaming, chat.pendingQuestion == nil, TodoItem.hasActive(chat.todos) { TodoListView(todos: chat.todos) }
-        if !chat.queued.isEmpty { queueList }
         if let editing = state.editing {
             HStack {
                 Label("Editing your message", systemImage: "square.and.pencil")
-                    .font(.caption)
+                    .textRole(.small)
                     .foregroundStyle(Palette.secondaryStyle)
                 Spacer()
                 Button("Cancel") {
@@ -180,7 +257,7 @@ struct ChatBar: View {
                     state.text = ""
                     state.mentions = []
                 }
-                .font(.caption)
+                .textRole(.small)
                 .buttonStyle(HoverButtonStyle())
                 .uiTestID("chat.editCancel")
                 // Changes the question in place, with no new reply (Send asks again as a new version).
@@ -191,7 +268,7 @@ struct ChatBar: View {
                     state.mentions = []
                     Task { await chat.saveQuestion(editing, newText: text) }
                 }
-                .font(.caption)
+                .textRole(.small)
                 .buttonStyle(HoverButtonStyle())
                 .disabled(!state.hasContent)
                 .uiTestID("chat.editSave")
@@ -211,34 +288,34 @@ struct ChatBar: View {
                 .foregroundStyle(Palette.secondaryStyle)
                 .padding(.top, 2)
             Text(quote)
-                .font(.callout)
+                .textRole(.small)
                 .foregroundStyle(Palette.secondaryStyle)
                 .lineLimit(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
             Button("Remove Quote", systemImage: "xmark") { state.quote = nil }
                 .labelStyle(.iconOnly)
-                .font(.caption.weight(.semibold))
+                .textRole(.title)
                 .foregroundStyle(Palette.secondaryStyle)
                 .buttonStyle(HoverButtonStyle())
-                .help("Remove Quote")
+                .help("Remove quote")
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
-        .background(Palette.hover, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Palette.hover, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
     }
 
     func textField(placeholder: String) -> some View {
         #if os(iOS)
         // Return sends without the field ever ending editing, so the keyboard stays up and what's typed
         // right after Send lands in the field (see `ComposerTextView`).
-        ComposerTextView(text: $state.text, isFocused: $focused, fontSize: look.bodySize,
+        ComposerTextView(text: $state.text, isFocused: $focused, fontSize: look.fieldSize, family: look.uiFamily, weight: look.uiWeight,
                          lines: style == .inline ? 1...6 : 2...6,
                          onReturn: { returnPressed(hasMarkedText: $0) },
                          onKey: { slashMenu.handle($0, text: $state.text, mentions: $state.mentions, app: app) })
             .overlay(alignment: .topLeading) {
                 if state.text.isEmpty {
                     Text(placeholder)
-                        .font(.system(size: look.bodySize))
+                        .font(look.plainFont)
                         .foregroundStyle(ThemeStore.shared.theme.map { $0.secondaryText.opacity(0.8) } ?? Color(uiColor: .placeholderText))
                         .lineLimit(1)
                         .allowsHitTesting(false)
@@ -253,8 +330,7 @@ struct ChatBar: View {
         TextField(placeholder, text: $state.text, axis: .vertical)
             .uiTestID("chat.field")
             .textFieldStyle(.plain)
-            // A standard system font: its line height is measured right, so one line isn't clipped.
-            .font(.system(size: look.bodySize))
+            .font(look.plainFont)
             .foregroundStyle(Palette.primaryStyle)
             .padding(.horizontal, 7)
             .frame(maxWidth: .infinity, minHeight: ChatBarButtonStyle.size, alignment: .leading)
@@ -295,31 +371,67 @@ struct ChatBar: View {
             if app.toolPermissionsEnabled { ApprovalModePicker() }
             ModelPicker(selection: $state.model, also: $state.also)
             EffortPicker(model: $state.model)
-            contextRing
+            ChatContextRing(chat: chat, state: state)
         }
     }
 
-    /// The latest reply's usage against the model's window; a token-usage filter's status line fills in
-    /// what the server leaves out. When neither reports, it estimates: what Open WebUI added to the latest
-    /// prompt (tools, system, search results) plus the conversation's text and tool results at ~4 characters a token.
-    /// Hidden until the chat has a reply, so a new chat shows no empty ring.
-    @ViewBuilder var contextRing: some View {
-        let path = chat.path
-        let reply = path.last { !$0.isUser && ($0.contextTokens != nil || $0.contextFromStatus != nil) }
-        let status = reply?.contextFromStatus
-        let window = app.contextWindows[state.model] ?? app.models.first(where: { $0.id == state.model })?.contextWindow ?? status?.window
-        if let used = status?.used ?? reply?.contextTokens {
-            ContextRing(used: used, window: window)
-        } else if path.contains(where: { !$0.isUser }) {
-            let added = path.last { $0.contextBreakdown != nil }?.addedContextTokens ?? 0
-            ContextRing(used: max(1, added + path.reduce(0) { $0 + $1.promptCharacters } / 4) + state.text.count / 4,
-                        window: window, estimated: true)
-        }
-    }
-
-    /// Everything the chat can add or switch on, in one menu as in Open WebUI's +: files and knowledge, then
-    /// Tools and Skills, then the switches (image generation, web search, code interpreter, 1Password).
+    /// The + menu. On the Mac it holds what is added to a message (files and knowledge); the chat's tools and
+    /// switches are in its settings. Elsewhere, with no chat settings, it holds those too, as Open WebUI's + does.
     var addMenu: some View {
+        #if os(macOS)
+        nativeAddMenu
+        #else
+        panelAddMenu
+        #endif
+    }
+
+    #if os(macOS)
+    /// The + on the Mac: a system menu of files and knowledge, or, with no knowledge to offer, a plain button
+    /// that opens the file picker. Tools are in the chat's settings.
+    @ViewBuilder private var nativeAddMenu: some View {
+        if app.knowledge.isEmpty {
+            // Nothing else to choose: the + opens the file picker itself, with no menu of one item.
+            Button { importing = true } label: {
+                Image(systemName: "plus")
+                    .iconStyle()
+            }
+            .buttonStyle(ChatBarButtonStyle())
+            .fixedSize()
+            .help("Upload or add files")
+            .accessibilityLabel("Upload or add files")
+            .uiTestID("chat.add")
+            .task { await app.loadSkillsIfStale() }
+        } else {
+            Menu {
+                // Each item with its icon. The chat's switches (image generation, web search, code interpreter,
+                // 1Password), its tools and filters and tool permissions are in the chat's settings, behind the gear
+                // in its toolbar (ChatSettingsForm). Skills aren't picked here: the model loads the ones it needs,
+                // and $ in the field names one.
+                Group {
+                    Button("Upload or Add Files…", systemImage: "paperclip") { importing = true }
+                    Menu("Use Knowledge", systemImage: "book") {
+                        ForEach(app.knowledge) { base in
+                            Button(base.name, systemImage: "book.closed") { attach(base) }
+                        }
+                    }
+                }
+                .labelStyle(.titleAndIcon)
+            } label: {
+                Image(systemName: "plus")
+                    .iconStyle()
+            }
+            .task { await app.loadSkillsIfStale() }
+            .menuStyle(.button)
+            .buttonStyle(ChatBarButtonStyle())
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Add files and knowledge")
+            .accessibilityLabel("Add files and knowledge")
+            .uiTestID("chat.add")
+        }
+    }
+    #else
+    private var panelAddMenu: some View {
         PanelMenu(edge: .above, width: 330, debugName: "add") {
             Button { importing = true } label: {
                 Label {
@@ -332,12 +444,10 @@ struct ChatBar: View {
                     Image(systemName: "paperclip")
                 }
             }
-            // Fresh skills each time the menu opens (at most once a minute).
-            .onAppear { Task { await app.loadSkillsIfStale() } }
             if !app.knowledge.isEmpty {
                 PanelSubmenu("Use Knowledge", systemImage: "book") {
                     ForEach(app.knowledge) { base in
-                        Button(base.name) { attach(base) }
+                        Button(base.name, systemImage: "book.closed") { attach(base) }
                     }
                 }
             }
@@ -347,39 +457,13 @@ struct ChatBar: View {
                          testID: "add.tools") {
                 toolRows
             }
-            // Always shown, so there's a way to Workspace › Skills even before there are any.
-            let on = chat.skillIds.intersection(app.skills.map(\.id)).count
-            PanelSubmenu("Skills", systemImage: "wand.and.stars", detail: on > 0 ? "\(on) on" : nil) {
-                ForEach(app.skills) { skill in
-                    Button { chat.setSkill(skill.id, on: !chat.skillIds.contains(skill.id)) } label: {
-                        HStack {
-                            Text(skill.name)
-                            Spacer(minLength: 16)
-                            if chat.skillIds.contains(skill.id) {
-                                Image(systemName: "checkmark").font(.system(size: 13, weight: .medium)).foregroundStyle(.tint)
-                            }
-                        }
-                    }
-                    .buttonStyle(PanelRowButtonStyle(keepsOpen: true))
-                    .help(skill.description)
-                    .accessibilityAddTraits(chat.skillIds.contains(skill.id) ? .isSelected : [])
-                }
-                if app.skills.isEmpty {
-                    Text(app.skillsReady ? "No skills yet" : "Loading…")
-                        .foregroundStyle(Palette.secondaryText)
-                        .padding(.horizontal, 10).padding(.vertical, 7)
-                        .frame(minHeight: 32)
-                }
-                MenuDivider()
-                Button("Manage Skills…", systemImage: "slider.horizontal.3") { app.openWorkspace(.skills) }
-            }
             MenuDivider()
             switchRows
         } label: {
             Image(systemName: "plus")
                 .iconStyle()
         }
-        // Asked for before the menu opens, so the Skills and Tools submenus have them.
+        // Skills, so a mention in a message shows the skill's name; tools, for the Tools submenu.
         .task { await app.loadSkillsIfStale() }
         .task { if app.tools.isEmpty && app.machines.isEmpty { await app.reloadTools() } }
         .sheet(item: $valvesTarget) { ValvesSheet(target: $0) }
@@ -391,98 +475,114 @@ struct ChatBar: View {
         .accessibilityLabel("Add files, tools and more")
         .uiTestID("chat.add")
     }
+    #endif
 
-    /// Dictation and voice side by side: the mic dictates, the chevron beside it opens the voice menu (Voice Mode).
-    /// While dictation records or transcribes, the mic only stops it.
-    var micButton: some View {
-        HStack(spacing: 0) {
+    /// One microphone, no chevron: a click opens a menu with Dictate and Voice Mode. While dictation records or
+    /// transcribes it is a plain button that stops it.
+    @ViewBuilder var micButton: some View {
+        if recorder.isRecording || transcribing {
             Button(action: { Task { await toggleDictation() } }) {
                 if transcribing {
                     ProgressView().controlSize(.small)
-                } else if recorder.isRecording {
+                } else {
                     Image(systemName: "stop.circle.fill")
                         .iconStyle()
                         .foregroundStyle(.red)
                         .symbolEffect(.pulse)
-                } else {
-                    Image(systemName: "microphone").iconStyle()
                 }
             }
             .buttonStyle(ChatBarButtonStyle())
-            .help(recorder.isRecording ? "Stop dictation" : "Dictate")
-            .accessibilityLabel(recorder.isRecording ? "Stop dictation" : "Dictate")
+            .help("Stop dictation")
+            .accessibilityLabel("Stop dictation")
             .uiTestID("chat.mic")
-            // The voice menu: Voice Mode, in Linda's menu style.
-            PanelMenu(edge: .above, debugName: "voice") {
+        } else {
+            SystemMenu(edge: .above, debugName: "voice") {
+                Button("Dictate", systemImage: "microphone") { Task { await toggleDictation() } }
+                Button("Voice Mode", systemImage: "waveform", action: onVoice)
+            } panel: {
+                Button("Dictate", systemImage: "microphone") { Task { await toggleDictation() } }
+                    .uiTestID("chat.mic.dictate")
                 Button("Voice Mode", systemImage: "waveform", action: onVoice)
                     .uiTestID("chat.voiceMode.open")
             } label: {
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
+                Image(systemName: "microphone").iconStyle()
             }
-            .buttonStyle(ChatBarButtonStyle(size: 18))
-            .frame(height: ChatBarButtonStyle.size)
-            .disabled(recorder.isRecording || transcribing)
-            .help("Voice")
-            .accessibilityLabel("Voice options")
-            .uiTestID("chat.voiceMode")
+            .buttonStyle(ChatBarButtonStyle())
+            .help("Dictate or start voice mode")
+            .accessibilityLabel("Voice")
+            .uiTestID("chat.mic")
         }
     }
 
-    /// Messages waiting for the reply to finish, oldest first.
-    private var queueList: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(queueCaption)
-                    .font(.caption).foregroundStyle(Palette.secondaryText)
-                Spacer()
-                if chat.queueHeld && !chat.isStreaming {
-                    Button("Send Now") { Task { await chat.sendNextQueued() } }.uiTestID("chat.sendNow")
-                        .font(.caption).buttonStyle(HoverButtonStyle())
+    /// Messages waiting for the reply to finish, oldest first, in a card of their own above the bar: the bar
+    /// keeps its one-line shape, and the card's text starts where the field's text starts. Each message can
+    /// only be sent now or cancelled.
+    @ViewBuilder private var queueCard: some View {
+        if !chat.queued.isEmpty {
+            VStack(alignment: .leading, spacing: 0) {
+                HStack {
+                    Text(queueCaption)
+                        .textRole(.small).foregroundStyle(Palette.secondaryText)
+                    Spacer()
+                    if chat.queueHeld && !chat.isStreaming {
+                        Button("Send Now") { Task { await chat.sendNextQueued() } }.uiTestID("chat.sendNow")
+                            .textRole(.small).buttonStyle(HoverButtonStyle())
+                    }
                 }
-            }
-            ForEach(chat.queued) { item in
-                HStack(spacing: 8) {
-                    Group {
-                        if item.state == .sending {
-                            ProgressView().controlSize(.mini)
-                        } else {
-                            Image(systemName: item.state == .server ? "arrow.down.to.line" : "clock")
+                .padding(.bottom, 2)
+                ForEach(chat.queued) { item in
+                    if item.id != chat.queued.first?.id {
+                        Rectangle().fill(Palette.hairline).frame(height: 1)
+                    }
+                    HStack(spacing: 8) {
+                        Text(SkillMentions.readable(item.text, skills: app.skills)).font(look.labelFont).foregroundStyle(Palette.text).lineLimit(2)
+                        if !item.attachments.isEmpty {
+                            Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
                         }
+                        Spacer(minLength: 4)
+                        if item.state == .sending {
+                            ProgressView().controlSize(.mini).frame(width: Self.queueButton, height: Self.queueButton)
+                        } else {
+                            Button { Task { await chat.sendQueuedNow(item.id) } } label: {
+                                Image(systemName: "arrow.up").font(.system(size: Self.queueIcon, weight: .medium))
+                                    .frame(width: Self.queueButton, height: Self.queueButton)
+                            }
+                            .buttonStyle(HoverButtonStyle(inset: 0))
+                            .tip(chat.isStreaming ? "Stop reply and send this now" : "Send now")
+                            .accessibilityLabel("Send now")
+                            .uiTestID("chat.queued.sendNow")
+                        }
+                        Button { Task { await chat.removeQueued(item) } } label: {
+                            Image(systemName: "xmark").font(.system(size: Self.queueIcon, weight: .medium))
+                                .frame(width: Self.queueButton, height: Self.queueButton)
+                        }
+                        .buttonStyle(HoverButtonStyle(inset: 0))
+                        .tip("Cancel")
+                        .accessibilityLabel("Cancel")
+                        .uiTestID("chat.queued.remove")
                     }
-                    .font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
-                    .frame(width: 14)
-                    .tip(item.state == .server ? "The reply reads it at its next step" : "Sends when the reply finishes")
-                    Text(SkillMentions.readable(item.text, skills: app.skills)).font(look.labelFont).foregroundStyle(Palette.text).lineLimit(2)
-                    if !item.attachments.isEmpty {
-                        Image(systemName: "paperclip").font(.system(size: 11)).foregroundStyle(Palette.secondaryText)
-                    }
-                    Spacer(minLength: 4)
-                    Button { Task { await chat.sendQueuedNow(item.id) } } label: {
-                        Image(systemName: "arrow.forward").font(.system(size: 11, weight: .medium))
-                    }
-                    .buttonStyle(HoverButtonStyle())
-                    .disabled(item.state == .sending)
-                    .tip(chat.isStreaming ? "Send now: stops the reply and sends this" : "Send now")
-                    .accessibilityLabel("Send now")
-                    .uiTestID("chat.queued.sendNow")
-                    Button {
-                        // Back into the composer to change it; it leaves the queue (and the server's).
-                        Task { await chat.removeQueued(item) }
-                        state.load(item.text, skills: app.skills)
-                        state.attachments = item.attachments
-                        focused = true
-                    } label: { Image(systemName: "square.and.pencil").font(.system(size: 12)) }
-                        .buttonStyle(HoverButtonStyle()).tip("Edit").uiTestID("chat.queued.edit")
-                    Button { Task { await chat.removeQueued(item) } } label: { Image(systemName: "xmark").font(.system(size: 11)) }
-                        .buttonStyle(HoverButtonStyle()).tip("Remove from queue").uiTestID("chat.queued.remove")
+                    .foregroundStyle(Palette.text)
+                    .uiTestContainer("chat.queued")
+                    .padding(.vertical, 6)
                 }
-                .uiTestContainer("chat.queued")
-                .padding(.horizontal, 10).padding(.vertical, 7)
-                .background(Palette.text.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
+            .padding(.top, 9).padding(.bottom, 2)
+            .padding(.leading, Self.queueInset).padding(.trailing, 6)
+            .glassPanel(cornerRadius: Radius.card)
+            .overlay { RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.chatBarBorder, lineWidth: 1).allowsHitTesting(false) }
         }
     }
+
+    #if os(macOS)
+    /// Where the field's text starts, from the field's edge.
+    private static let queueInset: CGFloat = 16
+    private static let queueButton: CGFloat = 24
+    private static let queueIcon: CGFloat = 11
+    #else
+    private static let queueInset: CGFloat = 14
+    private static let queueButton: CGFloat = 32
+    private static let queueIcon: CGFloat = 13
+    #endif
 
     /// What the queue's heading says: where its messages wait.
     private var queueCaption: String {
@@ -500,19 +600,19 @@ struct ChatBar: View {
                     .iconStyle()
             }
             .buttonStyle(ChatBarButtonStyle())
-            .help("Stop")
+            .help("Stop reply")
             .accessibilityLabel("Stop")
             .uiTestID("chat.stop")
         }
 
         if (!state.text.isEmpty || !state.mentions.isEmpty) && !(chat.isStreaming && state.editing != nil) {
             Button(action: send) {
-                Image(systemName: "arrow.turn.down.left")
+                Image(systemName: "arrow.up")
                     .iconStyle()
             }
-            .buttonStyle(ChatBarButtonStyle())
+            .buttonStyle(SendButtonStyle())
             .disabled(!canSend)
-            .help(chat.isStreaming ? "Queue: sends when the reply finishes" : "Send")
+            .help(chat.isStreaming ? "Send when reply finishes" : "Send message")
             .accessibilityLabel(chat.isStreaming ? "Queue" : "Send")
             .uiTestID("chat.send")
         }
@@ -525,11 +625,11 @@ struct ChatBar: View {
                     HStack(spacing: 6) {
                         Image(systemName: attachment.kind == .collection ? "book" : "doc")
                         VStack(alignment: .leading, spacing: 0) {
-                            Text(attachment.name).lineLimit(1).font(.callout)
+                            Text(attachment.name).lineLimit(1).textRole(.small)
                             switch attachment.status {
-                            case .uploading: Text("Uploading…").font(.caption2).foregroundStyle(Palette.secondaryStyle)
-                            case .processing: Text("Processing…").font(.caption2).foregroundStyle(Palette.secondaryStyle)
-                            case .failed(let message): Text(message).font(.caption2).foregroundStyle(.red).lineLimit(1)
+                            case .uploading: Text("Uploading…").textRole(.small).foregroundStyle(Palette.secondaryStyle)
+                            case .processing: Text("Processing…").textRole(.small).foregroundStyle(Palette.secondaryStyle)
+                            case .failed(let message): Text(message).textRole(.small).foregroundStyle(.red).lineLimit(1)
                             case .ready: EmptyView()
                             }
                         }
@@ -539,11 +639,11 @@ struct ChatBar: View {
                             .buttonStyle(HoverButtonStyle(inset: 2))
                             .foregroundStyle(Palette.secondaryStyle)
                             .accessibilityLabel("Remove \(attachment.name)")
-                            .tip("Remove")
+                            .tip("Remove attachment")
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Palette.softFill, in: RoundedRectangle(cornerRadius: 10))
+                    .background(Palette.softFill, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                 }
             }
         }
@@ -558,6 +658,7 @@ struct ChatBar: View {
             && !state.attachments.contains { $0.status != .ready }
     }
 
+    #if !os(macOS)
     private var activeToolCount: Int {
         (state.codeInterpreter ? 1 : 0) + (chat.webSearchActive ? 1 : 0) + (imagesUsable && chat.imageGeneration ? 1 : 0) + (chat.onePassword ? 1 : 0) + chat.activeToolIds(models: [state.model] + state.also).count + chat.activeFilterIds(models: [state.model] + state.also).count
     }
@@ -625,12 +726,12 @@ struct ChatBar: View {
 
             PanelDivider()
             PanelSectionLabel("Plugins")
-            if app.tools.isEmpty {
+            if app.chatTools.isEmpty {
                 Text("No tools installed on the server")
                     .font(look.captionFont).foregroundStyle(Palette.secondaryText)
                     .padding(.horizontal, 10).padding(.vertical, 6)
             }
-            ForEach(app.tools) { tool in
+            ForEach(app.chatTools) { tool in
                 PanelToggleRow(title: tool.name, detail: Self.usefulDetail(tool.description),
                                isOn: Binding(get: { chat.activeToolIds(models: [state.model] + state.also).contains(tool.id) },
                                              set: { chat.setTool(tool.id, on: $0) }),
@@ -649,7 +750,7 @@ struct ChatBar: View {
     private func pluginIcon(_ id: String, fallback: String, url: URL? = nil) -> some View {
         RemoteIcon(url: url ?? CommunityIconCache.url(for: id), fallback: fallback)
             .frame(width: 20, height: 20)
-            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
     }
 
     /// A description worth showing: real words, not placeholders like ">".
@@ -657,6 +758,8 @@ struct ChatBar: View {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.count > 3 && trimmed.contains(where: \.isLetter) ? trimmed : nil
     }
+
+    #endif
 
     /// Puts the focus back in the text field after Send, as the web app's composer keeps it (on iPhone and
     /// iPad the field never lets it go on Return; this covers Send tapped while the field had the focus).

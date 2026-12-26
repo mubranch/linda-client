@@ -25,7 +25,6 @@ struct MarkdownFileView: View {
         }
         .onAppear {
             let copy = appLook.transient()
-            copy.sizedHeadings = true
             look = copy
         }
     }

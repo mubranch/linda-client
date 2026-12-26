@@ -17,5 +17,15 @@
 		<string>/usr/local/bin/</string>
 		<string>/usr/local/Caskroom/</string>
 	</array>
+	<!-- Lets the Cua Driver helper Linda starts (Settings › Desktop) reach the CuaDriver app's service. -->
+	<key>com.apple.security.temporary-exception.files.home-relative-path.read-write</key>
+	<array>
+		<string>/Library/Caches/cua-driver/</string>
+	</array>
+	<!-- A file exception doesn't cover connecting to a socket: this lets the helper connect to CuaDriver's, and nothing else. -->
+	<key>com.apple.security.temporary-exception.sbpl</key>
+	<array>
+		<string>(allow network-outbound (regex #"^/Users/[^/]+/Library/Caches/cua-driver/cua-driver\.sock$"))</string>
+	</array>
 </dict>
 </plist>

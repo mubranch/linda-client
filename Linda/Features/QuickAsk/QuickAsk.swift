@@ -72,11 +72,25 @@ final class QuickAsk {
         self.app = app
         setMenuBarItem(UserDefaults.standard.object(forKey: "menubar.enabled") as? Bool ?? true)
         guard hotKey == nil else { return }
-        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            Task { @MainActor in QuickAsk.shared.bar == nil ? QuickAsk.shared.open() : QuickAsk.shared.close() }
+        var specs = [EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
+                     EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased))]
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            // The app's hot keys all arrive here: this one, and the steer bar's (Stop, Steer, and the key held to
+            // talk, which is why releases are listened for too) while the model uses this Mac.
+            var pressed = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
+                              MemoryLayout<EventHotKeyID>.size, nil, &pressed)
+            let which = pressed.id
+            let down = GetEventKind(event) == UInt32(kEventHotKeyPressed)
+            Task { @MainActor in
+                if DesktopStopBar.HotKey(rawValue: which) != nil {
+                    DesktopStopBar.hotKey?(which, down)
+                } else if down {
+                    QuickAsk.shared.bar == nil ? QuickAsk.shared.open() : QuickAsk.shared.close()
+                }
+            }
             return noErr
-        }, 1, &spec, nil, nil)
+        }, 2, &specs, nil, nil)
         let id = EventHotKeyID(signature: OSType(0x434C4441), id: 1)  // "CLDA"
         RegisterEventHotKey(UInt32(kVK_Space), UInt32(controlKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKey)
     }
@@ -101,9 +115,9 @@ final class QuickAsk {
         let root = AskBar(state: state, close: { [weak self] in self?.close() },
                           retake: { [weak self] in self?.showOverlays() },
                           send: { [weak self] in self?.send() })
+            .controlTint()
             .environment(app)
             .environment(app.look)
-            .tint(app.look.accent)
             .preferredColorScheme(app.effectiveColorScheme)
         let hosting = NSHostingView(rootView: root)
         hosting.sizingOptions = [.intrinsicContentSize]
@@ -429,12 +443,12 @@ private struct AskBar: View {
                         Image(systemName: "plus").iconStyle()
                     }
                     .buttonStyle(ChatBarButtonStyle())
-                    .tip("Take a screenshot")
+                    .tip("Take screenshot")
                     .accessibilityLabel("Take a screenshot")
                     imageChip
                     TextField("What can I help you with today?", text: $state.text, axis: .vertical)
                         .textFieldStyle(.plain)
-                        .font(.system(size: look.bodySize))
+                        .font(look.plainFont)
                         .lineLimit(6)
                         .padding(.horizontal, 7)
                         .frame(maxWidth: .infinity, minHeight: ChatBarButtonStyle.size, alignment: .leading)
@@ -449,9 +463,9 @@ private struct AskBar: View {
                     micButton
                     if !state.text.isEmpty || !state.mentions.isEmpty {
                         Button(action: send) {
-                            Image(systemName: "arrow.turn.down.left").iconStyle()
+                            Image(systemName: "arrow.up").iconStyle()
                         }
-                        .buttonStyle(ChatBarButtonStyle())
+                        .buttonStyle(SendButtonStyle())
                         .disabled(!canSend)
                         .tip("Send", shortcut: "↩")
                         .accessibilityLabel("Send")
@@ -460,8 +474,8 @@ private struct AskBar: View {
             }
             .padding(8)
             .frame(width: 760)
-            .glassPanel(cornerRadius: 15)
-            .overlay { RoundedRectangle(cornerRadius: 15).strokeBorder(Palette.chatBarBorder, lineWidth: 1) }
+            .glassPanel(cornerRadius: Radius.card)
+            .overlay { RoundedRectangle(cornerRadius: Radius.card, style: .continuous).strokeBorder(Palette.chatBarBorder, lineWidth: 1) }
             .shadow(color: .black.opacity(0.18), radius: 18, y: 8)
             .slashCommandMenu(slashMenu, text: $state.text, mentions: $state.mentions,
                               focus: Binding(get: { focused }, set: { focused = $0 }), showsList: false)
@@ -494,8 +508,8 @@ private struct AskBar: View {
             HStack(spacing: 6) {
                 Image(nsImage: picture).resizable().scaledToFill()
                     .frame(width: 22, height: 22)
-                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                Text("Image").font(.system(size: 13))
+                    .clipShape(RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
+                Text("Image").textRole(.small)
                 Button {
                     try? FileManager.default.removeItem(at: url)
                     state.image = nil
@@ -510,7 +524,7 @@ private struct AskBar: View {
                 .accessibilityLabel("Remove screenshot")
             }
             .padding(.leading, 4).padding(.trailing, 8).padding(.vertical, 4)
-            .background(Palette.text.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .background(Palette.text.opacity(0.06), in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
             .frame(height: ChatBarButtonStyle.size)
             .onHover { hoverImage = $0 }
         }

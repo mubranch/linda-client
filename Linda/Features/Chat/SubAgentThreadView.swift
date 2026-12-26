@@ -5,6 +5,7 @@ import SwiftUI
 struct SubAgentThreadView: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
+    @Environment(\.inTitleBar) private var inTitleBar
     let thread: SubAgentThread
     let chat: ChatController
     /// Back to the list of sub-agents; nil for a chat opened beside the current one (split view).
@@ -23,14 +24,18 @@ struct SubAgentThreadView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-                .background(Palette.canvas)
-                .zIndex(1)
+            // In the window's side pane there is no strip of its own over the chat: the pane's buttons float in
+            // the title bar, as the main chat's do, with Back among them (he asked for the strip to go).
+            if !inTitleBar {
+                header
+                    .background(Palette.canvas)
+                    .zIndex(1)
+            }
             // The main chat's own transcript and column, so the thread reads like any chat.
             ChatTranscript(chat: chat, composer: composer, speech: speech, scrollToEndToken: chat.path.count) {
                 VStack(spacing: 6) {
                     if let error = chat.lastError {
-                        Text(error).font(.caption).foregroundStyle(.red)
+                        Text(error).textRole(.small).foregroundStyle(.red)
                     }
                     InlineChatBar(state: composer, chat: chat, placeholder: back == nil ? "Reply" : "Reply in thread",
                           onVoice: { showingVoice = true })
@@ -73,7 +78,7 @@ struct SubAgentThreadView: View {
             if let back {
                 Button(action: back) { Image(systemName: "chevron.left") }
                     .buttonStyle(IconButtonStyle())
-                    .tip("All sub-agents")
+                    .tip("Go back to all sub-agents")
                     .accessibilityLabel("Back to all sub-agents")
                     .keyboardShortcut("[", modifiers: .command)
                 SubAgentStatusIcon(status: thread.status)
@@ -87,7 +92,7 @@ struct SubAgentThreadView: View {
             Spacer(minLength: 8)
             Menu {
                 if !thread.id.isEmpty {
-                    Button("Open as Chat", systemImage: "scope") { app.selection = .chat(thread.id) }
+                    Button("Open as Chat", systemImage: "arrow.up.left.and.arrow.down.right") { app.selection = .chat(thread.id) }
                         .uiTestID("panel.openAsChat")
                 }
                 Button("Reload", systemImage: "arrow.clockwise") { Task { await chat.load() } }
@@ -100,7 +105,7 @@ struct SubAgentThreadView: View {
             .menuIndicator(.hidden)
             .buttonStyle(IconButtonStyle())
             .fixedSize()
-            .tip("More")
+            .tip("Show more actions")
             .accessibilityLabel("More")
         }
         .padding(.horizontal, 10)

@@ -56,35 +56,32 @@ struct UserSettingsTests {
 
     @Test func payloadIsTheChangedKeysWithRemovedOnesAsNull() {
         let ui: [String: JSONValue] = ["autoTags": false, "system": "Be brief", "params": ["temperature": .number(0.2)],
-                                       ThemeLibrary.key: ["slides": []]]
+                                       "other": ["a": []]]
         let body = UserSettings.payload(ui: ui, changed: ["webSearch", "system", "autoTags"])
         #expect(body["autoTags"]?.bool == false)
         #expect(body["system"]?.string == "Be brief")
         #expect(body["webSearch"]?.isNull == true)
         #expect(body.count == 3)
-        #expect(body["params"] == nil && body[ThemeLibrary.key] == nil)
+        #expect(body["params"] == nil && body["other"] == nil)
         #expect(UserSettings.payload(ui: ui, changed: []).isEmpty)
     }
 
-    /// Open WebUI 0.14.1 merges `ui` key by key, so a save sends only what Linda changed: the themes the model's
-    /// save_theme wrote on the server meanwhile are never sent back in their old state.
-    @Test func aSettingsSaveNeverSendsThemesItDidntChange() {
+    /// Open WebUI 0.14.1 merges `ui` key by key, so a save sends only what Linda changed: what another device
+    /// wrote on the server meanwhile is never sent back in its old state.
+    @Test func aSettingsSaveSendsOnlyWhatChanged() {
         let s = UserSettings()
         s.autoTags = false
         s.playbackRate = 1.5
         #expect(s.unsavedKeys == ["autoTags", "audio"])
-        #expect(!s.unsavedKeys.contains(ThemeLibrary.key))
-        s.updateThemes { $0.setDefaultDocTheme("report") }
-        #expect(s.unsavedKeys.contains(ThemeLibrary.key))
     }
 
     @Test func theServersAnswerIsTakenForKeysNotBeingChanged() {
         let local: [String: JSONValue] = ["system": "mine", "autoTags": false]
-        let server: [String: JSONValue] = ["system": "theirs", "autoTags": true, ThemeLibrary.key: ["docs": []]]
+        let server: [String: JSONValue] = ["system": "theirs", "autoTags": true, "other": ["a": []]]
         let merged = UserSettings.merged(local: local, server: server, keeping: ["system"])
         #expect(merged["system"]?.string == "mine")
         #expect(merged["autoTags"]?.bool == true)
-        #expect(merged[ThemeLibrary.key] != nil)
+        #expect(merged["other"] != nil)
         #expect(UserSettings.merged(local: [:], server: server, keeping: ["system"])["system"] == nil)
         // A server that replaced `ui` with what was sent lacks the keys that weren't.
         #expect(UserSettings.replacedWhole(local: local, server: ["system": "mine"], sent: ["system"]))
@@ -110,21 +107,21 @@ struct UserSettingsTests {
     }
 
     /// A save against a stub of Open WebUI 0.14.1: only the changed key goes, and the server's merged answer
-    /// (with a document theme the model saved meanwhile) is taken.
+    /// (with a key another device saved meanwhile) is taken.
     @Test func aSaveSendsOnlyTheChangeAndTakesTheMergedAnswer() async throws {
         URLProtocol.registerClass(SettingsStubServer.self)
         defer { URLProtocol.unregisterClass(SettingsStubServer.self) }
         SettingsStubServer.posted = []
-        SettingsStubServer.settings = #"{"ui":{"system":"Be brief","linda_themes":{"docs":[]}}}"#
-        SettingsStubServer.answer = #"{"ui":{"system":"Be brief","autoTags":false,"linda_themes":{"docs":[{"id":"acme","name":"Acme","tokens":{"base":"report"}}]}}}"#
+        SettingsStubServer.settings = #"{"ui":{"system":"Be brief","other":{"a":[]}}}"#
+        SettingsStubServer.answer = #"{"ui":{"system":"Be brief","autoTags":false,"other":{"a":["acme"]}}}"#
         let api = APIClient(baseURL: URL(string: "https://settings.linda.test")!, token: "t")
         let s = UserSettings()
         await s.load(api: api)
         s.autoTags = false
-        for _ in 0..<300 where s.themes.docs.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        for _ in 0..<300 where s.ui["other"]?["a"]?.array?.isEmpty != false { try await Task.sleep(for: .milliseconds(10)) }
         let sent = try #require(SettingsStubServer.posted.first)
         #expect(sent["ui"]?.object?.keys.sorted() == ["autoTags"])
-        #expect(s.themes.docs.map(\.id) == ["acme"])
+        #expect(s.ui["other"]?["a"]?.array?.first?.string == "acme")
         #expect(s.ui["system"]?.string == "Be brief" && s.autoTags == false)
         s.reset()
     }

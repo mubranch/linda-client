@@ -9,12 +9,11 @@ extension SettingsPane {
         case .general: "General"
         case .appearance: "Appearance"
         case .reader: "Reader"
-        case .slides: "Slides"
-        case .docs: "Docs"
         case .personalization: "Personalization"
         case .voice: "Voice"
         case .notifications: "Notifications"
         case .quickAsk: "Quick Ask"
+        case .desktop: "Computer Use"
         case .models: "Models"
         case .prompts: "Prompts"
         case .skills: "Skills"
@@ -25,6 +24,26 @@ extension SettingsPane {
         case .authoring: "Model authoring"
         case .archived: "Archived chats"
         case .data: "Data controls"
+        case .webSearch: "Web Search"
+        case .serverGeneral: "Server General"
+        case .serverConnections: "Connections"
+        case .serverUsers: "Users"
+        case .serverGroups: "Groups"
+        case .serverPermissions: "Default Permissions"
+        case .serverSignIn: "Sign-in Methods"
+        case .serverModels: "Model Defaults"
+        case .serverDocuments: "Documents"
+        case .serverCode: "Code Execution"
+        case .serverInterface: "Interface"
+        case .serverAudio: "Audio"
+        case .serverImages: "Images"
+        case .serverPipelines: "Pipelines"
+        case .serverMachines: "Machines"
+        case .serverRuntimes: "Runtimes"
+        case .serverRouterModels: "Router Models"
+        case .webhooks: "Notification Targets"
+        case .serverEvaluations: "Evaluations"
+        case .serverDatabase: "Database"
         }
     }
     var icon: String {
@@ -35,22 +54,41 @@ extension SettingsPane {
         case .general: "gearshape"
         case .appearance: "paintpalette"
         case .reader: "doc.plaintext"
-        case .slides: "rectangle.on.rectangle.angled"
-        case .docs: "doc.richtext"
         case .personalization: "sparkles"
         case .voice: "waveform"
         case .notifications: "bell"
         case .quickAsk: "bolt"
+        case .desktop: "desktopcomputer"
         case .models: "cpu"
         case .prompts: "text.bubble"
         case .skills: "wand.and.stars"
         case .tools: "wrench.and.screwdriver"
         case .functions: "function"
         case .integrations: "server.rack"
-        case .subagents: "text.append"
+        case .subagents: "square.stack.3d.up"
         case .authoring: "lock.shield"
         case .archived: "archivebox"
         case .data: "externaldrive"
+        case .webSearch: "globe"
+        case .serverGeneral: "server.rack"
+        case .serverConnections: "cable.connector"
+        case .serverUsers: "person.2"
+        case .serverGroups: "person.3"
+        case .serverPermissions: "checkmark.shield"
+        case .serverSignIn: "person.badge.key"
+        case .serverModels: "cube"
+        case .serverDocuments: "doc.text.magnifyingglass"
+        case .serverCode: "terminal"
+        case .serverInterface: "macwindow"
+        case .serverAudio: "waveform"
+        case .serverImages: "photo"
+        case .serverPipelines: "arrow.triangle.branch"
+        case .serverMachines: "desktopcomputer"
+        case .serverRuntimes: "cpu"
+        case .serverRouterModels: "arrow.triangle.swap"
+        case .webhooks: "bell.badge"
+        case .serverEvaluations: "hand.thumbsup"
+        case .serverDatabase: "cylinder.split.1x2"
         }
     }
     /// Words a search in the settings nav matches.
@@ -59,15 +97,14 @@ extension SettingsPane {
         case .account: "account profile name bio gender birth date email role password api key log out sign out"
         case .server: "server address url open webui version connection live updates admin"
         case .secrets: "secrets 1password vault service account token api key op password"
-        case .general: "general default model send return code interpreter title tags follow-up suggestions web search copy clipboard"
-        case .appearance: "appearance theme themes colors dark light mode accent color font serif text size width spacing bubbles greeting dusk neon caduceus workbench ember tide phosphor parchment"
+        case .general: "general default model send return code interpreter title tags follow-up suggestions web search copy clipboard reply limits steps time minutes context summaries stop retry retries try again error continue"
+        case .appearance: "appearance app icon dock home screen colors dark light auto system mode font serif text size width spacing bubbles greeting dusk neon caduceus workbench ember tide phosphor parchment"
         case .reader: "reader view theme sepia font zoom text size summarize article"
-        case .slides: "slides slide deck presentation themes theme default colors fonts brand palette"
-        case .docs: "docs documents document report page themes theme default colors fonts house style"
         case .personalization: "personalization system prompt instructions custom memory memories remember"
         case .voice: "voice audio speech read aloud language dictation transcription playback speed auto-send"
         case .notifications: "notifications notify alert sound reply finished"
         case .quickAsk: "quick ask floating bar shortcut screenshot model folder"
+        case .desktop: "desktop control computer use screen mac tether cua driver click type apps"
         case .models: "models context window length size tokens num_ctx parameters temperature top_p top_k max tokens seed stop penalty function calling advanced"
         case .prompts: "workspace prompts slash commands / templates"
         case .skills: "workspace skills $ skill.md instructions manage"
@@ -78,29 +115,68 @@ extension SettingsPane {
         case .authoring: "model authoring create tool skill manage model builtin security admin workspace"
         case .archived: "archived chats restore unarchive delete"
         case .data: "data controls export import archive all delete all shared links files uploads"
+        case .serverConnections: "admin server connections openai ollama api key url base azure provider endpoint prefix"
+        case .serverUsers: "admin server users accounts roles pending add delete archive password sign out sessions"
+        case .serverGroups: "admin server groups members permissions"
+        case .serverPermissions: "admin server default permissions users workspace sharing chat features allow"
+        case .serverMachines: "admin server machines computers ssh terminal tether connections restart logs"
+        case .serverRuntimes: "admin server runtimes local models llama download hugging face restart logs"
+        case .serverRouterModels: "admin server router models routes conditions patterns decisions"
+        case .webhooks: "notification targets webhook url events test server"
+        case .serverPipelines: "admin server pipelines upload python filter pipe"
+        case .serverEvaluations: "admin server evaluations feedback ratings export delete"
+        case .serverDatabase: "admin server database export import config backup download reindex reset vector storage uploads files knowledge"
+        case .serverInterface: "admin server banners prompt suggestions " + configPages.map(\.keywords).joined(separator: " ")
+        case .serverImages: "admin server image connections " + configPages.map(\.keywords).joined(separator: " ")
+        default: "admin server " + (configPages.map(\.keywords).joined(separator: " "))
         }
     }
     /// As Open WebUI lays them out: the user's settings, then the Workspace's Prompts, Skills and Tools, then the
     /// Admin Panel's Functions and settings (Integrations' tool servers, Sub-agents, model authoring), then data.
     static let groups: [[SettingsPane]] = [[.account, .server, .secrets],
-                                           [.general, .appearance, .personalization, .reader, .slides, .docs, .voice, .notifications, .quickAsk, .models],
+                                           [.general, .appearance, .personalization, .reader, .voice, .notifications, .webhooks, .quickAsk, .desktop, .models],
                                            [.prompts, .skills, .tools],
-                                           [.functions, .integrations, .subagents, .authoring], [.archived, .data]]
+                                           [.functions, .integrations, .subagents, .authoring], SettingsPane.serverAdmin, [.archived, .data]]
 
     /// Admin Panel panes: only for admins, as in Open WebUI.
-    static let adminOnly: Set<SettingsPane> = [.functions, .integrations, .subagents, .authoring]
+    static let adminOnly: Set<SettingsPane> = Set([.functions, .integrations, .subagents, .authoring] + serverAdmin)
 
     /// Panes this user can open.
-    static func groups(isAdmin: Bool) -> [[SettingsPane]] {
-        groups.map { $0.filter { (isAdmin || !adminOnly.contains($0)) && $0.onThisPlatform } }.filter { !$0.isEmpty }
+    static func groups(isAdmin: Bool, allows: (String) -> Bool = { _ in true }, feature: (String) -> Bool = { _ in true }) -> [[SettingsPane]] {
+        groups.map { $0.filter { pane in
+            (isAdmin || !adminOnly.contains(pane)) && pane.onThisPlatform && (pane.permissions.isEmpty || pane.permissions.contains(where: allows))
+                && (pane.feature.map(feature) ?? true)
+        } }.filter { !$0.isEmpty }
     }
 
-    /// Quick Ask is the Mac's floating bar; iPhone has none.
+    /// The server feature a pane needs turned on; without it the server has no such routes.
+    var feature: String? {
+        switch self {
+        case .serverRuntimes: "enable_runtimes"
+        case .webhooks: "enable_user_webhooks"
+        default: nil
+        }
+    }
+
+    /// The Open WebUI permissions a pane is about: an account with none of them doesn't see the pane.
+    var permissions: [String] {
+        switch self {
+        case .personalization: ["chat.system_prompt", "features.memories"]
+        case .voice: ["chat.tts", "chat.stt"]
+        case .prompts: ["workspace.prompts"]
+        case .skills: ["workspace.skills"]
+        case .tools: ["workspace.tools"]
+        case .webhooks: ["features.webhooks"]
+        default: []
+        }
+    }
+
+    /// Quick Ask is the Mac's floating bar, and only the Mac chooses what controls a desktop; iPhone has neither.
     var onThisPlatform: Bool {
         #if os(macOS)
         true
         #else
-        self != .quickAsk
+        self != .quickAsk && self != .desktop
         #endif
     }
 
@@ -117,7 +193,8 @@ extension SettingsPane {
     }
 }
 
-/// Settings: a centered sheet with a nav on the left (macOS), a list of panes on iPhone.
+/// Settings: on the Mac a window laid out as System Settings (a sidebar of panes with square colored icons, the pane
+/// beside it); a list of panes on iPhone.
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
@@ -126,30 +203,53 @@ struct SettingsView: View {
 
     var body: some View {
         #if os(macOS)
-        VStack(spacing: 0) {
-            SheetHeader(title: "Settings", id: "settings") { dismiss() }
-            Divider()
-            HStack(spacing: 0) {
-                nav.frame(width: 220)
-                Divider()
-                ScrollView {
+        @Bindable var app = app
+        NavigationSplitView {
+            List(selection: Binding(get: { app.settingsPane }, set: { if let pane = $0 { app.settingsPane = pane } })) {
+                ForEach(Array(filteredGroups.enumerated()), id: \.offset) { _, group in
+                    Section {
+                        ForEach(group) { pane in
+                            NavigationLink(value: pane) {
+                                Label { Text(pane.title) } icon: { SettingsIcon(pane: pane) }
+                            }
+                            .accessibilityAddTraits(app.settingsPane == pane ? .isSelected : [])
+                            .uiTestID("settings.nav.\(pane.rawValue)")
+                        }
+                    } header: {
+                        if let header = SettingsPane.header(of: group) { Text(header) }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .searchable(text: $query, placement: .sidebar, prompt: "Search")
+            .toolbar(removing: .sidebarToggle)
+            .navigationSplitViewColumnWidth(215)
+        } detail: {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
                     if let error = app.userSettings.lastError {
                         SettingsNotice(text: error) { app.userSettings.lastError = nil }
-                            .padding(.horizontal, 18).padding(.top, 14)
                     }
                     pane(app.settingsPane)
                         .uiTestContainer("settings.pane.\(app.settingsPane.rawValue)")
-                        .padding(.horizontal, 18).padding(.vertical, 14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .id(app.settingsPane)
+                .padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .id(app.settingsPane)
+            .background(Palette.canvas)
+            .navigationTitle(app.settingsPane.title)
+        }
+        .frame(minWidth: 760, minHeight: 460)
+        // A prompt, skill or tool opened from a pane is edited over this window.
+        .overlay {
+            if let editor = app.workspaceEditor {
+                WorkspaceEditorOverlay(editor: editor).transition(.opacity)
             }
         }
-        // As tall as the window allows up to what shows most panes and the whole nav without scrolling; the nav
-        // and the pane scroll inside it when it's shorter.
-        .frame(width: 900)
-        .frame(minHeight: 480, idealHeight: 760, maxHeight: 760)
-        .background(Palette.canvas)
+        .animation(.easeOut(duration: 0.12), value: app.workspaceEditor?.id)
+        .onAppear { app.showingSettings = true }
+        .onDisappear { app.showingSettings = false }
         #else
         List {
             if let error = app.userSettings.lastError {
@@ -158,13 +258,15 @@ struct SettingsView: View {
                         .listRowInsets(EdgeInsets()).listRowBackground(Color.clear)
                 }
             }
-            ForEach(SettingsPane.groups(isAdmin: app.user?.role == "admin"), id: \.self) { group in
+            ForEach(SettingsPane.groups(isAdmin: app.user?.role == "admin", allows: app.allows, feature: { app.config?.feature($0) ?? false }), id: \.self) { group in
                 Section {
                     ForEach(group) { pane in
                         NavigationLink { self.pane(pane).navigationTitle(pane.title) } label: {
                             Label(pane.title, systemImage: pane.icon)
                         }
                     }
+                } header: {
+                    if let header = SettingsPane.header(of: group) { Text(header) }
                 }
             }
         }
@@ -183,8 +285,6 @@ struct SettingsView: View {
         case .general: GeneralSettings()
         case .appearance: AppearanceSettings()
         case .reader: ReaderSettings()
-        case .slides: SlideSettings()
-        case .docs: DocSettings()
         case .personalization: PersonalizationSettings()
         case .voice: VoiceSettings()
         case .notifications: NotificationSettings()
@@ -194,63 +294,26 @@ struct SettingsView: View {
             #else
             EmptyView()
             #endif
+        case .desktop:
+            #if os(macOS)
+            DesktopSettings()
+            #else
+            EmptyView()
+            #endif
         case .models: ModelSettings()
         case .subagents: SubAgentSettings()
         case .authoring: AuthoringSettings()
         case .prompts, .skills, .tools, .functions, .integrations: PluginsView(filter: pane.pluginsFilter!)
         case .archived: ArchivedChatsView()
         case .data: DataSettings()
+        case .webSearch, .serverGeneral, .serverConnections, .serverUsers, .serverGroups, .serverPermissions, .serverSignIn, .serverModels, .serverDocuments, .serverCode, .serverInterface, .serverAudio, .serverImages, .serverPipelines, .serverEvaluations, .serverDatabase, .serverMachines, .serverRuntimes, .serverRouterModels: ServerAdminPane(pane: pane)
+        case .webhooks: NotificationTargetsPane()
         }
     }
 
     #if os(macOS)
-    /// The search field over the panes' list, which scrolls inside the sheet when it's taller than the sheet
-    /// (an admin's 24 panes are), with the pane that's open scrolled into view.
-    private var nav: some View {
-        @Bindable var app = app
-        return VStack(alignment: .leading, spacing: 0) {
-            PageSearchField(text: $query).padding([.horizontal, .top], 16).padding(.bottom, 8)
-            ScrollViewReader { proxy in
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(Array(filteredGroups.enumerated()), id: \.offset) { index, group in
-                            if index > 0 { Divider().padding(.horizontal, 10).padding(.vertical, 8) }
-                            ForEach(group) { pane in
-                                navRow(pane).id(pane)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 16).padding(.top, 4).padding(.bottom, 16)
-                }
-                .scrollIndicators(.automatic)
-                .onAppear { proxy.scrollTo(app.settingsPane, anchor: .center) }
-                .onChange(of: app.settingsPane) { _, pane in withAnimation { proxy.scrollTo(pane) } }
-            }
-        }
-    }
-
-    private func navRow(_ pane: SettingsPane) -> some View {
-        Button { app.settingsPane = pane } label: {
-            HStack(spacing: 12) {
-                Image(systemName: pane.icon).fontWeight(.light).frame(width: 18)
-                Text(pane.title)
-                Spacer()
-            }
-            .font(look.uiFont)
-            .foregroundStyle(Palette.text)
-            .padding(.horizontal, 10)
-            .frame(height: 34)
-            .background(app.settingsPane == pane ? Palette.selection.opacity(0.7) : .clear,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(HoverButtonStyle(inset: 0, cornerRadius: 8))
-        .accessibilityAddTraits(app.settingsPane == pane ? .isSelected : [])
-        .uiTestID("settings.nav.\(pane.rawValue)")
-    }
-
     private var filteredGroups: [[SettingsPane]] {
-        let groups = SettingsPane.groups(isAdmin: app.user?.role == "admin")
+        let groups = SettingsPane.groups(isAdmin: app.user?.role == "admin", allows: app.allows, feature: { app.config?.feature($0) ?? false })
         guard !query.isEmpty else { return groups }
         let q = query.lowercased()
         return groups
@@ -267,7 +330,7 @@ struct SettingsPage<Content: View>: View {
     @ViewBuilder var content: Content
     var body: some View {
         #if os(macOS)
-        VStack(alignment: .leading, spacing: 30) { content }
+        VStack(alignment: .leading, spacing: 22) { content }
         #else
         Form { content }
         #endif
@@ -287,15 +350,21 @@ struct SettingsGroup<Content: View>: View {
         #if os(macOS)
         VStack(alignment: .leading, spacing: 0) {
             if let title {
-                Text(title).font(Look.font(Look.baseUISize + 1, weight: 500)).foregroundStyle(Palette.text)
+                Text(title).textRole(.title).foregroundStyle(Palette.text)
                     .padding(.bottom, 6)
             }
-            Group(subviews: content) { rows in
-                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
-                    if index > 0 { Divider() }
-                    row
+            // The rows in one rounded box, as System Settings groups them.
+            VStack(alignment: .leading, spacing: 0) {
+                Group(subviews: content) { rows in
+                    ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                        if index > 0 { Divider() }
+                        row
+                    }
                 }
             }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
         }
         #else
         if let title { Section(title) { content } } else { Section { content } }
@@ -322,15 +391,15 @@ struct SettingRow<Control: View>: View {
         HStack(alignment: .center, spacing: 24) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text(title).font(look.uiFont).foregroundStyle(Palette.text)
+                    Text(title).font(look.settingsFont).foregroundStyle(Palette.text)
                     if let tag {
                         Text(tag).font(look.captionFont).foregroundStyle(Palette.secondaryText)
                             .padding(.horizontal, 6).padding(.vertical, 2)
-                            .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 5))
+                            .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.small, style: .continuous))
                     }
                 }
                 if let detail {
-                    Text(detail).font(look.uiFont).foregroundStyle(Palette.secondaryText)
+                    Text(detail).font(look.settingsFont).foregroundStyle(Palette.secondaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -338,7 +407,7 @@ struct SettingRow<Control: View>: View {
             control
         }
         #if os(macOS)
-        .padding(.vertical, 14)
+        .padding(.vertical, 10)
         #endif
     }
 }
@@ -355,12 +424,12 @@ struct SettingButtonStyle: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(look.uiFont)
+                .font(look.settingsFont)
                 .foregroundStyle(configuration.role == .destructive ? Color.red : Palette.text)
                 .opacity(isEnabled ? 1 : 0.45)
                 .padding(.horizontal, 12).frame(height: 30)
                 .background(configuration.isPressed ? Palette.text.opacity(0.12) : hovering ? PageMetrics.cardHover : PageMetrics.cardFill,
-                            in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
                 .contentShape(Rectangle())
                 .onHover { hovering = isEnabled && $0 }
                 .animation(.easeOut(duration: 0.12), value: hovering)
@@ -376,14 +445,51 @@ struct SettingsNotice: View {
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
-            Text(text).font(look.uiFont).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
+            Text(text).font(look.settingsFont).foregroundStyle(Palette.text).fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button { dismiss() } label: { Image(systemName: "xmark") }
                 .buttonStyle(HoverButtonStyle()).foregroundStyle(Palette.secondaryText)
                 .accessibilityLabel("Dismiss").tip("Dismiss")
         }
         .padding(.horizontal, 12).padding(.vertical, 10)
-        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(PageMetrics.cardFill, in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
+    }
+}
+
+/// Settings › General › Default machine: the machine a new chat starts on until one is picked in a chat.
+private struct DefaultMachineRow: View {
+    @Environment(AppModel.self) private var app
+    @AppStorage(MachineDefault.settingKey) private var raw = ""
+    /// The last pick in a chat, which Automatic follows: read so that the row is drawn again when it changes.
+    @AppStorage(ChatController.lastMachineKey) private var lastPick: String?
+    @AppStorage(MachineDefault.pickedNoneKey) private var pickedNone = false
+
+    private func name(_ id: String?) -> String {
+        id.flatMap { id in app.machines.first { $0.id == id }?.displayName } ?? "none"
+    }
+
+    var body: some View {
+        let setting = MachineDefault.Setting(raw: raw)
+        let servers = MachineDefault.offered(app.machines)
+        let pick: MachineDefault.Pick = lastPick.map { .machine($0) } ?? (pickedNone ? .none : .never)
+        let automatic = MachineDefault.forNewChat(pick: pick, machines: app.machines, available: true)
+        // A chosen machine that left the server's list stays in the menu, and new chats use Automatic meanwhile.
+        let gone: String? = if case .machine(let id) = setting, !servers.contains(where: { $0.id == id }) { id } else { nil }
+        SettingRow("Default machine", detail: gone == nil
+                   ? "New chats start on it. Automatic is the machine you last picked in a chat, and until you pick one, the machine on the server's own computer."
+                   : "It is no longer on the server, so new chats use Automatic (\(name(automatic))).") {
+            Picker("Default machine", selection: Binding(get: { raw }, set: { raw = $0; app.applyDefaultMachine() })) {
+                Text("Automatic (\(name(automatic)))").tag("")
+                Text("No Machine").tag(MachineDefault.Setting.noneRaw)
+                if !servers.isEmpty {
+                    Divider()
+                    ForEach(servers) { Text($0.displayName).tag($0.id) }
+                }
+                if let gone { Text("Unavailable Machine").tag(gone) }
+            }
+            .labelsHidden().fixedSize()
+            .uiTestID("settings.defaultMachine")
+        }
     }
 }
 
@@ -392,7 +498,11 @@ struct SettingsNotice: View {
 private struct GeneralSettings: View {
     @Environment(AppModel.self) private var app
     @AppStorage("menubar.enabled") private var menuBarItem = true
-    @AppStorage("documents.enabled") private var documents = true
+    @AppStorage(FollowUpLimit.key) private var followUpLimit = FollowUpLimit.all
+    @AppStorage(TurnLimit.stepsKey) private var limitSteps = TurnLimit.defaultSteps
+    @AppStorage(TurnLimit.minutesKey) private var limitMinutes = TurnLimit.defaultMinutes
+    @AppStorage(TurnLimit.summariesKey) private var limitSummaries = TurnLimit.defaultSummaries
+    @AppStorage(ReplyRetry.key) private var replyRetries = ReplyRetry.defaultCount
 
     var body: some View {
         @Bindable var app = app
@@ -402,27 +512,27 @@ private struct GeneralSettings: View {
                 SettingRow("Default model", detail: "Used for new chats.") {
                     ModelPicker(selection: Binding(get: { app.selectedModelId }, set: { app.setDefaultModel($0) }), inForm: true)
                 }
+                if app.machinesAvailable { DefaultMachineRow() }
                 #if os(macOS)
                 SettingRow("Send with Return", detail: "Press Shift-Return for a new line.") {
                     Toggle("Send with Return", isOn: $app.sendWithReturn).labelsHidden().toggleStyle(.switch)
                 }
                 #endif
-                SettingRow("Code interpreter", detail: "Turn it on for new chats by default.") {
-                    Toggle("Code interpreter", isOn: $app.codeInterpreterDefault).labelsHidden().toggleStyle(.switch)
+                if app.allows("features.code_interpreter") {
+                    SettingRow("Code interpreter", detail: "Turn it on for new chats by default.") {
+                        Toggle("Code interpreter", isOn: $app.codeInterpreterDefault).labelsHidden().toggleStyle(.switch)
+                    }
                 }
                 if app.webSearchAvailable {
                     SettingRow("Web search", tag: "Server", detail: "Turn web search on for new chats by default.") {
                         Toggle("Web search", isOn: $prefs.webSearchByDefault).labelsHidden().toggleStyle(.switch)
                     }
                 }
-                SettingRow("Documents and slides", detail: "Let the model write documents and slide decks that open beside the chat.") {
-                    Toggle("Documents and slides", isOn: $documents).labelsHidden().toggleStyle(.switch)
-                        .onChange(of: documents) { _, on in if on { Task { await app.reloadTools() } } }
-                }
                 SettingRow("Auto-copy replies", detail: "Copy each finished reply to the clipboard.") {
                     Toggle("Auto-copy replies", isOn: $prefs.responseAutoCopy).labelsHidden().toggleStyle(.switch)
                 }
             }
+            if app.allows("settings.interface") {
             SettingsGroup("Generated for you") {
                 SettingRow("Chat titles", tag: "Server", detail: "Name new chats from their first messages.") {
                     Toggle("Chat titles", isOn: $prefs.titleAuto).labelsHidden().toggleStyle(.switch)
@@ -430,14 +540,47 @@ private struct GeneralSettings: View {
                 SettingRow("Tags", tag: "Server", detail: "Tag new chats by topic.") {
                     Toggle("Tags", isOn: $prefs.autoTags).labelsHidden().toggleStyle(.switch)
                 }
-                SettingRow("Follow-up suggestions", tag: "Server", detail: "Suggest questions to ask next under the latest reply.") {
+                SettingRow("Follow-ups", tag: "Server", detail: "Suggest questions to ask next under the latest reply.") {
                     Toggle("Follow-up suggestions", isOn: $prefs.autoFollowUps).labelsHidden().toggleStyle(.switch)
+                }
+                SettingRow("Follow-ups to show", detail: "The most to list under a reply, on this device.") {
+                    Picker("Follow-ups to show", selection: $followUpLimit) {
+                        ForEach(FollowUpLimit.choices, id: \.self) { Text(FollowUpLimit.title($0)).tag($0) }
+                    }
+                    .labelsHidden().fixedSize()
+                    .disabled(!prefs.autoFollowUps)
+                    .uiTestID("settings.followUps.limit")
                 }
                 SettingRow("Insert follow-ups", tag: "Server", detail: "Clicking a follow-up puts it in the message field instead of sending it.") {
                     Toggle("Insert follow-ups", isOn: $prefs.insertFollowUpPrompt).labelsHidden().toggleStyle(.switch)
                 }
                 SettingRow("Keep follow-ups", tag: "Server", detail: "Keep follow-ups under earlier replies; one sent there starts a branch.") {
                     Toggle("Keep follow-ups", isOn: $prefs.keepFollowUpPrompts).labelsHidden().toggleStyle(.switch)
+                }
+            }
+            }
+            // Linda stops a reply that passes one of these and says which; kept on this device, for every chat.
+            SettingsGroup("Reply Limits") {
+                SettingRow("Steps", detail: "Stop a reply after this many tool calls.") {
+                    limitPicker("Steps", value: $limitSteps, choices: TurnLimit.stepChoices, unit: "steps")
+                        .uiTestID("settings.limitSteps")
+                }
+                SettingRow("Time", detail: "Stop a reply that runs longer than this.") {
+                    limitPicker("Time", value: $limitMinutes, choices: TurnLimit.minuteChoices, unit: "minutes")
+                        .uiTestID("settings.limitMinutes")
+                }
+                SettingRow("Context summaries", detail: "Stop a reply after its context was summarized this often. These limits apply to every chat on this device.") {
+                    limitPicker("Context summaries", value: $limitSummaries, choices: TurnLimit.summaryChoices, unit: "times")
+                        .uiTestID("settings.limitSummaries")
+                }
+                SettingRow("Try again after an error", detail: "Ask again by itself when a reply fails before it used a tool. A reply that fails after using one shows Continue instead, so nothing is done twice.") {
+                    Picker("Try again after an error", selection: $replyRetries) {
+                        ForEach((ReplyRetry.choices + [replyRetries]).reduce(into: [Int]()) { if !$0.contains($1) { $0.append($1) } }.sorted(), id: \.self) { choice in
+                            Text(ReplyRetry.label(choice)).tag(choice)
+                        }
+                    }
+                    .labelsHidden().fixedSize()
+                    .uiTestID("settings.replyRetries")
                 }
             }
             #if os(macOS)
@@ -452,6 +595,18 @@ private struct GeneralSettings: View {
     }
 }
 
+extension GeneralSettings {
+    /// One limit as a menu of round values, Off first; a saved value outside them is listed too.
+    fileprivate func limitPicker(_ title: String, value: Binding<Int>, choices: [Int], unit: String) -> some View {
+        Picker(title, selection: value) {
+            ForEach((choices + [value.wrappedValue]).reduce(into: [Int]()) { if !$0.contains($1) { $0.append($1) } }.sorted(), id: \.self) { choice in
+                Text(TurnLimit.label(choice, unit: unit)).tag(choice)
+            }
+        }
+        .labelsHidden().fixedSize()
+    }
+}
+
 private struct AppearanceSettings: View {
     @Environment(AppModel.self) private var app
     @Environment(Look.self) private var look
@@ -462,46 +617,14 @@ private struct AppearanceSettings: View {
         @Bindable var look = look
         SettingsPage {
             SettingsGroup("Preview") { AppearancePreview() }
-            SettingsGroup("Theme") {
-                AppThemePicker()
-                // A theme is light or dark by itself, and has its own accent.
-                SettingRow("Mode", detail: look.theme.map { "\($0.name) is a \($0.scheme == .dark ? "dark" : "light") theme. Choose System to pick a mode." }
-                           ?? "Follow the system, or always light or dark.") {
-                    Picker("Mode", selection: $app.appearance) {
-                        Text("System").tag("system")
-                        Text("Light").tag("light")
-                        Text("Dark").tag("dark")
-                    }
-                    .pickerStyle(.segmented).labelsHidden().fixedSize()
-                    .disabled(look.theme != nil)
-                }
-                if look.theme == nil {
-                SettingRow("Accent color", detail: "Buttons, links and citation markers.") {
-                    HStack(spacing: 8) {
-                        ForEach(Look.swatches) { swatch in
-                            let color = Color(hex: swatch.hex) ?? Color("AccentColor")
-                            Button { look.accentHex = swatch.hex } label: {
-                                Circle().fill(color).frame(width: 20, height: 20)
-                                    .overlay {
-                                        if look.accentHex.uppercased() == swatch.hex.uppercased() {
-                                            Image(systemName: "checkmark").font(.caption2.bold()).foregroundStyle(.white)
-                                        }
-                                    }
-                            }
-                            .buttonStyle(.plain)
-                            .tip(swatch.name)
-                            .accessibilityLabel(swatch.name)
-                        }
-                        ColorPicker("Custom", selection: Binding(
-                            get: { look.accent },
-                            set: { look.accentHex = $0.hexString }
-                        ), supportsOpacity: false)
-                        .labelsHidden()
-                        .tip("Custom color")
-                    }
-                }
-                }
+            SettingsGroup("Appearance") {
+                AppearanceModePicker()
             }
+            if AppIcons.supported {
+                SettingsGroup("App Icon") { AppIconPicker() }
+            }
+            // No accent color to pick (he asked for it gone): Linda takes the Mac's accent, and its own orange
+            // on Multicolor and on iPhone and iPad.
             SettingsGroup("Text") {
                 SettingRow("Reply font", detail: "The typeface for replies.") {
                     Picker("Reply font", selection: $look.replyFont) {
@@ -511,7 +634,7 @@ private struct AppearanceSettings: View {
                 }
                 SettingRow("Heading font", detail: "Page titles, the greeting and reply headings.") {
                     Picker("Heading font", selection: $look.headingFont) {
-                        ForEach(Look.FontStyle.allCases.filter { $0 != .mono }) { Text($0.title).tag($0) }
+                        ForEach(Look.FontStyle.allCases.filter { $0 != .mono && $0 != .legible }) { Text($0.title).tag($0) }
                     }
                     .labelsHidden().fixedSize()
                 }
@@ -545,9 +668,12 @@ private struct AppearanceSettings: View {
                 SettingRow("Message bubbles", detail: "Show your messages in bubbles.") {
                     Toggle("Message bubbles", isOn: $look.userBubbles).labelsHidden().toggleStyle(.switch)
                 }
+                // The Mac's new chat has no greeting.
+                #if !os(macOS)
                 SettingRow("Greeting icon", detail: "Show an icon next to the greeting.") {
                     Toggle("Greeting icon", isOn: $look.showGreetingIcon).labelsHidden().toggleStyle(.switch)
                 }
+                #endif
                 SettingRow("Collapse intermediate steps", detail: "Fold thinking and tool calls into one line above the answer.") {
                     Toggle("Collapse intermediate steps", isOn: $look.collapseSteps).labelsHidden().toggleStyle(.switch)
                 }
@@ -572,7 +698,7 @@ private struct AppearancePreview: View {
                 .font(look.plainFont)
                 .padding(.horizontal, look.userBubbles ? 12 : 0).padding(.vertical, look.userBubbles ? 8 : 0)
                 .background(look.userBubbles ? AnyShapeStyle(Palette.userBubble) : AnyShapeStyle(.clear),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            in: RoundedRectangle(cornerRadius: Radius.card, style: .continuous))
                 .frame(maxWidth: .infinity, alignment: .trailing)
             Text("Summary").font(look.heading(3))
             Text("The report finds usage doubled this quarter. Most of the growth came from **Search**, with Plugins close behind.")
@@ -583,7 +709,7 @@ private struct AppearancePreview: View {
                 Spacer()
                 Text("Accent").foregroundStyle(look.accent)
             }
-            .font(.callout)
+            .textRole(.small)
             .buttonStyle(.bordered)
         }
         .padding(.vertical, 6)
@@ -598,6 +724,7 @@ private struct VoiceSettings: View {
         @Bindable var app = app
         @Bindable var prefs = app.userSettings
         SettingsPage {
+            if app.allows("chat.tts") {
             SettingsGroup("Reading aloud") {
                 SettingRow("Voice", tag: "Server", detail: "Uses your Open WebUI server's speech.") {
                     if voices.isEmpty {
@@ -625,6 +752,8 @@ private struct VoiceSettings: View {
                     Toggle("Read replies aloud", isOn: $app.autoReadReplies).labelsHidden().toggleStyle(.switch)
                 }
             }
+            }
+            if app.allows("chat.stt") {
             SettingsGroup("Dictation") {
                 SettingRow("Language", tag: "Server", detail: "The language you speak, as a code such as en or de. Leave empty to detect it.") {
                     TextField("Language", text: $prefs.speechLanguage, prompt: Text("Detect"))
@@ -633,6 +762,7 @@ private struct VoiceSettings: View {
                 SettingRow("Send after dictation", tag: "Server", detail: "Send your message as soon as it's transcribed.") {
                     Toggle("Send after dictation", isOn: $prefs.speechAutoSend).labelsHidden().toggleStyle(.switch)
                 }
+            }
             }
         }
         .task { voices = (try? await app.api?.voices()) ?? [] }
@@ -739,7 +869,7 @@ private struct SecretsSettings: View {
                     }
                 }
                 if let keyCheck {
-                    Text(keyCheck).font(.callout).foregroundStyle(Palette.secondaryText)
+                    Text(keyCheck).textRole(.small).foregroundStyle(Palette.secondaryText)
                 }
             }
             #if os(macOS)
@@ -755,7 +885,7 @@ private struct SecretsSettings: View {
                                     HStack {
                                         Text(field.label).foregroundStyle(Palette.text)
                                         Spacer()
-                                        Text(field.reference).font(.caption.monospaced()).foregroundStyle(Palette.secondaryText)
+                                        Text(field.reference).textRole(.smallCode).foregroundStyle(Palette.secondaryText)
                                             .lineLimit(1).truncationMode(.middle)
                                         Button(copiedRef == field.reference ? "Copied" : "Copy Reference") {
                                             NSPasteboard.general.clearContents()
@@ -772,7 +902,7 @@ private struct SecretsSettings: View {
                             HStack {
                                 Text(item.title).foregroundStyle(Palette.text)
                                 Text(item.category.replacingOccurrences(of: "_", with: " ").capitalized)
-                                    .font(.caption).foregroundStyle(Palette.secondaryText)
+                                    .textRole(.small).foregroundStyle(Palette.secondaryText)
                             }
                         }
                     }
@@ -871,3 +1001,70 @@ private struct ArchivedChatsView: View {
         await app.reloadChats()
     }
 }
+
+#if os(macOS)
+/// A pane's icon in the Settings sidebar, as System Settings draws them: a white symbol on a colored rounded square.
+struct SettingsIcon: View {
+    let pane: SettingsPane
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: Radius.small, style: .continuous)
+            .fill(pane.iconColor.gradient)
+            .frame(width: 20, height: 20)
+            .overlay {
+                Image(systemName: pane.icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .symbolVariant(.fill)
+            }
+    }
+}
+
+extension SettingsPane {
+    var iconColor: Color {
+        switch self {
+        case .account: .blue
+        case .server: .indigo
+        case .secrets: .gray
+        case .general: .gray
+        case .appearance: .pink
+        case .personalization: .purple
+        case .reader: .orange
+        case .voice: .red
+        case .notifications: .red
+        case .quickAsk: .orange
+        case .desktop: .indigo
+        case .models: .teal
+        case .prompts: .green
+        case .skills: .purple
+        case .tools: .gray
+        case .functions: .indigo
+        case .integrations: .cyan
+        case .subagents: .mint
+        case .authoring: .green
+        case .archived: .brown
+        case .data: .gray
+        case .webSearch: .blue
+        case .serverGeneral: .gray
+        case .serverConnections: .green
+        case .serverUsers: .blue
+        case .serverGroups: .indigo
+        case .serverPermissions: .green
+        case .serverSignIn: .orange
+        case .serverModels: .purple
+        case .serverDocuments: .teal
+        case .serverCode: .indigo
+        case .serverInterface: .blue
+        case .serverAudio: .pink
+        case .serverImages: .orange
+        case .serverPipelines: .teal
+        case .serverMachines: .gray
+        case .serverRuntimes: .purple
+        case .serverRouterModels: .mint
+        case .webhooks: .red
+        case .serverEvaluations: .yellow
+        case .serverDatabase: .red
+        }
+    }
+}
+#endif

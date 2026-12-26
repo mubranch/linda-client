@@ -14,7 +14,9 @@
     {
       "kind": "remote",
       "repository": "https://github.com/mgriebling/SwiftMath",
-      "version": { "version-range-min": "1.8.0", "version-range-max": "2.0.0" },
+      "version": {
+        "version-range": "1.8.0..<2.0.0",
+      },
     },
   ],
   "files": [
@@ -45,9 +47,6 @@
       "id": "000000000000000100000000",
       "product": "Products/Linda.app",
       "product-type": "application",
-      "package-product-members": [
-        { "product-name": "SwiftMath", "build-phase": { "build-phase": "frameworks" } },
-      ],
       "dependencies": [
         { "kind": "package", "product-name": "SwiftMath" },
       ],
@@ -56,11 +55,19 @@
         "frameworks",
         "resources",
       ],
+      "package-product-members": [
+        {
+          "product-name": "SwiftMath",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
       "build-settings": {
+        "ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES[sdk=iphoneos*]": "AppIcon-candy AppIcon-snow AppIcon-newyear AppIcon-terminal AppIcon-pixel",
+        "ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES[sdk=iphonesimulator*]": "AppIcon-candy AppIcon-snow AppIcon-newyear AppIcon-terminal AppIcon-pixel",
         "ASSETCATALOG_COMPILER_APPICON_NAME": "$(LINDA_APPICON_$(ACTION))",
         "CODE_SIGN_ENTITLEMENTS[sdk=macosx*]": "Linda/Linda-macOS.entitlements",
         "CODE_SIGN_STYLE": "Automatic",
-        "CURRENT_PROJECT_VERSION": "10",
+        "CURRENT_PROJECT_VERSION": "11",
         "ENABLE_APP_SANDBOX": "YES",
         "ENABLE_HARDENED_RUNTIME": "YES",
         "ENABLE_PREVIEWS": "YES",
@@ -83,7 +90,7 @@
         "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone": "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
         "LD_RUNPATH_SEARCH_PATHS": "@executable_path/Frameworks",
         "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "@executable_path/../Frameworks",
-        "MARKETING_VERSION": "0.1.6",
+        "MARKETING_VERSION": "0.2.0",
         "PRODUCT_BUNDLE_IDENTIFIER": "$(LINDA_BUNDLE_ID)",
         "PRODUCT_NAME": "$(TARGET_NAME)",
         "REGISTER_APP_GROUPS": "YES",
@@ -128,8 +135,7 @@
         "TARGETED_DEVICE_FAMILY": "1,2",
         "TEST_HOST": "$(BUILT_PRODUCTS_DIR)/Linda.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Linda",
       },
-    },
-    {
+    }, {
       "name": "LindaUITests",
       "id": "000000000000000300000000",
       "product": "Products/LindaUITests.xctest",
@@ -147,12 +153,13 @@
         "GENERATE_INFOPLIST_FILE": "YES",
         "PRODUCT_BUNDLE_IDENTIFIER": "$(LINDA_BUNDLE_ID).UITests",
         "PRODUCT_NAME": "$(TARGET_NAME)",
-        "SDKROOT": "macosx",
+        "SDKROOT": "auto",
         "STRING_CATALOG_GENERATE_SYMBOLS": "NO",
-        "SUPPORTED_PLATFORMS": "macosx",
+        "SUPPORTED_PLATFORMS": "iphoneos iphonesimulator macosx",
         "SWIFT_APPROACHABLE_CONCURRENCY": "YES",
         "SWIFT_EMIT_LOC_STRINGS": "NO",
         "SWIFT_VERSION": "5.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
         "TEST_TARGET_NAME": "Linda",
       },
     },

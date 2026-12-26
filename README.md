@@ -9,11 +9,9 @@
 
 A native Mac and iPhone client for [Open WebUI](https://github.com/open-webui/open-webui), written in SwiftUI.
 
-Linda signs in to your own Open WebUI server and gives you chats, models, tools and functions, citations, sub-agents, voice, and a quick-ask bar on the Mac, in an app that feels at home on Apple platforms.
+Linda signs in to your own Open WebUI server and gives you chats, models, tools and functions, citations, sub-agents, computer use, voice, and a quick-ask bar on the Mac, in an app that feels at home on Apple platforms.
 
 > Linda is an independent project. It is not affiliated with or endorsed by Open WebUI, Anthropic, OpenAI, Google or any model provider.
-
-![Linda on the Mac: a chat whose sub-agents researched e-bikes, with the document they produced open beside it](.github/screenshot.png)
 
 ## Download
 
@@ -34,17 +32,14 @@ Get the latest signed and notarized Mac app from [Releases](https://github.com/m
 - Automations that run prompts on a schedule
 - Tool approvals, and to-do lists the model keeps while it works
 
-**Documents and slides**
-- The assistant writes documents and slide decks that open beside the chat
-- Every change is saved as a version on your server, so you can go back to any of them
-- Themes for decks and documents, plus charts, math and diagrams on the page
-- Edit right on the rendered page or slide
-- Comment on a passage and the assistant answers in the thread
-- Export to PowerPoint, Word and PDF
+**Computer use**
+- The model can see and use a Mac's screen, through Cua Driver on this Mac or Tether on one of your devices
+- Linda asks first, shows when the screen is in use, and lets you stop or steer
 
-**Library and organization**
-- A Library of every document and deck across your chats
-- Pinned chats, folders, archived chats and a search palette
+**Organization**
+- Pinned chats, folders with pages of their own, and archived chats
+- Chats (by title and text) and automations are found from Spotlight
+- Notifications from your server
 
 **Voice**
 - Dictation, Read Aloud, and a hands-free voice mode
@@ -58,6 +53,7 @@ Get the latest signed and notarized Mac app from [Releases](https://github.com/m
 - Your server's tools, functions and skills
 - Per-model settings for admins, including Image Generation
 - Personalization and account settings
+- Server settings for admins: users, groups, permissions, connections and more
 
 ## Requirements
 

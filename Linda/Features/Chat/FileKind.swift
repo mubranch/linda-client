@@ -8,7 +8,7 @@
 import Foundation
 import ImageIO
 
-/// What a whole file is, for the source panel (and the Library, which opens files there).
+/// What a whole file is, for the source panel.
 enum FileKind {
     static let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "jpe", "gif", "webp", "heic", "heif", "heics",
                                                 "avif", "tif", "tiff", "bmp", "ico", "icns", "apng", "svg", "svgz"]
